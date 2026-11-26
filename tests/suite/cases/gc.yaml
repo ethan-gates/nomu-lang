@@ -175,11 +175,14 @@ cases:
       stdout: "42\n4242\n94950\n"
     iterations: 5
 
+  # Promote-all (`gc_ages: 0`): the fixture fills mature space through promotion to force majors between
+  # minors, and aging promotes too little for its mature floor to be reached.
   - name: gen-major
     fixture: tests/fixtures/gen_major
     run_settings:
       nursery_blocks: 8
       mature_floor: 125
+      gc_ages: 0
     expect:
       stdout: "77\n4242\n94950\n"
     iterations: 5
@@ -393,6 +396,46 @@ cases:
     collections:
       - kind: minor
         min: 40
+
+  # Aging (selfhosted-gc.md §11.8): objects kept young across minors, reached from remembered mature objects,
+  # from parents promoted ahead of them, and from queued messages; at the default one age and at two.
+  - name: gc-aging
+    fixture: tests/fixtures/gc_aging
+    compile_settings:
+      escape: false
+    run_settings:
+      nursery_blocks: 1
+      gc_verify: 1
+    expect:
+      stdout: "bad 0\nmsgs ok\n"
+    carriers:
+      - 1
+      - 2
+      - 4
+    iterations: 1
+    full_iterations: 4
+    weight: 4
+    collections:
+      - kind: minor
+        min: 50
+
+  - name: gc-aging-two
+    fixture: tests/fixtures/gc_aging
+    compile_settings:
+      escape: false
+    run_settings:
+      nursery_blocks: 1
+      gc_verify: 1
+      gc_ages: 2
+    expect:
+      stdout: "bad 0\nmsgs ok\n"
+    carriers:
+      - 1
+      - 4
+    weight: 4
+    collections:
+      - kind: minor
+        min: 50
 
   - name: gc-request-precedence
     fixture: tests/fixtures/gc_request_precedence

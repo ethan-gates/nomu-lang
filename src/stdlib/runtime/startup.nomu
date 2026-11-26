@@ -33,6 +33,9 @@ let rtGcThreads = rtEnvGcThreads()
 // carriers, so a minor that ends sooner pays for no wake; 4096 unless set (about 50 µs of tracing). 0 is a stress
 // setting: every minor recruits at once, and recruits every helper.
 let rtGcParallelMin = rtEnvGcParallelMin()
+// NOMU_GC_AGES: the minors a survivor stays in the nursery before a minor promotes it (selfhosted-gc.md §11.8),
+// 0 to 2; 1 unless set (measured best, 262.5.3.4), 0 promotes every survivor.
+let rtGcAges = rtEnvGcAges()
 // NOMU_SLOT: 0 turns off the run-queue slot (rtSchedReadyNext readies onto the run queue instead); on unless set.
 let rtSlotOn = rtEnvSlot()
 // NOMU_SLOT_STEAL_NS: how long a searcher sees a carrier go without a switch before it takes the fiber waiting in
@@ -73,14 +76,6 @@ let rtHeapMinimum = 4194304
 let rtGcPercent = rtEnvGcPercent()
 let rtHeapMaxSetting = rtEnvHeapMax()
 let rtSpace = rtHeapNew(rtHeapMaxSetting)
-let rtHeapReservedBlocks: Int = rtSpace.load(fromByteOffset: 8)
-// The write barrier's values, together so its inline fast path (`__nomu_remember`, LLVMGenRuntime.swift) reads
-// them from one address: the heap's start @0, the reservation's length in bytes @8, and the log-bit table @16.
-// The table covers the whole reservation, one bit per 8-byte region: the byte for address `a` is at
-// `table + (a - start) / 64`. A store into an object outside the reservation (large and immortal objects)
-// skips the barrier. All zero until filled, which skips every store.
-let rtBarrierRange = Runtime.staticStorage(bytes: 24, align: 8)
-let rtBarrierRangeFilled = rtBarrierRangeFill(rtSpace, rtHeapReservedBlocks)
 
 // The heap's space: a reservation of `setting` bytes when NOMU_HEAP_MAX gives one, which out of memory ends
 // the program when the system refuses; else the default size, halved on each refusal down to the minimum. The
@@ -194,15 +189,6 @@ fun rtEnvHeapMax() -> Int {
   return n * unit
 }
 
-fun rtBarrierRangeFill(space: RawPtr, blocks: Int) -> Int {
-  let start: Int = space.load(fromByteOffset: 40)
-  let table: RawPtr = space.load(fromByteOffset: 144)
-  rtBarrierRange.store(start, toByteOffset: 0)
-  rtBarrierRange.store(blocks * 32768, toByteOffset: 8)
-  rtBarrierRange.store(table, toByteOffset: 16)
-  return 1
-}
-
 fun rtPositive(v: Int) -> Int {
   if v > 0 {
     return v
@@ -298,6 +284,18 @@ fun rtEnvGcThreads() -> Int {
   }
   if n > most {
     return most
+  }
+  return n
+}
+
+fun rtEnvGcAges() -> Int {
+  let name = RawPtr.alloc(bytes: 32, align: 8)
+  let n = rtEnvIntOr(rtEnvValue(name, Runtime.copyLiteral(to: name, "NOMU_GC_AGES")), 1)
+  if n < 0 {
+    return 0
+  }
+  if n > 2 {
+    return 2
   }
   return n
 }

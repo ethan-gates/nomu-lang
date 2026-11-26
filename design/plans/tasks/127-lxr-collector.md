@@ -19,6 +19,8 @@ the Nomu runtime after the self-hosting location change is done — the fold wit
 (it is part of it), and the prior "gated on a benchmark-scale stdlib" gate is dropped. LXR uses Immix as
 its backing, so the region/line machinery built for the non-generational Immix rung carries in; the new
 work is the reclamation policy (RC-primary + backup tracing).
+Its backup trace runs concurrently with the program; that concurrent marking is designed here (moved from
+[262](262-collector-gaps.md).6, which keeps parallel marking in GenImmix's major stop).
 
 **The ladder doubles as the decision.** Real footprint/throughput numbers for self-hosted Immix and
 GenImmix tell us whether LXR's extra complexity earns its keep. LXR stays the intended endgame; the

@@ -81,6 +81,8 @@ let settingTable: [String: SettingDef] = [
                                      help: "the most threads a minor collection traces on (the coordinator and parked carriers)"),
     "gc_parallel_min":    SettingDef(stage: .run, carrier: .envValue("NOMU_GC_PARALLEL_MIN"),
                                      help: "objects and roots a minor's coordinator handles before it recruits helpers; 0: at once, every helper"),
+    "gc_ages":            SettingDef(stage: .run, carrier: .envValue("NOMU_GC_AGES"),
+                                     help: "minors a survivor stays young before promotion (0: promote all)"),
     "gc_verify":          SettingDef(stage: .run, carrier: .envValue("NOMU_GC_VERIFY"),
                                      help: "1: check the collector's invariants at every collection (a fatal report on the first broken one)"),
     "gc_percent":         SettingDef(stage: .run, carrier: .envValue("NOMU_GC_PERCENT"),

@@ -76,6 +76,15 @@ dimensions:
       collections:
         - min: 100
       tier: full
+    # Promote-all minors (no aging, `gc_ages: 0`), under stress with the heap verifier on (selfhosted-gc.md §11.8).
+    - name: stress-promote-all
+      run_settings:
+        gc_stress_bytes: 4096
+        gc_ages: 0
+        gc_verify: 1
+      collections:
+        - min: 100
+      tier: full
     - name: stress-major
       run_settings:
         gc_stress_bytes: 4096

@@ -543,65 +543,31 @@ fun rtTlabAlloc(tlab: RawPtr, space: RawPtr, n: Int, anchorSp: RawPtr, anchorPc:
   return result
 }
 
-// ---- Write barrier: log-bit table + per-carrier mod-buffers (task 150 · 150.4.2, §11.2/§11.3) ----
-// The object-remembering barrier reuses the inline fast path (`__nomu_write_barrier`, LLVMGenRuntime.swift):
-// it region-shifts the object address, tests its log bit, and on the first mutation of an *unlogged* (mature)
-// object calls the slow path here. These accessors index the log-bit side table (descriptor @144) with the
-// exact region math the fast path uses so the two agree on which bit: byte = objInt/64 − heapBaseInt/64
-// (relative to the table start; the fast path computes (objInt − heapBaseInt)/64), bit =
-// (objInt/8) mod 8. Bit 1 = unlogged (mature, remember on mutation), 0 = logged.
-
-// The log-bit byte index (into logbitTable) for `obj`.
-fun rtLogByteIndex(space: RawPtr, obj: RawPtr) -> Int {
-  let base: Int = space.load(fromByteOffset: 40)   // heapBaseInt
-  let a = obj.toInt()
-  return a / 64 - base / 64
-}
-
-// The bit position (0..7) of `obj`'s log bit within its byte.
-fun rtLogBitPos(obj: RawPtr) -> Int {
-  return (obj.toInt() >> 3) & 7
-}
+// ---- Write barrier: the header's log bit + per-carrier mod-buffers (§11.2/§11.3) ----
+// The object-remembering barrier's inline fast path (`__nomu_remember`, LLVMGenRuntime.swift) loads the
+// object's header and tests bit 36, the log bit; on the first mutation of an *unlogged* (mature) object it calls
+// the slow path here. Bit 1 = unlogged (mature, remember on mutation), 0 = logged (young, already remembered
+// this cycle, or outside the heap). Every allocation writes a whole header, so a new object starts logged;
+// collections set the bit on what they promote or keep (rtSetUnlogged) and a mutator clears it here.
+let rtLogBitMask = 68719476736                   // 2^36
 
 // Read `obj`'s log bit: 1 = unlogged (mature, needs remembering), 0 = logged.
-fun rtLogBit(space: RawPtr, obj: RawPtr) -> Int {
-  let tbl: RawPtr = space.load(fromByteOffset: 144)
-  let byte: UInt8 = tbl.load(fromByteOffset: rtLogByteIndex(space, obj))
-  return (byte.int >> rtLogBitPos(obj)) & 1
+fun rtLogBit(obj: RawPtr) -> Int {
+  let h: Int = obj.load(fromByteOffset: 0)
+  return (h >> 36) & 1
 }
 
-// Set `obj`'s log bit to 1 (unlogged/mature). Idempotent. The 150.4.2 test hook simulates promotion; 150.4.3
-// calls the equivalent on every object it promotes so post-promotion cross-generation stores are remembered.
-fun rtSetUnlogged(space: RawPtr, obj: RawPtr) {
-  let tbl: RawPtr = space.load(fromByteOffset: 144)
-  let bi = rtLogByteIndex(space, obj)
-  let byte: UInt8 = tbl.load(fromByteOffset: bi)
-  tbl.store((byte.int | (1 << rtLogBitPos(obj))).uint8, toByteOffset: bi)
+// Set `obj`'s log bit (unlogged, mature). Idempotent. Collections only, with the program stopped, on objects no
+// other worker writes the header of.
+fun rtSetUnlogged(obj: RawPtr) {
+  let h: Int = obj.load(fromByteOffset: 0)
+  obj.store(h | rtLogBitMask, toByteOffset: 0)
 }
 
-// Clear `obj`'s log bit to 0 (logged). Idempotent. A mutator calls it only holding rtLogLock (rtGcRemember).
-fun rtClearLogged(space: RawPtr, obj: RawPtr) {
-  let tbl: RawPtr = space.load(fromByteOffset: 144)
-  let bi = rtLogByteIndex(space, obj)
-  let byte: UInt8 = tbl.load(fromByteOffset: bi)
-  tbl.store((byte.int & (255 - (1 << rtLogBitPos(obj)))).uint8, toByteOffset: bi)
-}
-
-// Reset the whole log-bit table to logged (0) — every 8-byte region unmarked (150.4.4). Used post-major to
-// wipe stale unlogged bits before re-establishing them per surviving object: after a full collection every
-// live object is mature and the nursery is empty, so freed regions (future young objects) must read logged so
-// they never trip the barrier, and only the survivors are then set unlogged. The table holds 512 bytes per
-// block (one bit per 8-byte region); only the blocks ever used (below freeCursor) can hold a set bit, so
-// zero their part a machine word at a time and leave the rest of the reservation's table untouched.
-fun rtClearLogTable(space: RawPtr) {
-  let fc: Int = space.load(fromByteOffset: 32)
-  let tbl: RawPtr = space.load(fromByteOffset: 144)
-  let words = fc * 64                        // freeCursor*512 bytes / 8
-  var i = 0
-  while i < words {
-    tbl.store(0, toByteOffset: i * 8)
-    i = i + 1
-  }
+// Clear `obj`'s log bit (logged). Idempotent. Collections only; a mutator clears it in rtGcRemember.
+fun rtClearLogged(obj: RawPtr) {
+  let h: Int = obj.load(fromByteOffset: 0)
+  obj.store(h - (h & rtLogBitMask), toByteOffset: 0)
 }
 
 // The per-carrier mod-buffer (the remembered set, §11.3) is a growable append buffer { count: Int @0,
@@ -646,9 +612,8 @@ fun rtGcRemember(mb: RawPtr, obj: RawPtr) {
   if space.isNull {
     return          // no managed allocation yet → no space, nothing to remember
   }
-  // Off-heap objects (LOS / immortal buffers) have no log bit in the table, which covers only the Immix heap.
-  // The inline fast path skips them via its heap-range guard, but the global mailbox queue calls this directly,
-  // so guard here too — indexing the table with an off-heap address would read out of bounds.
+  // Only an object in the Immix heap is ever unlogged. Off-heap objects (large objects, immortal buffers,
+  // pooled messages, whose header bit 40 the pool sets, and a free slot's all-ones header) are left alone.
   let base: Int = space.load(fromByteOffset: 40)
   let nb: Int = space.load(fromByteOffset: 8)
   let a = obj.toInt()
@@ -658,38 +623,17 @@ fun rtGcRemember(mb: RawPtr, obj: RawPtr) {
   if a >= base + nb * 32768 {
     return
   }
-  if rtLogBit(space, obj) == 0 {
-    return          // young / already-remembered → nothing to do
-  }
-  // Carriers clear log bits concurrently: a mailbox's senders and its drainer remember the same mailbox, and
-  // objects whose bits share a table byte remember into it. A clear rewrites the whole byte, so two at once
-  // lose one or, clearing the same bit twice, borrow from a neighbour's bit and leave that object unremembered
-  // (a minor collection then moved a mailbox's young messages without fixing the mailbox). Under the lock the
-  // bit is read again, so exactly one carrier clears it and remembers the object. Taken only for a set bit,
-  // once per object per cycle; the critical section is a few loads and a store.
-  rtLogLockTake()
-  let unlogged = rtLogBit(space, obj) == 1
-  if unlogged {
-    rtClearLogged(space, obj)
-  }
-  rtLogLock.atomicStore(0, toByteOffset: 0)
-  if unlogged {
-    rtModBufAppend(mb, obj)
-  }
-}
-
-let rtLogLock = Runtime.staticStorage(bytes: 8, align: 8)
-
-fun rtLogLockTake() {
-  while true {
-    let was: Int = rtLogLock.atomicCas(0, 1, atByteOffset: 0)
-    if was == 0 {
+  // Carriers clear log bits concurrently: a mailbox's senders and its drainer remember the same mailbox. The
+  // clear is a compare-and-swap on the header, so exactly one carrier clears the bit and remembers the object.
+  // Only the bit changes: mutators write no other header bit, and collections run with the program stopped.
+  var h: Int = obj.atomicLoad(fromByteOffset: 0)
+  while (h & rtLogBitMask) != 0 {
+    let got: Int = obj.atomicCas(h, h - rtLogBitMask, atByteOffset: 0)
+    if got == h {
+      rtModBufAppend(mb, obj)
       return
     }
-    var w: Int = rtLogLock.atomicLoad(fromByteOffset: 0)
-    while w != 0 {
-      w = rtLogLock.atomicLoad(fromByteOffset: 0)
-    }
+    h = got
   }
 }
 
@@ -699,8 +643,8 @@ fun rtLogLockTake() {
 // referent would be missed by the next minor GC (the minor never rescans mature objects reached through a
 // root; it finds mature→young pointers only via the remembered set). This is the barrier slow path for those
 // stores: it fetches this carrier's mod-buffer and routes to rtGcRemember, which re-tests the log bit and
-// remembers only a mature (unlogged) in-heap object. A cheap no-op off the self-hosted generational plan (the
-// log table is all-logged, so rtGcRemember returns early) and for young targets. Generated code
+// remembers only a mature (unlogged) in-heap object. A cheap no-op off the self-hosted generational plan (no
+// object is ever unlogged, so rtGcRemember returns early) and for young targets. Generated code
 // (`__nomu_remember`) calls it too, on the first mutation of an unlogged object; that call is gc-leaf, since
 // this never polls or parks and its only allocation is raw memory.
 fun rtRememberStore(obj: RawPtr) {

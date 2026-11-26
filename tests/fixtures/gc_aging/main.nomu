@@ -1,0 +1,133 @@
+// Objects kept young across minors by aging (selfhosted-gc.md §11.8), reached three ways and read back after
+// each of several minors. Run with a one-block nursery, so every churn runs minors.
+//   1. From mature Holders: a young Box stored into each is remembered by the barrier, and while the Box ages
+//      the Holder must be carried to each next minor.
+//   2. From Parents kept young until a minor promotes them ahead of the children stored into them since: the
+//      collector itself leaves those old-to-young pointers and must carry the Parents.
+//   3. From queued messages: one carrier, so the messages wait while main churns, and a message whose IBox a
+//      minor kept young must stay on its young list.
+// Prints `bad 0`, then the actor prints `msgs ok`.
+class Box {
+  var v: Int
+}
+
+class IBox {
+  let v: Int
+}
+
+class Holder {
+  var item: Box
+}
+
+class Parent {
+  var child: Box
+}
+
+actor Sink {
+  var sum: Int = 0
+  on take(b: IBox) {
+    sum = sum + b.v
+  }
+  on report(want: Int) {
+    if sum == want {
+      print("msgs ok\n")
+    } else {
+      print("msgs bad ")
+      print(sum)
+      print("\n")
+    }
+  }
+}
+
+fun churn(n: Int) -> Int {
+  var g = 0
+  var j = 0
+  while j < n {
+    let t = Box(v: j)
+    g = g + t.v % 3
+    j = j + 1
+  }
+  return g
+}
+
+fun main() {
+  var bad = 0
+  var g = 0
+  // 1. Mature Holders pointing at young Boxes.
+  let nh = 200
+  var hs: Array<Holder> = []
+  var i = 0
+  while i < nh {
+    hs.append(Holder(item: Box(v: 0)))
+    i = i + 1
+  }
+  g = g + churn(60000)                   // enough minors to promote the Holders past every age
+  var round = 0
+  while round < 12 {
+    i = 0
+    while i < nh {
+      hs[i].item = Box(v: round * 1000 + i)
+      i = i + 1
+    }
+    var step = 0
+    while step < 5 {
+      g = g + churn(1500)
+      i = 0
+      while i < nh {
+        if hs[i].item.v != round * 1000 + i {
+          bad = bad + 1
+        }
+        i = i + 1
+      }
+      step = step + 1
+    }
+    round = round + 1
+  }
+  // 2. Parents promoted ahead of children stored into them after they aged.
+  round = 0
+  while round < 12 {
+    var ps: Array<Parent> = []
+    i = 0
+    while i < 100 {
+      ps.append(Parent(child: Box(v: 0)))
+      i = i + 1
+    }
+    var step = 0
+    while step < 6 {
+      i = 0
+      while i < 100 {
+        ps[i].child = Box(v: round * 100 + step * 10 + i % 10)
+        i = i + 1
+      }
+      g = g + churn(1000 + round * 97)
+      i = 0
+      while i < 100 {
+        if ps[i].child.v != round * 100 + step * 10 + i % 10 {
+          bad = bad + 1
+        }
+        i = i + 1
+      }
+      step = step + 1
+    }
+    round = round + 1
+  }
+  // 3. Queued messages holding young objects across minors.
+  let sink = Sink()
+  var want = 0
+  i = 0
+  while i < 3000 {
+    sink.take(b: IBox(v: i))
+    want = want + i
+    if i % 50 == 0 {
+      g = g + churn(700)
+    }
+    i = i + 1
+  }
+  print("bad ")
+  print(bad)
+  print("\n")
+  if g < 0 {
+    print("unreachable\n")
+  }
+  sink.report(want: want)
+}

@@ -827,6 +827,17 @@ Only an old→young store needs remembering, but the barrier logs any first muta
 minor GC filters at scan time (a remembered object with no nursery referent contributes nothing). This
 matches MMTk and keeps the fast path a pure log-bit test.
 
+**As built: the log bit is header bit 36** (262.5.5; it replaced the side table above). The fast path
+(`__nomu_remember`) loads the object's header and tests the bit: one load, against the side table's four
+dependent loads (the range block's address, the heap's start and length, the table, then the log byte) and its
+range check. Only objects in the heap are ever unlogged, so the range check went: large, immortal and stack
+objects keep the bit clear. Every allocation writes a whole header, so a new object starts logged; a minor
+sets the bit in a promoted copy's header before publishing it, the major's trace on every survivor, and the
+slow path (`rtGcRemember`) clears it with a compare-and-swap, so exactly one carrier remembers the object.
+A dead object keeps its bit until its memory is reused, so a major clears nothing. Richards, which never
+collects and so measures the check alone: 573 → 510 ms, against 496 ms under `gc_immix` (no barrier). LXR's
+barrier logs fields, in side metadata; it is designed with LXR ([127](../plans/tasks/127-lxr-collector.md)).
+
 ### 11.3 Remembered set — per-carrier mod-buffers (Decided)
 
 Each carrier owns a **mod-buffer** appended to (lock-free) by its barrier slow path, mirroring the
@@ -930,7 +941,11 @@ least one, as HotSpot sizes its GC threads by heap size. The workers count the b
 the copy lock, so sizing costs nothing per object. Past what a minor's work spreads over, more helpers spin,
 contend and sleep: on binary-trees and the enum tree at 8 carriers, waking every carrier cost up to 1.8× the
 CPU of the sized team for the same wall time and pauses (262.5.7.6). Growing the team on demand (a busy worker
-wakes another while none is idle) grew it to every carrier on these minors and did no better. The coordinator starts work at once; a helper that arrives late joins the
+wakes another while none is idle) grew it to every carrier on these minors and did no better. The team does grow
+by the same measure (`rtMinorGrow`): every `NOMU_GC_PARALLEL_MIN` objects after its recruit, the coordinator
+sizes the team by the blocks this minor's copies have taken so far, and wakes the difference. A large minor after
+a run of small ones (binary-trees builds a tree after near-empty minors) otherwise ran on one helper: its p99
+minor 9.0 → 5.5 ms, longest 14.1 → 12.0 ms (262.5.3.5). The coordinator starts work at once; a helper that arrives late joins the
 trace in progress. A carrier woken between its look at the job and its wait sleeps through that minor, which
 costs a helper and nothing else. `NOMU_GC_THREADS` caps the workers (the carriers and the coordinator by
 default). A carrier whose fiber
@@ -981,16 +996,14 @@ part-filled block.
 
 **Races and why each is absent.**
 - *A slot.* Each slot is forwarded by one worker: stack slots are distinct, the remembered set holds each
-  object once a cycle (`rtGcRemember` clears its bit under `rtLogLock`), each copy is scanned by the worker
+  object once a cycle (`rtGcRemember` clears its log bit with a compare-and-swap), each copy is scanned by the worker
   that won it, and each large object enters once.
 - *Line marks.* A byte per line, and a worker marks only lines in its own blocks.
-- *Log bits for promoted objects.* A log byte covers 64 bytes, inside one 256-byte line, inside one worker's
-  block, so its read-modify-write races with no other worker. The copier sets them, at the claim: an object
-  shared through the pool is scanned by another worker, whose write to that byte would race the copier's.
+- *Log bits for promoted objects.* The bit is in the copy's header, which the copier writes before it
+  publishes the copy.
 - *The offset list.* An object with shaped fields lists its offsets into a buffer; each worker has its own
   (`rtOffsetsListIn`), and the single-threaded walks keep the global `rtOffs`.
-- *Log bits for remembered objects.* Mature neighbours can share a log byte across workers, so their unlogs
-  run in a short serial pass before the workers start.
+- *Log bits for remembered objects.* They are set in a short serial pass before the workers start.
 - *Counters.* Promoted bytes and counts are kept per worker and summed at the end.
 
 **When it runs parallel: recruit once the work proves large.** Every minor starts on the coordinator alone.
@@ -1018,3 +1031,69 @@ remembered objects and a stack array at the same young objects, so workers meet 
 **Measure.** Each minor's pause (median and worst) and the collector's total CPU across workers, at 1, 2, 4
 and 8 workers: binary-trees at depths 19 and 21, the enum array benchmark (`practice/gen/enum260`), and the
 actor benchmarks, whose mutators run on several carriers.
+
+### 11.8 Aging (Built)
+
+A minor keeps a survivor in the nursery for up to `NOMU_GC_AGES` more minors before promoting it, with its age
+kept by the block it sits in (generational ZGC's ages per page; V8 keeps one age by address). Task:
+[262](../plans/tasks/262-collector-gaps.md) 262.5.3.3. The measurement behind it (262.5.3.2): on binary-trees,
+nothing promoted two or more minors before a major survives it, and about 70% of what the last minor promotes
+is dead at the major just after; one age keeps about two-thirds of promotion in the nursery, two about 85%.
+Ages 0 is today's promote-all, kept as a setting.
+
+**Block states.** Eden blocks stay `NURSERY` (4), the only blocks a mutator's TLAB takes. Survivor blocks of age
+1 and 2 are new states 5 and 6. At a minor's start each young block becomes a source with its age: eden → 3
+(the state the minor uses today), age 1 → 7, age 2 → 8. `rtMinorClaim` reads the source's age from its state.
+A survivor of age a goes to a survivor block of age a + 1 while a < ages, and to mature space otherwise. At the
+minor's end the source blocks (3, 7, 8) are reclaimed whole, as eden blocks are today, and the survivor blocks
+this minor filled keep states 5 and 6, to be the next minor's sources. A major treats survivor blocks as it
+treats eden blocks: its sweep sets every block's state from its line marks, so after a major nothing is young.
+
+**Copying.** Each worker record gains a survivor cursor per age, beside its mature cursor. A survivor cursor
+takes only clean blocks (the free list, then never-used blocks; no recyclable holes, since a survivor block
+is reclaimed whole) under `rtCopyLock`, sets the block's survivor state there, and is reset at every minor's
+end: a block it left part-filled becomes a source next minor. Survivor copies mark no lines and set no log
+bit: they are young, the barrier skips stores into them, and the next minor reaches them as it reaches eden.
+The workers' ownership rules (§11.7) are unchanged: each survivor block belongs to the worker that took it.
+
+**Nursery accounting.** Survivor blocks count against the nursery reserve: after a minor, `nurseryUsed` is the
+survivor blocks it filled, and eden gets the rest. A minor may fill at most an eighth of the reserve with
+survivors; past that its survivors are promoted (HotSpot promotes on survivor overflow the same way). Against a
+quarter, an eighth promoted less on binary-trees depth 19 (12 majors to 33, CPU 790 → 535 ms) and matched or
+beat it on depth 21 and the enum tree, at a higher peak on depth 21 (292 → 319 MiB, the mean unchanged). The room
+check (`rtGenCollect`) is unchanged: what a minor copies is still at most the nursery's live part.
+
+**Remembered set: old-to-young pointers that outlive a minor.** With promote-all a minor leaves nothing young,
+so the remembered set starts empty after it. With aging, two kinds of old-to-young pointer survive a minor,
+and the next minor must find them:
+1. a remembered mature object that still points at a survivor after its slots are forwarded;
+2. an object promoted this minor with a child that stays a survivor.
+Large objects and stacks are scanned every minor, so they need nothing. When a worker scans an old object
+(a remembered one, or a copy in a mature block), each slot it forwards checks whether the new target sits in
+a survivor block; an object with such a slot goes on the worker's carry list. At the minor's end the
+coordinator joins the carry lists into the carried set and sets each carried object logged, serially (a log
+byte can span two workers' objects); the next minor's remembered set is the drained mod-buffers plus the
+carried set. A logged object is not remembered again by the barrier, so it is never listed twice. A carried
+object that has died is still scanned, which keeps its survivors alive until they age into mature space and
+it stops being carried: conservative, bounded by `ages` minors. A major empties the carried set, since after it
+nothing is young. Checking a slot's target costs a load from the block table, made only for old objects and
+only with ages above 0.
+
+**Message pool.** A minor scans only the messages sent since the last collection (the young lists), because
+"the collection after its send promotes all it references" (`msgpool.nomu`). With aging that no longer holds.
+At the minor's end, `rtMsgYoungReset` keeps on its list each message that still references a survivor, and
+resets the rest as today.
+
+**The heap verifier.** Before a minor (rule 1): a mature object pointing into an eden or survivor block must be
+in the remembered set, the carried set included. After a minor (rule 4): no reachable object sits in an eden or
+source block; survivor blocks are allowed. After a major: nothing in an eden or survivor block.
+
+**Unchanged.** The write barrier and its elision (every mutator allocation is still young); the forwarding
+protocol and the parallel minor's work sharing; majors, beyond treating states 5 and 6 as young.
+
+**Settings and measures.** `NOMU_GC_AGES` (0–2; 1 by default: on binary-trees one age measured as well as or
+better than two, since what survives one extra minor mostly survives a second, 262.5.3.4). Report counters
+for the bytes kept young and the objects carried per minor. The survival curve (262.5.3.2) re-run with aging
+shows what promotion is left. Tests: a suite value with ages 0 beside the default, and a fixture whose objects
+survive one, two and three minors while held from a remembered mature object, from a parent promoted ahead of
+them, and from a queued message, each read back after the minors; every stress value runs with aging on.

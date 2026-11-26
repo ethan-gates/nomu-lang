@@ -1,7 +1,7 @@
 # Collector gaps — binary-trees and Richards against Go
 
 **Avenue:** Risk (perf, footprint) · **Type/Lifecycle:** `runtime · gc · codegen` · **Size:** L ·
-**Status:** 262.5.7 active (a parallel minor; 262.5.7 done: parallel minors on the parked carriers, recruited once a minor's work passes 4096 objects, the team sized by the last minor's copies (binary-trees depth 21: wall 2996 → 2617 ms, longest minor 35 → 7.5 ms; at 8 carriers CPU within 10% of one worker); 262.5.3 next); 262.5.6 done (the header explains the live set; the nursery inside the limit: peak 447 → 385 MiB at depth 21; free blocks returned at majors: mean footprint −21%); 262.7 done (no slowdown since 260; the baseline below); 262.3 done (no stubs: binary-trees
+**Status:** 262.5.7 active (a parallel minor; 262.5.7 done: parallel minors on the parked carriers, recruited once a minor's work passes 4096 objects, the team sized by the last minor's copies (binary-trees depth 21: wall 2996 → 2617 ms, longest minor 35 → 7.5 ms; at 8 carriers CPU within 10% of one worker); 262.5.3 active: 262.5.3.1 done (nursery size flat around the default), 262.5.3.2 done (binary-trees' promoted objects die within one or two minors), 262.5.3.3–262.5.3.4 done (aging by block, one age by default: binary-trees depth 21 wall −11%, CPU −23%, majors 13 → 5; enum tree +4–7%), 262.5.3.5 done (the longest minor was an undersized team, now grown during the minor: p99 9.0 → 5.5 ms; survivor cap an eighth: binary-trees depth 19 CPU −32%)); 262.5.5 done (the log bit in the header: Richards 573 → 510 ms, `gc_immix` 496); 262.2.5 next; 262.5.6 done (the header explains the live set; the nursery inside the limit: peak 447 → 385 MiB at depth 21; free blocks returned at majors: mean footprint −21%); 262.7 done (no slowdown since 260; the baseline below); 262.3 done (no stubs: binary-trees
 4% faster); 262.1 done (offsets read in place: binary-trees 10% faster); 262.4 closed (heap limit stays in bytes); 262.5.1 done (no unmark walk: binary-trees 10% faster, `immix` 29%); 262.5.2 done (pass folded into the scan, under 1%); 262.2.1–262.2.3 done (262.2.1: Richards 3% faster;
 262.2.3: binary-trees 6% faster); 262.2.4 done (the barrier's check, not an optimizer fence, is Richards' 22%); 262.2.5–262.2.6 open (elision across blocks and stops) ·
 **Source:** the enum layout work ([260](260-enum-layout.md)), which removed the enum decoding that had hid
@@ -72,7 +72,7 @@ smallest result as the program's cost. Each plan's cost is then its total less t
 includes its barriers and allocation paths. `gc_immix` with no collection, used as Richards' control in 262.2,
 is one such run. Compare total CPU, not pause times.
 
-Order: 262.5.3 and the rest of 262.5 (262.5.7 done), then 262.6. 262.2.5 and 262.2.6 are open beside them.
+Order, by measured payoff, to close 262: 262.5.3.5, 262.5.5 (Richards' barrier loads), 262.2.5, 262.2.6, 262.6 (parallel marking in the major's stop), 262.5.4, 262.5.8.
 
 - **262.7** The slowdown since 260. **Done: none.** The toolchains at `e994115` (where 592 ms was recorded)
   and at `a61bc20` (261, 263 and 264 in), snapshotted with [257](257-toolchain-version-manager.md) and run
@@ -240,6 +240,106 @@ Order: 262.5.3 and the rest of 262.5 (262.5.7 done), then 262.6. 262.2.5 and 262
     (`NOMU_GC_PARALLEL_MIN`, 4096, chosen when a recruit woke every carrier; now a recruit wakes a team sized
     by the work, so recruiting earlier may pay) against the nursery sizes, since both set how large minors
     are.
+    - **262.5.3.1** Nursery size. **Done: the default stays.** Since 262.5.6.2 the nursery comes out of the
+      heap allowance, so a fixed override (`NOMU_NURSERY_RESERVE`) of 128 MiB or more leaves mature space at
+      its minimum early on and nearly every trigger runs a major (binary-trees depth 21: 4 minors, 105
+      majors, 5.7 s). Sweeping the nursery's share of the allowance and its cap instead (best wall of 5–9,
+      median CPU, mean and peak physical footprint):
+
+      | share, cap | bt21 wall | bt21 CPU | bt21 footprint mean / peak | bt21 majors | bt19 wall, footprint | enum tree wall |
+      |---|---|---|---|---|---|---|
+      | 1/8, 64 MiB | 3113 ms | 3951 | 178 / 303 MiB | 23 | 735 ms, 72 MiB | 337 ms |
+      | 1/4, 64 MiB (default) | 2676–2798 | 3257–3377 | 228 / 320 | 15 | 633–660, 50 | 316–326 |
+      | 1/4, 128 MiB | 2656–2780 | 3229–3307 | 228 / 321 | 13 | 635–653, 51 | 323–327 |
+      | 1/3, 64 MiB | 2780 | 3298 | 193 / 295 | 17 | 658, 61 | 319 |
+      | 1/3, 128 MiB | 2759–2838 | 3174–3218 | 195–198 / 301–329 | 17 | 623–646, 61 | 306–311 |
+      | 1/2, 128 MiB | 3626 | 3929 | 211 / 314 | 48 | 733, 56 | 298 |
+
+      A larger share promotes less, but mature space shrinks by as much and majors rise; past a third they
+      dominate. 1/4 and 1/3 are within noise on time, and memory moves both ways (1/3: bt21 −15%, bt19 +20%).
+      What drives the majors is promotion: at the default bt21 promotes 847 MiB against a live set peaking
+      near 150–200 MiB, so about 650 MiB is promoted and dies in mature space (15 majors, 435 ms, against 179
+      ms of minors). Aging is the lever for that, below.
+    - **262.5.3.2** Survival by age (measurement, recording builds only). Each promoted line is tagged with the
+      minor, counted from the last major, that copied into it; each minor's promoted bytes are kept by that
+      tag; each major's trace adds every live object's bytes to its line's tag. The report then gives, per
+      major, promoted and surviving bytes by age (minors since promotion). It answers whether promoted bytes
+      die within a minor or two (aging by one age, decided by block, as V8 does, captures it), over several
+      (ages per object, as HotSpot does), or survive to the major (aging does not help). Line granularity
+      overstates survival a little (a line lives if any object on it does), and a line a worker's cursor
+      fills across two minors keeps the later tag.
+      **Done** (`gcreport.nomu`, `rtAge`; report counters 40–46 promoted and 50–56 surviving bytes by age). Bytes
+      promoted, and the share still alive at the next major, by age (minors between promotion and that major):
+
+      | workload | majors | promoted | age 0 | age 1 | age 2 | age 3+ | alive overall |
+      |---|---|---|---|---|---|---|---|
+      | binary-trees depth 21 | 14 | 816 MiB | 313 MiB, 32% | 235, 17% | 115, 0% | 154, 0% | 17% |
+      | binary-trees depth 19 | 14 | 185 MiB | 58, 30% | 44, 20% | 41, 0% | 42, 0% | 14% |
+      | enum tree | 33 | 212 MiB | 150, 47% | 62, 36% | — | — | 44% |
+
+      On binary-trees, promoted objects die within one or two minors: nothing promoted two or more minors
+      before a major survives it, and about 70% of what is promoted in the last minor is dead by the major
+      just after. One age (promote on the second survival) would keep about two-thirds of promotion in the
+      nursery, two ages about 85%, each surviving byte copied once more per age. The enum tree keeps 10 of its
+      40 trees, so more of its promotion lives, and its majors come from that live set (33 majors to 48
+      minors); aging helps it less. Recording builds only; suite 4701/4701 full.
+    - **262.5.3.3** Aging design. **Done** (`selfhosted-gc.md` §11.8): ages by block, up to two
+      (survivor blocks of age 1 and 2 as block states 5 and 6, each age a source state at the minor's start),
+      a survivor cursor per age per worker taking clean blocks only, survivors within a quarter of the nursery
+      reserve, a carried set for the old-to-young pointers a minor leaves (a remembered object still pointing
+      at a survivor; a promoted object with a child kept young), messages kept on the young lists while they
+      reference a survivor, and the verifier's rules widened. `NOMU_GC_AGES` 0 keeps promote-all. Prior art:
+      HotSpot (header ages, adaptive tenuring), V8 (one age, by an age mark in the young space), generational
+      ZGC (ages per page); MMTk's GenImmix, OCaml and SpiderMonkey promote all.
+    - **262.5.3.4** Build and measure. **Done; one age by default** (`NOMU_GC_AGES=1`). Built as §11.8 designs it
+      (`rtMinorClaim`, `rtSurvivorAlloc`, `rtMinorCarryIfYoung`, the carried set `rtCarried`, `rtMsgYoungReset`,
+      the verifier's rules); report counters 9 (bytes kept young) and 10 (objects carried).
+      - The first measurement showed minors up to 90 ms: once survivors reach their cap, every later young
+        object took the copy lock to learn it; a flag read without the lock fixed it.
+      - Binary-trees depth 21, 4 carriers (wall best and CPU median of 11 interleaved; pauses pooled over 4
+        recording runs, about 1150 minors each):
+
+        | ages | wall | CPU | majors | promoted | minors (sum) | minor p50 / p90 / p99 / max |
+        |---|---|---|---|---|---|---|
+        | 0 (promote-all) | 2560 ms | 3236 | 13 | 824 MiB | 259 ms | 0.11 / 2.64 / 9.7 / 14.5 ms |
+        | 1 | 2272 | 2508 | 5 | 174 | 126 | 0.10 / 0.15 / 10.9 / 19.4 |
+        | 2 | 2289 | 2596 | 6 | 234 | 155 | 0.09 / 1.26 / 10.9 / 19.6 |
+
+        Binary-trees depth 19: 630 / 575 / 600 ms, CPU 749 / 781 / 801. The enum tree: 317 / 340 / 330 ms, CPU
+        450 / 528 / 527 (its kept trees survive, so aging copies them before promoting them anyway). Copying into
+        a survivor block costs less than promoting (no line marks, log bits or hole search), so one age also
+        cuts the minors' time. Two ages did no better than one on any workload: what survives one extra minor
+        mostly survives a second. The longest minor rose 14.5 → 19.4 ms at either setting (likely minors whose
+        survivors reach the cap and promote a large tree at once).
+      - Proving the tests: with carrying disabled `gc-aging` fails, and with messages unlisted regardless the
+        actor sums garbage. `gen-major` pinned to `gc_ages: 0` (aging promotes too little for its mature floor).
+      - The heap verifier's address set hashed low address bits, so packed objects fell in neighbouring slots
+        and linear probing clustered: verified runs took 30 s to past 10 minutes (the "slow verifier" of
+        262.5.7.4–262.5.7.6). Fibonacci hashing: binary-trees depth 19 verified in 23–27 s at every setting.
+      - Suite 5183/5183 full; `gc-wide-shaped` takes 34 s of its 60 under `gc_parallel_min=0` and `gc_verify`.
+    - **262.5.3.5** Aging's weak spots. **Done.**
+      - The longest minor was the team's size, and aging had no part in it: at ages 0 and 1 alike the longest
+        minor (17.7, 18.8 ms) copied a million objects or more on 2 workers, a large minor after a run of
+        near-empty ones, its team sized by the last. The 14.5 → 19.4 ms of 262.5.3.4 was which run caught one.
+        `rtMinorGrow`: every `NOMU_GC_PARALLEL_MIN` objects after the recruit, the coordinator sizes the team by
+        the blocks this minor has taken so far. Binary-trees depth 21, 6 recording runs each: p99 9.0 → 5.5 ms,
+        longest 14.1 → 12.0 ms. The longest left copy 57 MiB on the full team, as promote-all's do.
+      - The survivor cap, an eighth of the reserve (was a quarter). Best wall / median CPU / mean and peak
+        footprint, 9–21 interleaved rounds, load 2–3.5:
+
+        | workload | ages 0 | cap ¼ | cap ⅛ |
+        |---|---|---|---|
+        | binary-trees depth 21 | 2705 / 3269 | 2218 / 2495, 217 / 292 MiB | 2210 / 2471, 218 / 319 MiB |
+        | binary-trees depth 19 | 609 / 750 | 568 / 790, 46 / 81 | 496 / 535, 56 / 71 |
+        | enum tree | 330 / 460, 52 / 116 | 353 / 532, 53 / 128 | 338 / 496, 51 / 123 |
+
+        A half and a sixteenth were worse on binary-trees. At a quarter, binary-trees depth 19 kept more young
+        and promoted more (33 majors to 12 over 4 recording runs; minors 483 → 119 ms).
+      - The enum tree stays 2–5% behind promote-all on wall time and 8% on CPU: its kept trees survive, so aging
+        copies them once more before promoting them. Adaptive tenuring (HotSpot's: promote at age 0 while
+        survivors keep surviving) is the known fix; not built, the gap being within the load's noise on wall
+        time.
+      - Suite 5183/5183 full, `--repeat 3`.
   - **262.5.4** Large objects deciding between majors and minors.
   - **262.5.6** RSS beyond the live heap (carries over: the Immix block pool is LXR's too). At the default
     nursery binary-trees peaks at 208 MiB in use and 447 MiB resident (Go: 205 MB). The rest is free heap
@@ -398,9 +498,23 @@ Order: 262.5.3 and the rest of 262.5 (262.5.7 done), then 262.6. 262.2.5 and 262
     returned and faulted back soon after. It costs synchronization with carriers taking blocks, coordination
     with the collector's walks, pacing and a lifecycle; the monitor thread could carry it, as Go's `sysmon`
     wakes its scavenger. Evaluate once 262.5.6 shows what returning costs in the pause and in faults.
-  - **262.5.5** The barrier's log bit in the object header (one load from the object and a bit test, no range
-    check), measured against 262.2.1's side table; considered under 262.2.
-- **262.6** Parallel or concurrent marking, with LXR's design.
+  - **262.5.5** The barrier's log bit in the object header. **Done** (`selfhosted-gc.md` §11.2): header bit 36.
+    - The fast path loads the header and tests the bit: one load, against the side table's four dependent
+      loads and its range check. Only heap objects are ever unlogged, so large, immortal and stack objects
+      need no range check. The side table, its wipe at each major and `rtBarrierRange` are gone; the slow
+      path's lock (`rtLogLock`) became a compare-and-swap on the header.
+    - A promoted copy gets the bit in the header the copier writes before publishing it; the major's trace
+      sets it on each survivor; a dead object keeps it until its memory is reused, since every allocation
+      writes a whole header. The verifier allows bit 36 (rule 3) and checks that no young or large object is
+      unlogged (rule 9).
+    - Richards (never collects, so this is the check alone), best / median of 15 interleaved, load about 3.8:
+      573 / 585 → 510 / 519 ms, `gc_immix` (no barrier) 496 / 509. The barrier's cost went from about 77 ms to
+      about 14. Binary-trees depth 19 and 21 and the enum tree unchanged (within 1%), footprint a little lower
+      (no table pages touched).
+    - Suite 5183/5183 full (`--repeat 3`) and 754/754 under `gc_parallel_min=0` and `gc_verify=1`, after
+      `gen_barrier` and `gc_record_cycles` were updated (the new `rtSetUnlogged`; no log-table phase). With the
+      fast path never taking the slow path, 16 of the 45 `gc-` and `gen-` cases fail and one times out.
+- **262.6** Parallel marking in the major's stop, as 262.5.7 did for the minor; LXR's backup trace can reuse it. Concurrent marking is LXR's backup trace and is designed in [127](127-lxr-collector.md).
 
 **Re-measure:** once this lands, re-run the dense-layout benchmark against Go (`practice/gen/dense/run.py`, `practice/go/dense`; [196](196-dense-value-layout.md) 196.9) for the object ring's collector time and memory.
 

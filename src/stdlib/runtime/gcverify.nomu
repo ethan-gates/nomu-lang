@@ -16,7 +16,8 @@
 // - after a minor or a major, every reachable object is well formed: a valid type id, no mark or forwarding
 //   bit left in its header, inside the blocks ever used, in no nursery or evacuation-source block;
 // - after a major, also: in a used block (recyclable or full, so on no free list), on marked lines, and,
-//   under the generational plan, unlogged, so its next store of a young pointer is remembered.
+//   under the generational plan, unlogged, so its next store of a young pointer is remembered;
+// - at every check, no young or large object is unlogged (the header's log bit, bit 36).
 //
 // The trace starts from the stopped fibers' root slots and every large object, and descends through heap
 // and large objects; a pointer to anything else (an immortal buffer, which holds no managed pointers) is
@@ -40,8 +41,13 @@ fun rtVsetFree(set: RawPtr) {
   set.free()
 }
 
+// The slot for address `a`: Fibonacci hashing (multiply by 2^64 / φ, wrapping, and take high bits). Objects sit
+// 16–24 bytes apart in a packed block, so a hash of the address's low bits put them in neighbouring slots, and
+// under linear probing the runs merged into clusters that made each lookup walk thousands of slots: verified
+// runs took from 30 s to past 10 minutes depending on how densely blocks were packed.
 fun rtVsetSlot(a: Int, cap: Int) -> Int {
-  return ((a >> 4) ^ (a >> 15) ^ (a >> 27)) & (cap - 1)
+  let h = (a >> 3) * -7046029254386353131
+  return (h >> 32) & (cap - 1)
 }
 
 fun rtVsetHas(set: RawPtr, a: Int) -> Bool {
@@ -183,10 +189,10 @@ fun rtVerifyHeap(space: RawPtr, slots: RawPtr, ns: Int, rem: RawPtr, nrem: Int, 
     let a = obj.toInt()
     let bi = rtVerifyBlockOf(space, a)
     // The object itself.
-    // Above the type id only the collector's mark may be set (bits 34–35, 0–2, kept from the cycle that marked
-    // it); the verifier's mark (32) and the forwarding bit (33) are transient.
+    // Above the type id only the collector's mark (bits 34–35, 0–2, kept from the cycle that marked it) and the
+    // log bit (36) may be set; the verifier's mark (32) and the forwarding bit (33) are transient.
     let h: Int = obj.load(fromByteOffset: 0)
-    let high = h >> 32
+    let high = (h >> 32) - ((h >> 32) & 16)
     if high % 4 != 0 || high >= 16 || rtMarkOf(h) == 3 {
       rtVerifyFail(space, 3, when, obj, -1, RawPtr.null)
     }
@@ -199,11 +205,18 @@ fun rtVerifyHeap(space: RawPtr, slots: RawPtr, ns: Int, rem: RawPtr, nrem: Int, 
       if a >= used {
         rtVerifyFail(space, 5, when, obj, -1, RawPtr.null)
       }
-      if when > 0 && (st == 3 || st == 4) {
+      // After a minor no object is in eden or a source block, though survivor blocks (5, 6) hold young ones
+      // (selfhosted-gc.md §11.8); after a major nothing is young.
+      if when > 0 && (st == 3 || st == 4 || st == 7 || st == 8 || (when == 2 && (st == 5 || st == 6))) {
         rtVerifyFail(space, 4, when, obj, -1, RawPtr.null)
       }
       if when == 2 && st != 1 && st != 2 {
         rtVerifyFail(space, 6, when, obj, -1, RawPtr.null)
+      }
+      // A young object is logged: every allocation writes a whole header, and a minor sets the bit only on
+      // what it promotes.
+      if (h & rtLogBitMask) != 0 && (st == 3 || st == 4 || st == 5 || st == 6 || st == 7 || st == 8) {
+        rtVerifyFail(space, 9, when, obj, -1, RawPtr.null)
       }
       if when == 2 || st == 1 {
         let first = rtLineIndexOf(space, obj)
@@ -217,13 +230,19 @@ fun rtVerifyHeap(space: RawPtr, slots: RawPtr, ns: Int, rem: RawPtr, nrem: Int, 
         }
       }
       if when == 2 {
-        if gen && rtLogBit(space, obj) == 0 {
+        if gen && rtLogBit(obj) == 0 {
           rtVerifyFail(space, 8, when, obj, -1, RawPtr.null)
         }
       }
+    } else if (h & rtLogBitMask) != 0 {
+      rtVerifyFail(space, 9, when, obj, -1, RawPtr.null)   // a large object: every minor scans it whole
     }
     // Its managed fields: the generational check on each edge, then the referent is traced.
-    let srcMature = bi >= 0 && rtBlockState(space, bi) != 4
+    var srcMature = false                       // outside eden and the survivor blocks (§11.8)
+    if bi >= 0 {
+      let srcSt = rtBlockState(space, bi)
+      srcMature = srcSt != 4 && srcSt != 5 && srcSt != 6
+    }
     let kind = rtTypeKind(tid)
     let nptr = rtLiveCount(tid, obj)
     var nf = 0                                  // fields this object holds, over every element
@@ -285,7 +304,12 @@ fun rtVerifyHeap(space: RawPtr, slots: RawPtr, ns: Int, rem: RawPtr, nrem: Int, 
         if !rtNotObject(child) {
           let ca = child.toInt()
           let cb = rtVerifyBlockOf(space, ca)
-          if when == 0 && srcMature && cb >= 0 && rtBlockState(space, cb) == 4 && !rtVsetHas(remSet, a) {
+          var cYoung = false
+          if cb >= 0 {
+            let cst = rtBlockState(space, cb)
+            cYoung = cst == 4 || cst == 5 || cst == 6
+          }
+          if when == 0 && srcMature && cYoung && !rtVsetHas(remSet, a) {
             rtVerifyFail(space, 1, when, obj, off, child)
           }
           if (cb >= 0 || rtVsetHas(losSet, ca)) && rtVsetAdd(seen, ca) {
@@ -330,11 +354,12 @@ fun rtVerifyFail(space: RawPtr, rule: Int, when: Int, obj: RawPtr, off: Int, chi
   if rule == 1 { n = n + Runtime.copyLiteral(to: at, "an object outside the nursery points into it and is not remembered") }
   if rule == 2 { n = n + Runtime.copyLiteral(to: at, "a reachable object has a bad type id") }
   if rule == 3 { n = n + Runtime.copyLiteral(to: at, "a reachable object's header has a verifier mark, a forwarding bit or a bad collector mark") }
-  if rule == 4 { n = n + Runtime.copyLiteral(to: at, "a reachable object is in a nursery or evacuation-source block after a collection") }
+  if rule == 4 { n = n + Runtime.copyLiteral(to: at, "a reachable object is in a nursery or evacuation-source block after a collection, or in a survivor block after a major") }
   if rule == 5 { n = n + Runtime.copyLiteral(to: at, "a reachable object lies past the blocks ever used") }
   if rule == 6 { n = n + Runtime.copyLiteral(to: at, "a reachable object is in a free block after a major") }
   if rule == 7 { n = n + Runtime.copyLiteral(to: at, "a reachable object is on an unmarked line, which an allocator may hand out") }
   if rule == 8 { n = n + Runtime.copyLiteral(to: at, "a reachable object is logged after a major") }
+  if rule == 9 { n = n + Runtime.copyLiteral(to: at, "a young or large object is unlogged") }
   n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "\nnomu-crash: format 1\nnomu-crash: gc verify: ")
   if when == 0 { n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "before a minor") }
   if when == 1 { n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "after a minor") }

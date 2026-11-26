@@ -259,11 +259,11 @@ fun rtGcFaultReport(buf: RawPtr, n: Int) -> Int {
 //   phases:      1 time to safepoint (the request to the collector's entry, with every carrier stopped),
 //                2 root walk, 3 remembered-set drain, 4 stack roots, 5 remembered set, 6 large objects,
 //                7 scan, 8 unmark and unlog (no longer run), 9 nursery reclaim, 10 source selection, 11 prepare, 12 trace,
-//                13 sweep, 14 large-object sweep, 15 log-table clear, 16 unmark (no longer run), 17 snapshot, 18 collect
+//                13 sweep, 14 large-object sweep, 15 log-table clear and 16 unmark (no longer run), 17 snapshot, 18 collect
 //                (the collector's entry to its return; the rest nest in it).
 //   counters:    1 roots, 2 objects promoted, 3 remembered entries, 4 defrag sources, 5 bytes promoted, 6 minor
 //                workers (the coordinator and the helpers that joined), 7 chunks shared and 8 idle sleeps in
-//                a minor's trace; a
+//                a minor's trace, 9 bytes kept young (survivors) and 10 objects carried by it (§11.8); at a generational major, 40–46 promoted and 50–56 surviving bytes by age (rtAge); a
 //                snapshot: 20 free blocks, 21 recyclable, 22 full, 23 nursery, 24 large objects, 25 blocks
 //                in the heap; since the last cycle: 30 blocks refilled, 31 large objects allocated, 32 their
 //                bytes, and at the `full` level 33 objects allocated, 34 bytes allocated (every allocation,
@@ -632,6 +632,22 @@ fun rtGcName(at: RawPtr, table: Int, id: Int) -> Int {
     else if id == 6 { n = Runtime.copyLiteral(to: at, "minor workers") }
     else if id == 7 { n = Runtime.copyLiteral(to: at, "minor chunks shared") }
     else if id == 8 { n = Runtime.copyLiteral(to: at, "minor idle sleeps") }
+    else if id == 9 { n = Runtime.copyLiteral(to: at, "bytes kept young") }
+    else if id == 10 { n = Runtime.copyLiteral(to: at, "objects carried") }
+    else if id == 40 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 0") }
+    else if id == 41 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 1") }
+    else if id == 42 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 2") }
+    else if id == 43 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 3") }
+    else if id == 44 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 4-7") }
+    else if id == 45 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 8-15") }
+    else if id == 46 { n = Runtime.copyLiteral(to: at, "promoted bytes aged 16+") }
+    else if id == 50 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 0") }
+    else if id == 51 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 1") }
+    else if id == 52 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 2") }
+    else if id == 53 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 3") }
+    else if id == 54 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 4-7") }
+    else if id == 55 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 8-15") }
+    else if id == 56 { n = Runtime.copyLiteral(to: at, "surviving bytes aged 16+") }
     else if id == 20 { n = Runtime.copyLiteral(to: at, "free blocks") }
     else if id == 21 { n = Runtime.copyLiteral(to: at, "recyclable blocks") }
     else if id == 22 { n = Runtime.copyLiteral(to: at, "full blocks") }
@@ -1293,4 +1309,121 @@ fun rtGcTraceJson(rec: RawPtr, total: Int, numer: Int, denom: Int) -> RawPtr {
   rtBufGrew(buf, Runtime.copyLiteral(to: rtBufAt(buf, 16), "]}\n"))
   chunks.free()
   return buf
+}
+
+// ---- Survival by age (task 262.5.3.2), at any recording level ----
+// Whether promoted objects die soon after promotion, the question aging answers. Each line a minor copies into
+// is tagged with that minor's number in the major cycle (1 for the first minor after a major, at most 255),
+// in a side table of a byte per line; each minor's promoted bytes are kept by its tag; each major's trace adds
+// every live object's bytes to the tag of the line it started on. At the major's end the report gets promoted
+// and surviving bytes by age, the minors between the promotion and the major (counters 40–46 promoted, 50–56
+// survived: ages 0, 1, 2, 3, 4–7, 8–15, 16 and over), and the tables reset. A line lives if any object on it
+// does, so survival is read per object, but a line a worker's cursor fills across two minors keeps the later
+// tag. Every call site sits under `Runtime.gcRecordLevel() > 0`.
+//   rtAge: minors in this major cycle @0 · the line-tag table @8 (reserved on first use) · promoted bytes by
+//   tag @16 (256 words) · surviving bytes by tag @2064 (256 words)
+let rtAge = Runtime.staticStorage(bytes: 4112, align: 8)
+
+// The tag of the minor now starting, reserving the line-tag table on first use.
+fun rtAgeMinorStart(space: RawPtr) -> Int {
+  let tbl: RawPtr = rtAge.load(fromByteOffset: 8)
+  if tbl.isNull {
+    let nb: Int = space.load(fromByteOffset: 8)
+    rtAge.store(rtReserve(nb * 128, 8), toByteOffset: 8)
+  }
+  var n: Int = rtAge.load(fromByteOffset: 0)
+  if n < 255 {
+    n = n + 1
+  }
+  rtAge.store(n, toByteOffset: 0)
+  return n
+}
+
+// Tag the lines [first, last] with this minor's tag (rtMinorClaim, after it marks them).
+fun rtAgeTagLines(first: Int, last: Int) {
+  let tbl: RawPtr = rtAge.load(fromByteOffset: 8)
+  let tag: Int = rtAge.load(fromByteOffset: 0)
+  var li = first
+  while li <= last {
+    tbl.store(tag.uint8, toByteOffset: li)
+    li = li + 1
+  }
+}
+
+// Add a minor's promoted bytes to its tag.
+fun rtAgeMinorEnd(bytes: Int) {
+  let tag: Int = rtAge.load(fromByteOffset: 0)
+  let at = 16 + tag * 8
+  let had: Int = rtAge.load(fromByteOffset: at)
+  rtAge.store(had + bytes, toByteOffset: at)
+}
+
+// A live object the major's trace has just marked: `orig` its address before evacuation (whose line carries
+// the tag), `obj` its address now.
+fun rtAgeLive(space: RawPtr, orig: RawPtr, obj: RawPtr) {
+  let tbl: RawPtr = rtAge.load(fromByteOffset: 8)
+  if tbl.isNull {
+    return
+  }
+  let base: Int = space.load(fromByteOffset: 40)
+  let nb: Int = space.load(fromByteOffset: 8)
+  let a = orig.toInt()
+  if a < base || a >= base + nb * 32768 {
+    return                                       // large and immortal objects have no lines
+  }
+  let tag: UInt8 = tbl.load(fromByteOffset: (a - base) >> 8)
+  if tag.int == 0 {
+    return
+  }
+  let at = 2064 + tag.int * 8
+  let had: Int = rtAge.load(fromByteOffset: at)
+  rtAge.store(had + rtObjSize(obj), toByteOffset: at)
+}
+
+// The bucket of an age: 0, 1, 2, 3, 4–7, 8–15, 16 and over.
+fun rtAgeBucket(age: Int) -> Int {
+  if age < 4 {
+    return age
+  }
+  if age < 8 {
+    return 4
+  }
+  if age < 16 {
+    return 5
+  }
+  return 6
+}
+
+// At a major's end, after its trace: report promoted and surviving bytes by age, then reset for the next
+// cycle. `usedBlocks` bounds the line-tag table's clearing to the blocks ever handed out.
+fun rtAgeMajorEnd(usedBlocks: Int) {
+  let tbl: RawPtr = rtAge.load(fromByteOffset: 8)
+  if tbl.isNull {
+    return
+  }
+  let cycle: Int = rtAge.load(fromByteOffset: 0)
+  let sums = RawPtr.alloc(bytes: 112, align: 8)  // promoted @0, surviving @56, by bucket; off the managed heap
+  var tag = 1
+  while tag <= cycle {
+    let b = rtAgeBucket(cycle - tag) * 8
+    let p: Int = rtAge.load(fromByteOffset: 16 + tag * 8)
+    let l: Int = rtAge.load(fromByteOffset: 2064 + tag * 8)
+    let hp: Int = sums.load(fromByteOffset: b)
+    let hl: Int = sums.load(fromByteOffset: 56 + b)
+    sums.store(hp + p, toByteOffset: b)
+    sums.store(hl + l, toByteOffset: 56 + b)
+    tag = tag + 1
+  }
+  var k = 0
+  while k < 7 {
+    let p: Int = sums.load(fromByteOffset: k * 8)
+    let l: Int = sums.load(fromByteOffset: 56 + k * 8)
+    rtGcCounter(40 + k, p)
+    rtGcCounter(50 + k, l)
+    k = k + 1
+  }
+  sums.free()
+  rtAge.advanced(by: 16).zeroBytes(4096)
+  tbl.zeroBytes(usedBlocks * 128)
+  rtAge.store(0, toByteOffset: 0)
 }

@@ -25,10 +25,11 @@
 // new slab. Collections run with every carrier stopped outside these functions, so they read the pool without
 // the lock.
 //
-// Young lists. A minor scans only the small messages sent since the last collection, from the carriers' young
-// lists, and every large message. A message never changes once sent, and the collection after its send promotes
-// all it references, so an older queued message holds no young reference; every collection leaves the nursery
-// empty, so the lists start over after each one. A major scans every live slot. A slot is on at most one list:
+// Young lists. A minor scans only the small messages on the carriers' young lists, and every large message. A
+// message never changes once sent, so once nothing it references is young it holds no young reference. A
+// message is listed when sent, and a collection unlists each message whose referents are all mature: after a
+// major, every message; after a minor, every message not referencing a survivor the minor kept young
+// (selfhosted-gc.md §11.8). A major scans every live slot. A slot is on at most one list:
 // the send that finds it unlisted adds it, and a slot freed and sent again while listed stays listed. A full
 // list drops its slots freed since. A carrier dropping a slot from its list and another carrier sending in it
 // race on the header: the drop swaps rtMsgSlotFreeListed for rtMsgSlotFree with a compare-and-swap and the send
@@ -357,15 +358,18 @@ fun rtMsgWalkYoung(roots: RawPtr, n0: Int, emitSlots: Int) -> Int {
   return n
 }
 
-// After every collection: the nursery is empty, so no queued message holds a young reference. Each listed slot
-// is unlisted and each young list starts over.
+// After every collection. A queued message that still references a survivor (a minor kept the object young,
+// selfhosted-gc.md §11.8) stays listed, so the next minor walks it again; every other listed slot is unlisted.
+// After a major nothing is young, so every list empties.
 fun rtMsgYoungReset() {
+  let space = rtSpace
   var rec: RawPtr = rtCarriers.load(fromByteOffset: 0)
   while rec.isNull == false {
     let c: RawPtr = rec.load(fromByteOffset: 192)
     if c.isNull == false {
       let k: Int = c.load(fromByteOffset: rtMsgCacheYoung)
       let buf: RawPtr = c.load(fromByteOffset: rtMsgCacheYoung + 16)
+      var kept = 0
       var i = 0
       while i < k {
         let s: RawPtr = buf.load(fromByteOffset: i * 8)
@@ -374,15 +378,38 @@ fun rtMsgYoungReset() {
           s.store(rtMsgSlotFree, toByteOffset: 0)
         } else {
           if h >= rtMsgListed {
-            s.store(h - rtMsgListed, toByteOffset: 0)
+            if rtGcAges > 0 && rtMsgHoldsSurvivor(space, s) {
+              buf.store(s, toByteOffset: kept * 8)   // still young: stays listed
+              kept += 1
+            } else {
+              s.store(h - rtMsgListed, toByteOffset: 0)
+            }
           }
         }
         i += 1
       }
-      c.store(0, toByteOffset: rtMsgCacheYoung)
+      c.store(kept, toByteOffset: rtMsgCacheYoung)
     }
     rec = rec.load(fromByteOffset: 96)
   }
+}
+
+// Whether queued message `msg` references an object in a survivor block.
+fun rtMsgHoldsSurvivor(space: RawPtr, msg: RawPtr) -> Bool {
+  let tid = rtObjTypeId(msg)
+  let k = rtOffsetsList(tid, msg)
+  let offs: RawPtr = rtOffs.load(fromByteOffset: 0)
+  var i = 0
+  while i < k {
+    let off = Runtime.loadInt32(offs, at: i * 4)
+    let w: RawPtr = msg.load(fromByteOffset: off)
+    let u = rtUntag(w)
+    if !rtNotObject(u) && rtInSurvivor(space, u) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
 }
 
 fun rtMsgWalkOne(msg: RawPtr, roots: RawPtr, n0: Int, emitSlots: Int) -> Int {

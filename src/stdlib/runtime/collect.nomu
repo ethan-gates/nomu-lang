@@ -4,7 +4,7 @@
 // ---- Forwarding word + copy primitive (task 150 · rung 3, increment 150.3.6) ----
 // The mechanism evacuation (150.3.7) is built on. The forwarding record is §10.8 (Decided): the new address
 // goes in the stale copy's payload word 0 (offset 8), and header bit 33 flags "forwarded". Header layout:
-// bits 0–31 type-id, bit 32 the verifier's mark, bit 33 forwarded, bits 34–35 the collector's mark (rtTryMarkBare). `rtObjTypeId` already strips all high bits, so
+// bits 0–31 type-id, bit 32 the verifier's mark, bit 33 forwarded, bits 34–35 the collector's mark (rtTryMarkBare), bit 36 the barrier's log bit (carrier.nomu). `rtObjTypeId` already strips all high bits, so
 // size/kind reads keep working on a marked or forwarded header. Overwriting payload word 0 is sound because
 // the object is copied first (size computed before the clobber) and the stale original is only ever read for
 // its forwarding pointer afterward. The payload-word-0 slot exists for every managed type — `rtCheckPayloadWord`
@@ -159,13 +159,17 @@ fun rtImmixEvacMark(space: RawPtr, root: RawPtr) -> RawPtr {
   var wcap = rtGcWorkCap()
   var top = 0
   // Generational: each in-heap survivor is mature after this major, so it is set unlogged here, at its final
-  // address (the major wiped the table first). Large and immortal objects have no log bit.
+  // address. A dead object keeps its bit until its memory is reused, and every allocation writes a whole
+  // header. Large and immortal objects are never unlogged: every minor scans large objects.
   let unlog = rtGenReserve(space) > 0
   let heapLo: Int = space.load(fromByteOffset: 40)
   let nblocks: Int = space.load(fromByteOffset: 8)
   let heapHi = heapLo + nblocks * 32768
   let newRoot = rtEvacuate(space, root)
   if rtTryMarkBare(newRoot) {
+    if Runtime.gcRecordLevel() > 0 {
+      rtAgeLive(space, root, newRoot)            // survival by age (gcreport.nomu)
+    }
     work.store(newRoot, toByteOffset: 0)
     top = 1
   }
@@ -193,7 +197,7 @@ fun rtImmixEvacMark(space: RawPtr, root: RawPtr) -> RawPtr {
     if unlog {
       let a = obj.toInt()
       if a >= heapLo && a < heapHi {
-        rtSetUnlogged(space, obj)
+        rtSetUnlogged(obj)
       }
     }
     if kind == 0 {
@@ -209,6 +213,9 @@ fun rtImmixEvacMark(space: RawPtr, root: RawPtr) -> RawPtr {
           let nc = rtEvacuate(space, child)
           obj.store(nc.advanced(by: childTag), toByteOffset: off)
           if rtTryMarkBare(nc) {
+            if Runtime.gcRecordLevel() > 0 {
+              rtAgeLive(space, child, nc)
+            }
             if top == wcap {
               work = rtStackGrow(work, top)
               wcap = wcap + wcap
@@ -234,6 +241,9 @@ fun rtImmixEvacMark(space: RawPtr, root: RawPtr) -> RawPtr {
           let hnc = rtEvacuate(space, hchild)
           obj.store(hnc.advanced(by: hchildTag), toByteOffset: hat)
           if rtTryMarkBare(hnc) {
+            if Runtime.gcRecordLevel() > 0 {
+              rtAgeLive(space, hchild, hnc)
+            }
             if top == wcap {
               work = rtStackGrow(work, top)
               wcap = wcap + wcap
@@ -265,6 +275,9 @@ fun rtImmixEvacMark(space: RawPtr, root: RawPtr) -> RawPtr {
             let nc = rtEvacuate(space, child)
             obj.store(nc.advanced(by: childTag), toByteOffset: at)
             if rtTryMarkBare(nc) {
+              if Runtime.gcRecordLevel() > 0 {
+                rtAgeLive(space, child, nc)
+              }
               if top == wcap {
                 work = rtStackGrow(work, top)
                 wcap = wcap + wcap
@@ -385,9 +398,6 @@ fun rtImmixCollectRootsDefragGen(space: RawPtr, slotBuf: RawPtr, nslots: Int) ->
   rtClearAllLines(space)
   rtSetupCopyAllocator(space)
   rtGcPhaseClose(11, tp)
-  tp = rtGcPhaseOpen(15)
-  rtClearLogTable(space)                       // freed regions read logged; the trace sets survivors unlogged
-  rtGcPhaseClose(15, tp)
   tp = rtGcPhaseOpen(12)
   var i = 0
   while i < nslots {
@@ -403,6 +413,10 @@ fun rtImmixCollectRootsDefragGen(space: RawPtr, slotBuf: RawPtr, nslots: Int) ->
     i = i + 1
   }
   rtGcPhaseClose(12, tp)
+  if Runtime.gcRecordLevel() > 0 {
+    let used: Int = space.load(fromByteOffset: 32)
+    rtAgeMajorEnd(used)                          // survival by age (gcreport.nomu)
+  }
   tp = rtGcPhaseOpen(13)
   rtImmixSweepBlocks(space)
   rtGcPhaseClose(13, tp)
@@ -431,10 +445,11 @@ fun rtImmixCollectRootsDefragGen(space: RawPtr, slotBuf: RawPtr, nslots: Int) ->
 let rtFwdBit = 8589934592                      // 2^33
 let rtMarkBits = 51539607552                   // bits 34–35
 
-// The survivor of `obj` for a minor. A nursery object is claimed and copied, or, when another call claimed it,
-// its copy is read once published; anything else (mature, off-heap) comes back unchanged. The result is the
-// survivor's address plus 1 when this call made the copy, so the caller alone pushes it for scanning. The copy
-// goes into worker `w`'s blocks.
+// The survivor of `obj` for a minor. A young object (in a source block) is claimed and copied, or, when another
+// call claimed it, its copy is read once published; anything else (mature, off-heap, a copy made this minor)
+// comes back unchanged. The result is the survivor's address plus 1 when this call made the copy, so the caller
+// alone pushes it for scanning. The copy goes into worker `w`'s blocks: a survivor block one age older while the
+// source's age is below rtGcAges and survivors are within their cap (selfhosted-gc.md §11.8), else mature space.
 fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
   let base: Int = space.load(fromByteOffset: 40)
   let nb: Int = space.load(fromByteOffset: 8)
@@ -445,7 +460,16 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
   if a >= base + nb * 32768 {
     return obj
   }
-  if rtBlockState(space, (a - base) / 32768) != 3 {
+  let st = rtBlockState(space, (a - base) / 32768)
+  var srcAge = -1                    // a source's age: eden 3, age 1 7, age 2 8 (rtImmixCollectMinor)
+  if st == 3 {
+    srcAge = 0
+  } else if st == 7 {
+    srcAge = 1
+  } else if st == 8 {
+    srcAge = 2
+  }
+  if srcAge < 0 {
     return obj                       // mature, or a copy made this minor
   }
   var result = obj
@@ -457,17 +481,33 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
       let got: Int = obj.atomicCas(h, clean + rtFwdBit + rtMarkBits, atByteOffset: 0)
       if got == h {
         let size = rtObjSize(obj)                  // a buffer's cap is payload word 0: read before the clobber
-        let dst = rtImmixAllocOn(space, w, size)
+        var dst = RawPtr.null
+        if srcAge < rtGcAges {
+          dst = rtSurvivorAlloc(space, w, srcAge + 1, size)   // null past the survivors' cap: promote instead
+        }
+        let young = !dst.isNull
+        if !young {
+          dst = rtImmixAllocOn(space, w, size)
+        }
         if dst.isNull {
           Runtime.fatal("nomu: a minor collection found no room to promote into")
         }
         rtCopyWords(dst, obj, size)
-        dst.store(clean + rtMarkValue() * rtMarkUnit, toByteOffset: 0)   // marked this cycle, not forwarded
+        // Marked this cycle, not forwarded. A promoted copy is unlogged, so a store of a young object into it is
+        // remembered; a survivor stays logged, since it is young. Set before the publish, so no worker reads
+        // the copy's header without it.
+        var hdr = clean + rtMarkValue() * rtMarkUnit
+        if !young {
+          hdr = hdr | rtLogBitMask
+        }
+        dst.store(hdr, toByteOffset: 0)
         obj.store(dst, toByteOffset: 8)
         obj.atomicStore(clean + rtFwdBit, toByteOffset: 0)                // publish: forwarded, word 0 set
-        // The copy is mature: its lines are taken until the next major, and it is unlogged, so a store of a
-        // young object into it is remembered. Both lie in w's own block, so no other worker writes them, and no
-        // worker reads them during the trace, so they follow the publish. The copy is in the heap, so its lines
+        if young {
+          return dst.advanced(by: 1)               // a survivor marks no lines
+        }
+        // The copy is mature: its lines are taken until the next major. They lie in w's own block, so no other
+        // worker writes them, and no worker reads them during the trace, so they follow the publish. The copy is in the heap, so its lines
         // are marked with no range check (rtMarkObjLines has one). Most objects span one or two lines, marked
         // by two stores; a loop over every line compiles to a memset call per object.
         let lines: RawPtr = space.load(fromByteOffset: 16)
@@ -481,7 +521,9 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
           lines.store(1.uint8, toByteOffset: li)
           li = li + 1
         }
-        rtSetUnlogged(space, dst)
+        if Runtime.gcRecordLevel() > 0 {
+          rtAgeTagLines(first, last)                 // survival by age (gcreport.nomu)
+        }
         result = dst.advanced(by: 1)
         trying = false
       }
@@ -494,10 +536,68 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
   return result
 }
 
-// Forward one managed slot at `fieldAddr` for a minor GC: claim the referent (copies it to mature iff it is in
-// the nursery), rewrite the slot in place, and push a copy this call made onto worker `w`'s work stack (`count`
-// entries). Returns the updated count. A mature/off-heap referent is unchanged and not pushed — a minor GC
-// never scans the mature space.
+// Space for a survivor of age `age` (1 or 2), `n` bytes, from worker `w`'s survivor cursor of that age, or null
+// when this minor's survivors have reached their cap. The cursor bumps through whole clean blocks it takes
+// under rtCopyLock and tags with the age's state (5 or 6), so they are the next minor's sources.
+fun rtSurvivorAlloc(space: RawPtr, w: RawPtr, age: Int, n: Int) -> RawPtr {
+  let cur = w.advanced(by: 96 + age * 32)
+  let need = (n + 7) / 8 * 8
+  let at: Int = cur.load(fromByteOffset: 0)
+  let lim: Int = cur.load(fromByteOffset: 8)
+  if at + need <= lim {
+    cur.store(at + need, toByteOffset: 0)
+    let heap: RawPtr = space.load(fromByteOffset: 0)
+    return heap.advanced(by: at)
+  }
+  let job = rtMinorJob
+  let full: Int = job.atomicLoad(fromByteOffset: 96)
+  if full != 0 {
+    return RawPtr.null                           // survivors are at their cap: promote, with no lock
+  }
+  let reserved: Int = space.load(fromByteOffset: 8)
+  rtSchedMutexLockAt(rtCopyLock)
+  let taken: Int = job.load(fromByteOffset: 80)
+  let cap: Int = job.load(fromByteOffset: 88)
+  var nb = -1
+  if taken >= cap {
+    job.atomicStore(1, toByteOffset: 96)
+  } else {
+    nb = rtNextAllocBlock(space, reserved, false)    // clean blocks only: a survivor block is reclaimed whole
+    if nb >= 0 {
+      rtSetBlockState(space, nb, 4 + age)
+      job.store(taken + 1, toByteOffset: 80)
+      let took: Int = job.load(fromByteOffset: 72)
+      job.store(took + 1, toByteOffset: 72)
+    }
+  }
+  rtSchedMutexUnlockAt(rtCopyLock)
+  if nb < 0 {
+    return RawPtr.null
+  }
+  cur.store(nb * 32768 + need, toByteOffset: 0)
+  cur.store(nb * 32768 + 32768, toByteOffset: 8)
+  cur.store(nb, toByteOffset: 16)
+  let heap: RawPtr = space.load(fromByteOffset: 0)
+  return heap.advanced(by: nb * 32768)
+}
+
+// Whether `p` lies in a survivor block (states 5 and 6): young after the minor that copied it.
+fun rtInSurvivor(space: RawPtr, p: RawPtr) -> Bool {
+  let base: Int = space.load(fromByteOffset: 40)
+  let nb: Int = space.load(fromByteOffset: 8)
+  let a = p.toInt()
+  if a < base || a >= base + nb * 32768 {
+    return false
+  }
+  let st = rtBlockState(space, (a - base) / 32768)
+  return st == 5 || st == 6
+}
+
+// Forward one managed slot at `fieldAddr` for a minor GC: claim the referent (copies it iff it is young),
+// rewrite the slot in place, and push a copy this call made onto worker `w`'s work stack (`count` entries).
+// Returns the updated count. A mature/off-heap referent is unchanged and not pushed — a minor GC never scans
+// the mature space. While `w` scans an old object (w+96), a slot left pointing at a survivor flags it (w+104),
+// so the object is carried to the next minor's remembered set (selfhosted-gc.md §11.8).
 fun rtMinorForward(space: RawPtr, w: RawPtr, fieldAddr: RawPtr, count: Int) -> Int {
   let oldWord: RawPtr = fieldAddr.load(fromByteOffset: 0)
   let oldTag = rtRefTag(oldWord)
@@ -511,7 +611,11 @@ fun rtMinorForward(space: RawPtr, w: RawPtr, fieldAddr: RawPtr, count: Int) -> I
   let new = got.advanced(by: 0 - won)
   let moved = !new.eq(old)
   if moved {
-    fieldAddr.store(new.advanced(by: oldTag), toByteOffset: 0)      // fix the slot to the survivor's mature address
+    fieldAddr.store(new.advanced(by: oldTag), toByteOffset: 0)      // fix the slot to the survivor's new address
+    let oldCtx: Int = w.load(fromByteOffset: 96)
+    if oldCtx != 0 && rtInSurvivor(space, new) {
+      w.store(1, toByteOffset: 104)
+    }
     if won == 1 {
       rtQueuePush(w.advanced(by: 32), count, new)   // copied here → push for scanning (grows if full)
       return count + 1
@@ -666,24 +770,33 @@ fun rtMinorScanObj(space: RawPtr, w: RawPtr, obj: RawPtr, count0: Int) -> Int {
 // Each promoted object's lines are marked, so the rule the heap verifier checks holds between majors: a
 // reachable object in a recyclable block lies on marked lines, which no allocator hands out.
 fun rtImmixCollectMinor(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: Int, remBuf: RawPtr, nrem: Int) -> Int {
-  // From-space = the NURSERY blocks; turn each into a DEFRAG_SOURCE so rtMinorClaim copies its objects.
+  // From-space = the young blocks, each made a source with its age, which rtMinorClaim reads: eden (NURSERY, 4)
+  // → 3, survivors of age 1 (5) → 7, of age 2 (6) → 8.
   let fc: Int = space.load(fromByteOffset: 32)
   var bi = 0
   while bi < fc {
-    if rtBlockState(space, bi) == 4 {
+    let st = rtBlockState(space, bi)
+    if st == 4 {
       rtSetBlockState(space, bi, 3)
+    } else if st == 5 {
+      rtSetBlockState(space, bi, 7)
+    } else if st == 6 {
+      rtSetBlockState(space, bi, 8)
     }
     bi = bi + 1
   }
   // Each remembered object is unlogged here, before the trace, so a store into it next cycle is remembered
-  // again. Serial: mature neighbours share a log byte, which two workers would rewrite at once.
+  // again.
   var r = 0
   while r < nrem {
     let robj: RawPtr = remBuf.load(fromByteOffset: r * 8)
     if !robj.isNull {
-      rtSetUnlogged(space, robj)
+      rtSetUnlogged(robj)
     }
     r = r + 1
+  }
+  if Runtime.gcRecordLevel() > 0 {
+    let tag = rtAgeMinorStart(space)             // survival by age (gcreport.nomu)
   }
   // Open the job. Helpers may join only past the threshold, and while the coordinator's trace is open.
   let job = rtMinorJob
@@ -695,6 +808,15 @@ fun rtImmixCollectMinor(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: I
   job.store(0, toByteOffset: 40)                 // helpers allowed to join: none until the recruit sizes the team
   job.store(sched, toByteOffset: 56)
   job.store(0, toByteOffset: 72)                 // blocks the copy cursors take in this minor (rtNextHole)
+  job.store(0, toByteOffset: 80)                 // survivor blocks taken (rtSurvivorAlloc)
+  // Survivors fill at most an eighth of the reserve; past it a minor promotes. Against a quarter, an eighth
+  // promoted less over binary-trees depth 19 (12 majors to 33) and matched or beat it elsewhere.
+  var survivorCap = rtGenReserve(space) / 8
+  if survivorCap < 1 {
+    survivorCap = 1
+  }
+  job.store(survivorCap, toByteOffset: 88)
+  job.atomicStore(0, toByteOffset: 96)           // survivors not yet at their cap
   job.atomicStore(0, toByteOffset: 128)          // the next stack slot to claim
   job.atomicStore(0, toByteOffset: 136)          // the next remembered object to claim
   job.atomicStore(0, toByteOffset: 144)          // the large-object list, unclaimed
@@ -723,30 +845,60 @@ fun rtImmixCollectMinor(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: I
   }
   var promoted = 0
   var promotedBytes = 0
+  var youngBytes = 0
+  rtCarried.store(0, toByteOffset: 16)           // this minor read the last carried set as remembered
   var wi = 0
   while wi < joined {
     let rec = rtCopyWorker(space, wi)
     let np: Int = rec.load(fromByteOffset: 48)
     let nbytes: Int = rec.load(fromByteOffset: 56)
+    let yb: Int = rec.load(fromByteOffset: 88)
     promoted = promoted + np
     promotedBytes = promotedBytes + nbytes
+    youngBytes = youngBytes + yb
+    // The worker's carry list joins the carried set, each object logged so the barrier does not list it again.
+    let nc: Int = rec.load(fromByteOffset: 192)
+    let cb: RawPtr = rec.load(fromByteOffset: 112)
+    var ci = 0
+    while ci < nc {
+      let cobj: RawPtr = cb.load(fromByteOffset: ci * 8)
+      rtClearLogged(cobj)
+      rtCarriedPush(cobj)
+      ci = ci + 1
+    }
+    rec.store(0, toByteOffset: 192)
     wi = wi + 1
   }
+  // Every record's survivor cursors start afresh: the blocks they part-filled are next minor's sources.
+  wi = 0
+  while wi <= rtCarrierCount {
+    let rec = rtCopyWorker(space, wi)
+    rtCopyCursorReset(rec.advanced(by: 128))
+    rtCopyCursorReset(rec.advanced(by: 160))
+    wi = wi + 1
+  }
+  let carried: Int = rtCarried.load(fromByteOffset: 16)
+  rtGcCounter(9, youngBytes)
+  rtGcCounter(10, carried)
   rtGcCounter(5, promotedBytes)
   rtGcCounter(6, joined)
+  if Runtime.gcRecordLevel() > 0 {
+    rtAgeMinorEnd(promotedBytes)
+  }
   if Runtime.gcRecordLevel() > 0 {
     let shared: Int = job.atomicLoad(fromByteOffset: 576)
     let slept: Int = job.atomicLoad(fromByteOffset: 584)
     rtGcCounter(7, shared)
     rtGcCounter(8, slept)
   }
-  // Reclaim the emptied nursery blocks (every live object promoted out) onto the free list; mature blocks are
-  // left untouched (not swept).
+  // Reclaim the emptied source blocks (every live object copied out) onto the free list; mature and survivor
+  // blocks are left untouched (not swept).
   let tp = rtGcPhaseOpen(9)
   let fl: RawPtr = space.load(fromByteOffset: 88)
   var bj = 0
   while bj < fc {
-    if rtBlockState(space, bj) == 3 {
+    let st = rtBlockState(space, bj)
+    if st == 3 || st == 7 || st == 8 {
       rtSetBlockState(space, bj, 0)
       let top: Int = space.load(fromByteOffset: 96)
       fl.store(bj, toByteOffset: top * 8)
@@ -754,7 +906,8 @@ fun rtImmixCollectMinor(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: I
     }
     bj = bj + 1
   }
-  space.store(0, toByteOffset: 136)              // the nursery is empty again
+  let survivorBlocks: Int = job.load(fromByteOffset: 80)
+  space.store(survivorBlocks, toByteOffset: 136) // the nursery holds the survivors; eden gets the rest
   rtGcPhaseClose(9, tp)
   return promoted
 }
@@ -764,6 +917,8 @@ fun rtImmixCollectMinor(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: I
 //   0 space · 8 stack slots · 16 their count · 24 remembered set · 32 its count · 40 helpers allowed to join
 //   48 open: 1 while helpers may join · 56 the scheduler, whose stw-gen futex the parked carriers wait on
 //   64 the blocks the last minor's copies took · 72 those this minor's have taken so far (under rtCopyLock)
+//   80 survivor blocks this minor has taken · 88 their cap (rtSurvivorAlloc, under rtCopyLock) · 96 1 once
+//      they reach it, read without the lock
 //   128 the next stack slot to claim · 136 the next remembered object · 144 the large-object list, 1 once claimed
 //   256 the pool's lock · 264 its chunks (a list), both touched only under the lock
 //   384 idle workers · 392 those asleep on the chunk count
@@ -772,6 +927,22 @@ fun rtImmixCollectMinor(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: I
 //   640 the pool's chunk count, which idle workers poll and sleep on, on a line apart from the lock's
 // A chunk is {next @0, count @8, entries @16}, rtMinorChunk entries, malloc-backed.
 let rtMinorJob = Runtime.staticStorage(bytes: 768, align: 128)
+
+// The carried set: old objects a minor left pointing at survivors, read with the next minor's remembered set
+// and emptied by it, and by a major (selfhosted-gc.md §11.8). {base @0, cap @8} is a handle for rtQueuePush;
+// the count is @16. Malloc-backed, off the managed heap.
+let rtCarried = Runtime.staticStorage(bytes: 24, align: 8)
+
+fun rtCarriedPush(obj: RawPtr) {
+  let base: RawPtr = rtCarried.load(fromByteOffset: 0)
+  if base.isNull {
+    rtCarried.store(RawPtr.alloc(bytes: 1024 * 8, align: 8), toByteOffset: 0)
+    rtCarried.store(1024, toByteOffset: 8)
+  }
+  let n: Int = rtCarried.load(fromByteOffset: 16)
+  rtQueuePush(rtCarried, n, obj)
+  rtCarried.store(n + 1, toByteOffset: 16)
+}
 let rtMinorDone = 1099511627776                  // 2^40
 let rtMinorChunk = 256
 let rtMinorClaimRange = 64                       // root entries a worker claims at a time
@@ -789,7 +960,7 @@ fun rtMinorHelp() {
   if open == 0 {
     return
   }
-  let most: Int = job.load(fromByteOffset: 40)
+  let most: Int = job.atomicLoad(fromByteOffset: 40)  // raised during the minor by rtMinorGrow
   var idx = -1
   var trying = true
   while trying {
@@ -816,8 +987,8 @@ fun rtMinorHelp() {
 // Open the job to a team of helpers and wake them, from the carriers parked at this stop (rtMinorHelp). The
 // team is one helper for every rtMinorBlocksPerHelper blocks the last minor's copies took, at least one, at most
 // rtGcThreads − 1: past what a minor's work can spread over, more helpers spin and contend (HotSpot sizes its
-// GC threads by heap size the same way). A minor larger than the last gets a small team once. With
-// rtGcParallelMin 0, a stress setting, the team is every helper.
+// GC threads by heap size the same way). A minor larger than the last starts with a small team and grows it
+// (rtMinorGrow). With rtGcParallelMin 0, a stress setting, the team is every helper.
 fun rtMinorRecruit(job: RawPtr) {
   let last: Int = job.load(fromByteOffset: 64)
   var n = last / rtMinorBlocksPerHelper
@@ -840,6 +1011,30 @@ fun rtMinorRecruit(job: RawPtr) {
       k = k + 1
     }
   }
+}
+
+// Grow an open minor's team to what this minor's copies so far call for, by the measure rtMinorRecruit sizes
+// the next minor's team by: one helper for every rtMinorBlocksPerHelper blocks taken. A large minor after small
+// ones (a tree built after a run of near-empty minors) would otherwise run on the team the last minor sized.
+// Returns false once the team is every helper, when there is nothing left to grow.
+fun rtMinorGrow(job: RawPtr) -> Bool {
+  let most: Int = job.atomicLoad(fromByteOffset: 40)
+  let took: Int = job.load(fromByteOffset: 72)   // read without the copy lock: an estimate
+  var n = took / rtMinorBlocksPerHelper
+  if n > rtGcThreads - 1 {
+    n = rtGcThreads - 1
+  }
+  if n > most {
+    job.atomicStore(n, toByteOffset: 40)
+    let sched: RawPtr = job.load(fromByteOffset: 56)
+    let gw = sched.advanced(by: 152)
+    var k = most
+    while k < n {
+      Runtime.futexWake(at: gw, all: false)
+      k = k + 1
+    }
+  }
+  return n < rtGcThreads - 1
 }
 
 // One worker's part of a minor, on worker record `w`: claim ranges of the roots, then trace depth-first from
@@ -914,7 +1109,10 @@ fun rtMinorWork(space: RawPtr, job: RawPtr, w: RawPtr, coord: Bool) {
       while r < end {
         let robj: RawPtr = remBuf.load(fromByteOffset: r * 8)
         if !robj.isNull {
+          w.store(1, toByteOffset: 96)           // old: a slot left at a survivor carries it (rtMinorForward)
           count = rtMinorScanObj(space, w, robj, count)
+          w.store(0, toByteOffset: 96)
+          rtMinorCarryIfYoung(w, robj)
         }
         r = r + 1
       }
@@ -951,34 +1149,62 @@ fun rtMinorWork(space: RawPtr, job: RawPtr, w: RawPtr, coord: Bool) {
   // copy's lines and log bit were set by its copier (rtMinorClaim). Every 32 objects the worker looks for idle
   // workers and an empty pool, and gives them the bottom of its stack, the work nearest the roots. The
   // coordinator recruits once its scanned objects reach what the roots left of rtGcParallelMin, with work to
-  // spare.
+  // spare, then every rtGcParallelMin objects grows the team to what the minor's copies so far call for.
   if coord {
     rtGcPhaseClose(6, tp)
     tp = rtGcPhaseOpen(7)
   }
-  var scanned = 0
+  var scanned = 0                                // promoted objects popped, and their bytes when recording
   var scannedBytes = 0
+  var youngBytes = 0                             // survivors' bytes, when recording
+  var popped = 0
+  var grow = -1                                  // the coordinator's next look at growing the team (rtMinorGrow)
   var tracing = true
   while tracing {
     if count > 0 {
       count = count - 1
       let qbase: RawPtr = w.load(fromByteOffset: 32)
       let obj: RawPtr = qbase.load(fromByteOffset: count * 8)
-      scanned = scanned + 1
-      if Runtime.gcRecordLevel() > 0 {           // the report's bytes; folds away unless recording
-        scannedBytes = scannedBytes + rtObjSize(obj)
+      var old = true                             // promoted: in a mature block
+      if rtGcAges > 0 {
+        old = !rtInSurvivor(space, obj)
       }
-      count = rtMinorScanObj(space, w, obj, count)
-      if (scanned & 31) == 0 && count >= 2 {    // every 32 objects, with work to spare: share, or recruit
+      if old {
+        scanned = scanned + 1
+        if Runtime.gcRecordLevel() > 0 {         // the report's bytes; folds away unless recording
+          scannedBytes = scannedBytes + rtObjSize(obj)
+        }
+      } else if Runtime.gcRecordLevel() > 0 {
+        youngBytes = youngBytes + rtObjSize(obj)
+      }
+      if old && rtGcAges > 0 {
+        w.store(1, toByteOffset: 96)             // a promoted object with a child kept young is carried
+        count = rtMinorScanObj(space, w, obj, count)
+        w.store(0, toByteOffset: 96)
+        rtMinorCarryIfYoung(w, obj)
+      } else {
+        count = rtMinorScanObj(space, w, obj, count)
+      }
+      popped = popped + 1
+      if (popped & 31) == 0 && count >= 2 {     // every 32 objects, with work to spare: share, or recruit
         let idle: Int = job.atomicLoad(fromByteOffset: 384)
         if idle > 0 {
           let pooled: Int = job.atomicLoad(fromByteOffset: 640)
           if pooled == 0 {
             count = rtMinorShare(job, w, count)
           }
-        } else if recruit >= 0 && scanned >= recruit {
+        } else if recruit >= 0 && popped >= recruit {
           rtMinorRecruit(job)
           recruit = -1
+          let most: Int = job.atomicLoad(fromByteOffset: 40)
+          if most < rtGcThreads - 1 {
+            grow = popped + rtGcParallelMin
+          }
+        } else if grow > 0 && popped >= grow {
+          grow = -1
+          if rtMinorGrow(job) {
+            grow = popped + rtGcParallelMin
+          }
         }
       }
     } else {
@@ -991,6 +1217,25 @@ fun rtMinorWork(space: RawPtr, job: RawPtr, w: RawPtr, coord: Bool) {
   }
   w.store(scanned, toByteOffset: 48)
   w.store(scannedBytes, toByteOffset: 56)
+  w.store(youngBytes, toByteOffset: 88)
+}
+
+// After scanning old object `obj`: when one of its slots was left pointing at a survivor (w+104), put it on w's
+// carry list, for the next minor's remembered set (selfhosted-gc.md §11.8).
+fun rtMinorCarryIfYoung(w: RawPtr, obj: RawPtr) {
+  let saw: Int = w.load(fromByteOffset: 104)
+  if saw == 0 {
+    return
+  }
+  w.store(0, toByteOffset: 104)
+  let base: RawPtr = w.load(fromByteOffset: 112)
+  if base.isNull {
+    w.store(RawPtr.alloc(bytes: 1024 * 8, align: 8), toByteOffset: 112)
+    w.store(1024, toByteOffset: 120)
+  }
+  let n: Int = w.load(fromByteOffset: 192)
+  rtQueuePush(w.advanced(by: 112), n, obj)
+  w.store(n + 1, toByteOffset: 192)
 }
 
 // Move the bottom of worker `w`'s stack (`count` entries, at least 2) into a chunk on the pool: half, at most a
@@ -1109,6 +1354,7 @@ fun nomuSchedStwCollectDefrag(sched: RawPtr) -> Int {
   // When generational is active (rtGenReserve > 0 — the default) a defrag major is also the minor/major
   // escalation target (150.4.4), so re-establish the log-bit invariant post-collection; when disabled
   // (NOMU_NURSERY_RESERVE negative) the plain defrag runs unchanged (the pre-generational path).
+  rtCarried.store(0, toByteOffset: 16)          // after a major nothing is young, so nothing is carried
   if rtGenReserve(space) > 0 {
     rtImmixCollectRootsDefragGen(space, slots, ns)
   } else {
@@ -1149,8 +1395,15 @@ fun nomuSchedStwCollectMinor(sched: RawPtr) -> Int {
   let slots: RawPtr = roots.load(fromByteOffset: 0)
   let td = rtGcPhaseOpen(3)
   let remTotal = rtCarriersModBufTotal()
-  let rem = RawPtr.alloc(bytes: remTotal * 8 + 8, align: 8)   // exactly the remembered set (+8: never zero bytes)
-  let nrem = rtCarriersDrainModBufs(rem)
+  let ncarried: Int = rtCarried.load(fromByteOffset: 16)
+  // Exactly the remembered set (+8: never zero bytes): the mod-buffers, then the carried set (§11.8).
+  let rem = RawPtr.alloc(bytes: (remTotal + ncarried) * 8 + 8, align: 8)
+  var nrem = rtCarriersDrainModBufs(rem)
+  if ncarried > 0 {
+    let cbase: RawPtr = rtCarried.load(fromByteOffset: 0)
+    rem.advanced(by: nrem * 8).copyBytes(from: cbase, byteCount: ncarried * 8)
+    nrem = nrem + ncarried
+  }
   rtGcPhaseClose(3, td)
   rtGcCounter(1, ns)
   rtGcCounter(3, nrem)

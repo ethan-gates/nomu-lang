@@ -14,7 +14,7 @@
 //     freeCursor: Int @32, heapBaseInt: Int @40, copyWorkers: RawPtr @48, (unused) @56,
 //     losHead: RawPtr @64, (unused) @72, (unused) @80, freeList: RawPtr @88,
 //     freeListTop: Int @96, scanBlock: Int @104, defragTable: RawPtr @112, poolLock: Int @120,
-//     nurseryReserve: Int @128, nurseryUsed: Int @136, logbitTable: RawPtr @144, recorder: RawPtr @152,
+//     nurseryReserve: Int @128, nurseryUsed: Int @136, (unused) @144, recorder: RawPtr @152,
 //     heapLimit: Int @160, losBytes: Int @168, liveBlocks: Int @176, returnedTable: RawPtr @184,
 //     returnedBlocks: Int @192 }.
 // returnedTable has a byte per block, 1 when the block's pages were returned to the OS (rtHeapReturnFree);
@@ -47,16 +47,10 @@
 // under this plan (rtNextAllocBlock). 150.4.1 lands this substrate non-collecting (no minor GC yet, so the reserve bound is not
 // enforced); the minor-collection driver keying off the NURSERY tag is 150.4.3.
 //
-// logbitTable @144 (task 150 · 150.4.2) is the self-hosted log-bit side table for the object-remembering
-// write barrier (§11.2), one bit per 8-byte region (log_region = 3, matching MMTk's global unlog-bit
-// granularity so the inline fast path — `__nomu_write_barrier`, LLVMGenRuntime.swift — reads it verbatim).
-// A bit is 1 when the object is *unlogged* (mature, needs remembering on its first mutation) and 0 when
-// logged (young objects, and mature objects already remembered this cycle). The table starts all-0
-// (a zeroed reservation): young objects never trip the barrier. Promotion sets the unlogged bit (150.4.3);
-// 150.4.2 sets it only via the rtSetUnlogged test hook. The inline barrier indexes this table by the object's
-// offset in the reservation (and skips objects outside it), through `rtBarrierRange`, filled at startup
-// from the runtime's one space (`rtSpace`). The barrier slow path
-// (rtGcRemember) clears the bit and appends the object to the carrier's mod-buffer (the remembered set).
+// The object-remembering write barrier's log bit is header bit 36 (§11.2, `carrier.nomu`): 1 when the object
+// is *unlogged* (mature, needs remembering on its first mutation), 0 when logged (young objects, and mature
+// objects already remembered this cycle). Promotion and the major's trace set it; the barrier's slow path
+// (rtGcRemember) clears it and appends the object to the carrier's mod-buffer (the remembered set).
 //
 // Multi-carrier split (150.3.10.1): mutators allocate through per-carrier TLABs, not this descriptor. The
 // allocCursor/allocLimit/allocBlock/allocLine fields above are the *collector's* single-threaded copy
@@ -85,9 +79,6 @@ fun rtImmixNew(heap: RawPtr, numBlocks: Int, limitBlocks: Int) -> RawPtr {
   let freeList = rtReserve(numBlocks * 8, 8)
   let defragTable = rtReserve(numBlocks, 8)
   let returnedTable = rtReserve(numBlocks, 8)
-  // Log-bit side table (150.4.2): one bit per 8-byte region = one byte per 64 heap bytes = 512 bytes per
-  // 32 KiB block, plus a word of slack for the top-of-heap boundary index. Zero → all objects logged.
-  let logbitTable = rtReserve(numBlocks * 512 + 64, 8)
   let ctl = RawPtr.alloc(bytes: 200, align: 8)
   ctl.store(heap, toByteOffset: 0)
   ctl.store(numBlocks, toByteOffset: 8)
@@ -108,7 +99,7 @@ fun rtImmixNew(heap: RawPtr, numBlocks: Int, limitBlocks: Int) -> RawPtr {
   ctl.store(0, toByteOffset: 120)            // poolLock (150.3.10.1): shared-pool + LOS futex mutex, unlocked
   ctl.store(0, toByteOffset: 128)            // nurseryReserve (150.4), set with the limit below
   ctl.store(0, toByteOffset: 136)            // nurseryUsed: NURSERY blocks acquired since the last collection
-  ctl.store(logbitTable, toByteOffset: 144)  // logbitTable (150.4.2): write-barrier log-bit side table
+  ctl.store(0, toByteOffset: 144)    // unused
   ctl.store(RawPtr.null, toByteOffset: 152)  // recorder: null unless `gc.record` is on
   ctl.store(0, toByteOffset: 168)            // losBytes
   ctl.store(0, toByteOffset: 176)            // liveBlocks
@@ -447,16 +438,22 @@ fun rtNextRecyclable(space: RawPtr) -> Int {
 
 // ---- The collector's worker records ----
 // One record for each thread that may copy in a collection: the coordinator (record 0) and each carrier
-// (selfhosted-gc.md §11.7). A record is 128 bytes, a cache line on Apple silicon, so workers share none:
+// (selfhosted-gc.md §11.7). A record is 256 bytes, two cache lines on Apple silicon, so workers share none:
 //   0  the copy cursor: cursor @0, limit @8 (heap-relative offsets bounding the current hole, 0/0 → refill),
 //      block @16 (−1 = none), line @24 (the next line to scan for holes)
 //   32 the minor's work stack: base @32, cap @40 (a handle for rtQueuePush)
 //   48 the objects this worker scanned in the last minor · 56 their bytes, when the collector records
 //   64 this worker's offset list (rtOffsetsListIn): offsets @64, buffer @72, capacity @80
+//   88 the bytes this worker kept young in the last minor, when the collector records
+//   96 1 while the object being scanned is old (mature or remembered) · 104 1 once one of its slots points at a
+//      survivor, so it goes on the carry list (§11.8)
+//   112 the carry list: base @112, cap @120 (a handle for rtQueuePush), count @192
+//   128 the survivor cursor of age 1, 160 of age 2: cursor @0, limit @8 (heap-relative offsets), block @16
+//      (−1 = none); reset at every minor's end, since a survivor block becomes a source at the next minor
 // A worker bumps within its own block and takes whole blocks under rtCopyLock, so the lines it marks and the
 // log bits of the objects it copies are its own. The cursors keep their place from one minor to the next;
 // a major resets them (rtCopyWorkersReset).
-let rtCopyWorkerBytes = 128
+let rtCopyWorkerBytes = 256
 
 // The worker records, one for the coordinator and one for each carrier, cursors reset.
 fun rtCopyWorkersNew() -> RawPtr {
@@ -470,6 +467,13 @@ fun rtCopyWorkersNew() -> RawPtr {
     rec.store(0, toByteOffset: 40)
     rec.store(RawPtr.null, toByteOffset: 72)   // no offset buffer until an object with shaped fields needs one
     rec.store(0, toByteOffset: 80)
+    rec.store(0, toByteOffset: 96)
+    rec.store(0, toByteOffset: 104)
+    rec.store(RawPtr.null, toByteOffset: 112)  // no carry list until an old object points at a survivor
+    rec.store(0, toByteOffset: 120)
+    rec.store(0, toByteOffset: 192)
+    rtCopyCursorReset(rec.advanced(by: 128))
+    rtCopyCursorReset(rec.advanced(by: 160))
     w = w + 1
   }
   return t
@@ -495,6 +499,9 @@ fun rtCopyWorkersReset(space: RawPtr) {
   while w <= rtCarrierCount {
     let rec = rtCopyWorker(space, w)
     rtCopyCursorReset(rec)
+    rtCopyCursorReset(rec.advanced(by: 128))
+    rtCopyCursorReset(rec.advanced(by: 160))
+    rec.store(0, toByteOffset: 192)             // the carry list empties: after a major nothing is young
     let st: RawPtr = rec.load(fromByteOffset: 32)
     if !st.isNull {
       st.free()
