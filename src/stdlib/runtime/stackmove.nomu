@@ -7,7 +7,7 @@
 // does it, on its own stack, holding the scheduler lock, just before it switches the fiber back in. What is
 // fixed is what the frame contract names (`design/internals/frames-contract.md`): the saved stack and frame
 // pointers in the fiber's context, the frame-pointer chain, the anchor, the shadow-stack list, every recorded
-// root slot whose word points into the old stack, and the base pointer (x19) of each frame the frame index
+// root slot whose word points into the old stack, and the base pointer (x19) of each frame the frame table
 // says uses one, wherever it is kept. No other callee-saved register is adjusted: a word there has no
 // recorded kind, and an address held in one across a stop is what the compiler must rule out.
 //
@@ -684,8 +684,8 @@ fun rtStackMoveTo(fib: RawPtr, bytes: Int, cache: RawPtr) {
       chaining = false
     } else {
       let cached = rtFrameCached(cache, pc)
-      let e: Int = cached.load(fromByteOffset: 16)
-      if e >= 0 {
+      let e: RawPtr = cached.load(fromByteOffset: 8)
+      if !e.isNull {
         if rtFactBasePointer(e) {
           rtStackAdjustAt(x19At, lo, hi, delta)
         }

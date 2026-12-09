@@ -1,7 +1,7 @@
 # Unused code with safepoints survives dead stripping
 
-**Avenue:** Perf · **Type/Lifecycle:** `link · binary size` · **Size:** M · **Status:** needs-design (low
-priority) · **Source:** found in [158](158-gc-packaging.md).5, closed there as 158.7.
+**Avenue:** Perf · **Type/Lifecycle:** `link · binary size` · **Size:** M · **Status:** done, by
+[247](247-frame-table.md) · **Source:** found in [158](158-gc-packaging.md).5, closed there as 158.7.
 
 ## What
 
@@ -20,6 +20,12 @@ function entry to its symbol through the object's original relocations and the l
 entries whose function was stripped. To check: that the linker keeps the stack-map data itself when nothing
 refers to it (or mark it so); the effect on cached object bytes and `--check-reproducible`; and how much a
 typical binary shrinks, measured first to size the work.
+
+## Result
+
+Closed by [247](247-frame-table.md): each function's frame table entry is its own `live_support` atom
+referencing only the function, so the linker strips an unused function with stops like any other. Binaries
+shrank by about half (binary_tree 350 → 179 KB, code 208 → 113 KB).
 
 ## Refs
 

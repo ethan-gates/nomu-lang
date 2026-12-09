@@ -374,6 +374,8 @@ private func emitModuleObject(_ mod: LLVMModuleRef, to path: String, optimize: B
         LLVMConsumeError(err)
         return "LLVM: GC pass pipeline failed: \(m)"
     }
+    // Code generation describes frames in Nomu's frame table (`src/llvmpasses/GCFrameTable.cpp`).
+    nomuUseGCFrameTable(mod)
 
     if ProcessInfo.processInfo.environment["NOMU_DUMP_LLVM"] != nil {
         (path + ".post.ll").withCString { _ = LLVMPrintModuleToFile(mod, $0, nil) }

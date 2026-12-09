@@ -21,7 +21,7 @@ the write-once buffer and COW does not yet bite. Follow-ons are their own tasks:
 [183](183-precondition-bounds-checks.md); Unicode views → [184 String Unicode views](184-string-unicode-views.md);
 `Substring` → [185 Substring](185-substring.md); `withBytes` → [152](152-first-class-functions.md);
 `Array<UInt8>` interop → [120 stdlib](120-stdlib-core.md); mutation-in-place (`StringBuilder`) +
-compiler-inferred COW → the value-semantics effort ([123 copy-on-write](123-copy-on-write.md)). · **Source:**
+copy-on-write → [276 copy-on-write collections](276-copy-on-write-collections.md). · **Source:**
 deferred.md (stdlib track); pulled forward because a hand-written parser
 ([163 manifest/YAML](163-manifest-yaml.md)) needs a real `String`.
 
@@ -39,8 +39,8 @@ zero-copy literals, a GC-managed growable buffer, and a layered Unicode API. The
   grows into full Unicode without reshaping its core. (Decision: *bytes now, scalar/grapheme views layered* —
   the byte core is primary, not opaque-index-only from the start.)
 - **Value type** (`struct`) with value semantics; the backing buffer is shared on copy and copied on
-  mutation (copy-on-write). Immutability is the default; mutation needs a `var` binding. (The COW elision and
-  a mutating builder ride the value-semantics effort, [123 copy-on-write](123-copy-on-write.md) — see *Phases*.)
+  mutation (copy-on-write). Immutability is the default; mutation needs a `var` binding. (Copy-on-write and
+  a mutating builder ride [276 copy-on-write collections](276-copy-on-write-collections.md) — see *Phases*.)
 - **No separate `Char` primitive** (carried into [184](184-string-unicode-views.md)): a grapheme is a
   `String` (a small one); a Unicode scalar is a `UInt32`-carrying value from the scalar view.
 
@@ -161,11 +161,15 @@ shaped-root work to "relocate `word0`, mark the buffer" with no child scan (176.
 
 ## Value semantics & copy-on-write
 
+**Current:** [123](123-move-semantics.md) (values that move) ended in a no-go, so this plan stands, with one change:
+[276](276-copy-on-write-collections.md) gives a run-time uniqueness check (a shared bit and a lent bit in the buffer
+header, restored by the collector), which replaces the pessimistic copy below. Static uniqueness still elides it.
+
 No reference count is available (Immix is tracing/moving; RC is the [127 LXR](127-lxr-collector.md)
 endgame), and Nomu exposes no copy/drop hooks, so a stdlib-level manual refcount is impossible. The
 Nomu-idiomatic answer follows the **core hypothesis**: `String` is written naively ("copy the buffer on
 mutation"), and the **compiler elides the copy where it proves the buffer uniquely owned** — the uniqueness
-analysis of [123 copy-on-write](123-copy-on-write.md). Interim, before that inference is strong:
+analysis (`inference.md`, forms 1 and 2), with 276's bits as the run-time check. Interim, before that inference is strong:
 
 - **Pessimistic copy** on mutation (correct, a little slower), and
 - a **`StringBuilder`** for the hot "build a string up" path — owns its buffer, appends in place, never
@@ -341,7 +345,7 @@ remaining 121.1 work restructures that into the settled **`StringBase` (internal
   - **121.1.4 — surface, in Nomu.** `struct String { let base: StringBase }`; migrate the byte layer
     (`count`, `isEmpty`, `byte(at:)`), `eq`/`lt`, and `concat` off the C-leaf interim into Nomu `String`
     methods over the four ops. `print` stays compiler-special. (Slicing → [185 Substring](185-substring.md);
-    `StringBuilder` → the value-semantics/mutation effort, [123](123-copy-on-write.md) — not this phase.)
+    `StringBuilder` → [276 copy-on-write collections](276-copy-on-write-collections.md) — not this phase.)
   - **121.1.5 — retire the builtin.** `strTy` / `.string` / sema literal typing resolve `String` to the Nomu
     struct; the `__string_*` C-leaf interim is removed as its methods move to Nomu.
 - **121.2 — `small` / SSO — done + green.** The bit-stealing inline case (up to 15 bytes across
@@ -373,7 +377,7 @@ heap buffer — which is why COW does not yet bite.
   views](184-string-unicode-views.md). Interpretation layered on the byte core and storage-agnostic, so it
   need not gate the byte-level type.
 - **Mutation-in-place + copy-on-write** — a mutating `StringBuilder` (the hot append path) and compiler-inferred
-  COW elision → the general *mutation + COW for value types* effort ([123 copy-on-write](123-copy-on-write.md)).
+  COW → [276 copy-on-write collections](276-copy-on-write-collections.md).
   `String` is a pure immutable value today with no mutation path, so COW does not yet bite; these land with the
   value-semantics work, not as String-only phases.
 - **Bounds-checked `byte(at:)`** → [183 precondition / bounds checks](183-precondition-bounds-checks.md)
@@ -394,8 +398,8 @@ Prerequisite (separate task): **[176 shaped GC roots](176-shaped-gc-roots.md).**
   with `Array`/`Dictionary` rather than a String-only buffer.
 - **Rests on:** [125 unsafe raw memory](125-unsafe-raw-memory.md) (the `immortal` `RawPtr` + the
   `StringBuilder` / heap-buffer byte ops) — present and usable from Nomu.
-- **Couples with:** [123 copy-on-write](123-copy-on-write.md) (the uniqueness analysis that makes COW
-  cheap); [127 LXR](127-lxr-collector.md) (RC would give uniqueness directly); self-hosting
+- **Couples with:** [276 copy-on-write collections](276-copy-on-write-collections.md) (the uniqueness check that makes COW
+  cheap); [127 LXR](127-lxr-collector.md) (its header constraint); self-hosting
   ([128](128-self-hosting-runtime.md)) — String leaving the C floor.
 - **Related (independent):** [179 value-level GC classification](179-value-level-gc-classification.md) —
   the broader "GC residency off `addrspace`" refactor. It does **not** gate this task: the `small` case's

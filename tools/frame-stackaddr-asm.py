@@ -3,7 +3,7 @@
 
 Heuristic, linear scan of otool disassembly. A register holds a stack address when it is defined from
 sp or x29 (add/sub/mov), or from another such register by add/sub of an immediate. At each statepoint
-call (a return address in the binary's GC frame index), a callee-saved register x19-x28 that holds a
+call (a return address in the binary's GC frame table), a callee-saved register x19-x28 that holds a
 stack address and is read after the call before being redefined counts as "stack address in a
 callee-saved register across a stopping point". A store of a stack-address register to memory counts
 as "stack address stored to memory" (a spill or a field), wherever it happens.
@@ -37,34 +37,28 @@ def sections(path):
 
 def u16(b, o): return struct.unpack_from("<H", b, o)[0]
 def u32(b, o): return struct.unpack_from("<I", b, o)[0]
-def i64(b, o): return struct.unpack_from("<q", b, o)[0]
 
+def i32(b, o): return struct.unpack_from("<i", b, o)[0]
+
+# The stops' return addresses, from the GC frame table (layout: src/llvmpasses/GCFrameTable.cpp): each
+# directory entry { i32 function - here, i32 record - here } names a function and its record, whose stops
+# hold their return offsets.
 def statepoint_pcs(path):
     secs = sections(path)
-    sm = secs.get(("__LLVM_STACKMAPS", "__llvm_stackmaps"))
-    fi = secs.get(("__DATA_CONST", "__nomu_frameidx"))
-    if not sm or not fi:
+    fd = secs.get(("__TEXT", "__nomu_frmdir"))
+    if not fd:
         return set()
     data = open(path, "rb").read()
-    smb = data[sm["offset"]:sm["offset"] + sm["size"]]
-    fib = data[fi["offset"]:fi["offset"] + fi["size"]]
-    pad = (8 - fi["addr"] % 8) % 8
-    fib = fib[pad:]
-    if u32(fib, 0) != 1481197134:
-        return set()
-    count = struct.unpack_from("<Q", fib, 8)[0]
+    text = secs[("__TEXT", "__text")]
+    def at(addr):   # file offset of an address in __TEXT (the directory and records are both there)
+        return addr - text["addr"] + text["offset"]
     pcs = set()
-    for k in range(count):
-        e = 16 + k * 24
-        fdelta = i64(fib, e)
-        rec = u32(fib, e + 8)
-        nrec = u32(fib, e + 12)
-        for _ in range(nrec):
-            pcs.add(sm["addr"] + fdelta + u32(smb, rec + 8))
-            nloc = u16(smb, rec + 14)
-            loc_end = (16 + nloc * 12 + 7) // 8 * 8
-            nlive = u16(smb, rec + loc_end)
-            rec += (loc_end + 2 + nlive * 4 + 7) // 8 * 8
+    for k in range(fd["size"] // 8):
+        e = fd["addr"] + k * 8
+        fn = e + i32(data, at(e))
+        rec = at(e + 4 + i32(data, at(e) + 4))
+        for s in range(u16(data, rec + 14)):
+            pcs.add(fn + u32(data, rec + 16 + 8 * s))
     return pcs
 
 INS = re.compile(r"^([0-9a-f]+)\s+(\S+)\s*(.*)$")

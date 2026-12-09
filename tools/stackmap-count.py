@@ -1,35 +1,31 @@
 #!/usr/bin/env python3
-# Count LLVM stack-map records in a Mach-O binary or object (its __llvm_stackmaps section holds one v3
-# blob per object linked in). Usage: stackmap-count.py <binary>
+# Count the GC frame table's functions and stops (statepoints) in a Mach-O binary or object: its records
+# section `__TEXT,__nomu_frmrec` holds one self-describing record per function (layout:
+# src/llvmpasses/GCFrameTable.cpp). Usage: stackmap-count.py <binary or object>
 import struct, subprocess, sys
 path = sys.argv[1]
 out = subprocess.run(["otool", "-l", path], capture_output=True, text=True).stdout.split("\n")
-off = size = None
+sizes = {}
 for i, l in enumerate(out):
-    if l.strip() == "sectname __llvm_stackmaps":
+    p = l.split()
+    if len(p) == 2 and p[0] == "sectname" and p[1] in ("__nomu_frmrec", "__nomu_frmdir"):
+        sec = {}
         for j in range(i, i + 10):
-            p = out[j].split()
-            if p and p[0] == "size": size = int(p[1], 16)
-            if p and p[0] == "offset": off = int(p[1])
-        break
-data = open(path, "rb").read()[off:off + size]
-pos, blobs, funcs, records = 0, 0, 0, 0
+            q = out[j].split()
+            if q and q[0] in ("size", "offset"): sec[q[0]] = int(q[1], 16) if q[0] == "size" else int(q[1])
+        sizes[p[1]] = sec
+rec = sizes.get("__nomu_frmrec")
+if not rec:
+    print("no frame table"); sys.exit(0)
+data = open(path, "rb").read()[rec["offset"]:rec["offset"] + rec["size"]]
+pos, funcs, stops, locs = 0, 0, 0, 0
 while pos + 16 <= len(data):
-    ver = data[pos]
-    if ver != 3:  # inter-blob padding
-        pos += 8; continue
-    nf, nc, nr = struct.unpack_from("<III", data, pos + 4)
-    pos += 16
-    fsum = sum(struct.unpack_from("<QQQ", data, pos + 24 * k)[2] for k in range(nf))
-    assert fsum == nr, (fsum, nr)
-    pos += 24 * nf + 8 * nc
-    for _ in range(nr):
-        nloc = struct.unpack_from("<H", data, pos + 14)[0]
-        pos += 16 + 12 * nloc
-        pos = (pos + 7) & ~7
-        nlo = struct.unpack_from("<H", data, pos + 2)[0]
-        pos += 4 + 4 * nlo
-        pos = (pos + 7) & ~7
-    print(f"object {blobs}: functions={nf} records={nr}")
-    blobs += 1; funcs += nf; records += nr
-print(f"total: objects={blobs} functions={funcs} records={records} section_bytes={size}")
+    n = struct.unpack_from("<H", data, pos + 14)[0]
+    size = 16 + 8 * n
+    for k in range(n):
+        shaped, roots = struct.unpack_from("<HH", data, pos + 16 + 8 * k + 4)
+        size += 8 * (shaped + roots); locs += shaped + roots
+    funcs += 1; stops += n
+    pos += (size + 3) & ~3
+dirbytes = sizes.get("__nomu_frmdir", {}).get("size", 0)
+print(f"functions={funcs} stops={stops} locations={locs} record_bytes={rec['size']} directory_bytes={dirbytes}")

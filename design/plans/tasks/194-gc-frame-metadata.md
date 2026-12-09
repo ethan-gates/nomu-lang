@@ -2,8 +2,8 @@
 
 **Avenue:** Risk · **Type/Lifecycle:** `epic · evaluate` (codegen + runtime) · **Size:** XL ·
 **Status:** a tracking epic; decided: candidate 1, extended statepoints (below); 239–243 done, 244
-open; implementation in [247](247-frame-table.md) and [104](104-fiber-stack-strategy.md)'s steps
-104.2–104.4 · **Source:** raised by [190](190-explicit-module-builds.md) 190.6 F1 (stack scanning
+open; implementation done ([247](247-frame-table.md), the frame table, and
+[104](104-fiber-stack-strategy.md)'s steps 104.2–104.4); open: 244 and 194.1–194.3 (below) · **Source:** raised by [190](190-explicit-module-builds.md) 190.6 F1 (stack scanning
 across objects), now [195](195-link-time-gc-frame-index.md); grown by [104](104-fiber-stack-strategy.md)'s
 moving stacks and interprocedural stack promotion, both blocked on statepoints
 
@@ -237,10 +237,16 @@ Children added from the decision, in two groups. **Implementation:**
 The decision settles these: the producer is LLVM's stack maps plus the two passes built in 243, and the
 format, the link-time step and the readers are 247.
 
-**After a working system:** verification beyond the stress modes (for example, checking that generated
-code keeps no untracked copy, across the suite and large programs); generalizing it for other languages
-(244's findings acted on); polish (diagnostics, tooling, the frame table's
-size and lookup speed). 194 stays open until these are done.
+**After a working system.** 194 stays open until these are done:
+
+- **194.1 — verification beyond the stress modes:** checking that generated code keeps no untracked copy,
+  across the suite and large programs (`tools/frame-stackaddr-asm.py` made exact). Known case:
+  `gc-dense-fields-release` under `stack_move=1` faults reading the old stack. Its release code spills a frame
+  address to an unrecorded slot (`ldr x8, [sp, #0x8]` in `main`, then a store through it), which the
+  frame-address split leaves; it fails with compilers from before 247 too.
+- **194.2 — generalizing it for other languages:** 244's findings acted on.
+- **194.3 — polish:** diagnostics, tooling, the frame table's size (records shared between stops with the
+  same locations) and lookup speed (a binary search over a function's stops).
 
 ## Dependencies & triggers
 

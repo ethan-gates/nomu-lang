@@ -1,13 +1,20 @@
-// Finding roots on stacks: stack-map parsing, the GC frame index, the pcsp walk, parked-fiber walks, and
+// Finding roots on stacks: the frame table, the pcsp walk, parked-fiber walks, and
 // the typed-root shadow stack.
 // Part of the `runtime` module; see README.md.
 
-// ---- Stack-map parsing (task 150 · rung 2, the pcsp root walk) ----
-// Read the `__llvm_stackmaps` (v3) records — reached libc-free via the linker section-bracket symbols
-// (Runtime.gcStackmapBase / gcStackmapSize) — for a statepoint's SP/FP-relative root slots; the GC frame index
-// below maps a return address to its record and gives the function's frame size. Format:
-// llvm/Object/StackMapParser.h; the C walker reads the same records. Little-endian scalar reads: load 8 bytes
-// and take the low 16/32 bits by modulo (2^16 = 65536, 2^32 = 4294967296 — no grouping parens yet, task 114).
+// ---- The frame table ----
+// Code generation describes every frame in two sections (`src/llvmpasses/GCFrameTable.cpp`), reached libc-free
+// through the linker's section-bracket symbols:
+//   directory `__TEXT,__nomu_frmdir`, sorted by function: per function { i32 function − here, i32 record −
+//     here }, where `here` is the field's own address;
+//   records `__TEXT,__nomu_frmrec`: per function { u32 length, u32 stack size (2^32 − 1: dynamic), i32 x19 save
+//     offset from the frame pointer (0: not saved), u16 flags (1: base pointer, 2: saves x19 with no frame
+//     record), u16 stops }, then per stop { u32 return offset, u16 shaped roots, u16 roots }, then each stop's
+//     locations in order: a shaped root { u32 descriptor type-id, i32 slot }, a root { i32 base slot, i32
+//     derived slot }. A slot is its offset times 4 plus its base register (0 SP, 1 x29, 2 x19).
+// A function has an entry when it has stops, saves x19 or uses a base pointer. A stack size of 2^32 − 1 marks
+// a frame of dynamic size (a runtime-sized alloca); the pcsp walk finds its FP from its callee's frame record
+// instead. Little-endian scalar reads: load 8 bytes and take the low 16/32 bits by modulo.
 
 // The remainder is taken toward zero, so a word whose upper bytes make it negative leaves a negative
 // remainder; adding the modulus restores the unsigned low bits.
@@ -29,40 +36,6 @@ fun rtU32(base: RawPtr, off: Int) -> Int {
   }
   return lo
 }
-fun rtAlign8(x: Int) -> Int {
-  let a = x + 7
-  return a / 8 * 8
-}
-
-// Parse the whole section and return the byte offset one past the last record. A structural self-check: it
-// equals the section size exactly when every record's variable length was computed correctly. The section
-// holds one blob per object, back to back. Each blob: header (16 bytes) + nfuncs StkSizeRecords (24 each)
-// + nconsts constants (8 each), then nrecs records:
-//   +0 u64 id, +8 u32 instr-offset, +14 u16 NumLocations, +16 locations (12 each), align8,
-//   then u16 NumLiveOuts, live-outs (4 each), align8.
-fun rtStackmapEnd() -> Int {
-  let base = Runtime.gcStackmapBase()
-  let size = Runtime.gcStackmapSize()
-  var cur = 0
-  while cur < size {
-    let nfuncs = rtU32(base, cur + 4)
-    let nconsts = rtU32(base, cur + 8)
-    let nrecs = rtU32(base, cur + 12)
-    cur = cur + 16 + nfuncs * 24 + nconsts * 8
-    var k = 0
-    while k < nrecs {
-      let nloc = rtU16(base, cur + 14)
-      let locBytes = 16 + nloc * 12
-      let locEnd = rtAlign8(locBytes)
-      let nlive = rtU16(base, cur + locEnd)
-      let recBytes = locEnd + 2 + nlive * 4
-      let recSize = rtAlign8(recBytes)
-      cur = cur + recSize
-      k = k + 1
-    }
-  }
-  return cur
-}
 
 // A signed 32-bit read (stack-slot offsets are signed — FP-relative slots are typically negative).
 fun rtI32(base: RawPtr, off: Int) -> Int {
@@ -74,53 +47,14 @@ fun rtI32(base: RawPtr, off: Int) -> Int {
   return u
 }
 
-// ---- The GC frame index (task 195) ----
-// The driver writes a sorted index of every function with stackmap records into the binary after the link
-// (`__DATA_CONST,__nomu_frameidx`; layout in the driver's FrameIndex.swift), at the section's first 8-aligned
-// address: header { u32 magic, u32 version, u64 count, u64 facts position, u64 facts count }, then entries
-// { i64 function address − stackmaps start, u32 record offset, u32 record count, u32 stack size, u32 blob },
-// then a blob directory { u64 count, then per blob the position of its object's shape-ordinal table −
-// stackmaps start }, then the x19 facts { i64 function address − stackmaps start, u32 length, i32 x19 save
-// offset from FP (0: none), u32 flags (1: base pointer, 2: saves x19 with no frame record), u32 0 }. A stack size of
-// 2^32 − 1 marks a frame of dynamic size (a runtime-sized alloca); the pcsp walk finds its FP from its
-// callee's frame record instead. A
-// shape table (`__nomu_shape_table`, one per object) is { count, then a descriptor type-id per ordinal }.
-
-// The index's start, or null when the binary has none (the C runtime aborts on a missing index).
-fun rtFrameIndex() -> RawPtr {
-  let raw = Runtime.gcFrameIndexBase()
-  let mis = raw.toInt() - raw.toInt() / 8 * 8
-  var pad = 0
-  if mis != 0 {
-    pad = 8 - mis
-  }
-  let idx = raw.advanced(by: pad)
-  if rtU32(idx, 0) != 1481197134 {                 // "NFIX"
-    return RawPtr.null
-  }
-  if rtU32(idx, 4) != 3 {
-    return RawPtr.null
-  }
-  return idx
-}
-
-// The stackmap record of the statepoint returning to `pc`: its byte offset into the stackmaps section, with
-// its index entry's number above it (`entry * 2^32 + offset`), or -1 when `pc` is no statepoint's return
-// address. Binary search for the last function starting at or below `pc`, then a step through its records.
-fun rtFrameLookup(pc: Int) -> Int {
-  let idx = rtFrameIndex()
-  if idx.isNull {
-    return -1
-  }
-  let sm = Runtime.gcStackmapBase()
-  let count: Int = idx.load(fromByteOffset: 8)
-  let key = pc - sm.toInt()
+// The directory entry of the function holding `pc` (its byte offset in the directory), or -1 when the table
+// has none. Binary search for the last function starting at or below `pc`; its length bounds the match.
+fun rtFrameEntry(pc: Int) -> Int {
   var lo = 0
-  var hi = count
+  var hi = Runtime.gcFrameTableSize() / 8
   while lo < hi {
     let mid = lo + (hi - lo) / 2
-    let f: Int = idx.load(fromByteOffset: 32 + mid * 24)
-    if f <= key {
+    if rtEntryFunction(mid * 8) <= pc {
       lo = mid + 1
     } else {
       hi = mid
@@ -129,101 +63,98 @@ fun rtFrameLookup(pc: Int) -> Int {
   if lo == 0 {
     return -1
   }
-  let e = 32 + (lo - 1) * 24
-  let fdelta: Int = idx.load(fromByteOffset: e)
-  var recCur = rtU32(idx, e + 8)
-  let nrec = rtU32(idx, e + 12)
+  let e = (lo - 1) * 8
+  if pc >= rtEntryFunction(e) + rtU32(rtEntryRecord(e), 0) {
+    return -1
+  }
+  return e
+}
+
+// A directory entry's function address and record.
+fun rtEntryFunction(e: Int) -> Int {
+  let dir = Runtime.gcFrameTableBase()
+  return dir.toInt() + e + rtI32(dir, e)
+}
+fun rtEntryRecord(e: Int) -> RawPtr {
+  let dir = Runtime.gcFrameTableBase()
+  return dir.advanced(by: e + 4 + rtI32(dir, e + 4))
+}
+
+// The record of the function holding `pc`, or null.
+fun rtFrameRecord(pc: Int) -> RawPtr {
+  let e = rtFrameEntry(pc)
+  if e < 0 {
+    return RawPtr.null
+  }
+  return rtEntryRecord(e)
+}
+
+// The table's view of `pc`, into the cache entry `at`: the record of the function holding it (+8), the header
+// of the stop returning to it (+16) and that stop's first location (+24), each null when there is none.
+// Stops are in code order; their locations follow the stop headers in the same order.
+fun rtFrameFind(at: RawPtr, pc: Int) {
+  at.store(RawPtr.null, toByteOffset: 8)
+  at.store(RawPtr.null, toByteOffset: 16)
+  at.store(RawPtr.null, toByteOffset: 24)
+  let e = rtFrameEntry(pc)
+  if e < 0 {
+    return
+  }
+  let rec = rtEntryRecord(e)
+  at.store(rec, toByteOffset: 8)
+  let off = pc - rtEntryFunction(e)
+  let nst = rtU16(rec, 14)
+  var loc = rec.advanced(by: 16 + nst * 8)
   var k = 0
-  while k < nrec {
-    if fdelta + rtU32(sm, recCur + 8) == key {
-      return (lo - 1) * 4294967296 + recCur
+  while k < nst {
+    let sh = rec.advanced(by: 16 + k * 8)
+    if rtU32(sh, 0) == off {
+      at.store(sh, toByteOffset: 16)
+      at.store(loc, toByteOffset: 24)
+      return
     }
-    let nloc = rtU16(sm, recCur + 14)
-    let locEnd = rtAlign8(16 + nloc * 12)
-    let nlive = rtU16(sm, recCur + locEnd)
-    recCur = recCur + rtAlign8(locEnd + 2 + nlive * 4)
+    loc = loc.advanced(by: (rtU16(sh, 4) + rtU16(sh, 6)) * 8)
     k = k + 1
   }
-  return -1
 }
 
-// An index entry's function frame size.
-fun rtFrameStack(entry: Int) -> Int {
-  return rtU32(rtFrameIndex(), 32 + entry * 24 + 16)
-}
-
-// An index entry's shape-ordinal table: the table of the object its records came from. A shape ordinal `o`
-// in those records resolves to the descriptor type-id at word `1 + o` (the driver checked every ordinal).
-fun rtFrameShapes(entry: Int) -> RawPtr {
-  let idx = rtFrameIndex()
-  let count: Int = idx.load(fromByteOffset: 8)
-  let blob = rtU32(idx, 32 + entry * 24 + 20)
-  let delta: Int = idx.load(fromByteOffset: 32 + count * 24 + 8 + blob * 8)
-  return Runtime.gcStackmapBase().advanced(by: delta)
+// A record's frame size.
+fun rtFrameStack(rec: RawPtr) -> Int {
+  return rtU32(rec, 4)
 }
 
 // ---- x19: the base pointer (`design/internals/frames-contract.md`) ----
 // A frame with run-time-sized buffers and enough fixed locals addresses them through a base pointer in x19,
 // set from SP in its prologue, and its stack-map root slots are based on it. At a stop, a frame's x19 is in
 // the fiber's context (offset 0) when no deeper frame saved it, else in the save slot of the nearest deeper
-// frame that did. The index's facts say where each function saves x19, so the walk carries the location
-// outward frame by frame.
+// frame that did. Each function's record says where it saves x19, so the walk carries the location outward
+// frame by frame.
 
-// The fact for the function holding `pc`: its position in the index, or -1 when the function neither saves
-// x19 nor uses a base pointer.
-fun rtFrameFact(pc: Int) -> Int {
-  let idx = rtFrameIndex()
-  if idx.isNull {
-    return -1
-  }
-  let at: Int = idx.load(fromByteOffset: 16)
-  let count: Int = idx.load(fromByteOffset: 24)
-  let key = pc - Runtime.gcStackmapBase().toInt()
-  var lo = 0
-  var hi = count
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    let f: Int = idx.load(fromByteOffset: at + mid * 24)
-    if f <= key {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
-  }
-  if lo == 0 {
-    return -1
-  }
-  let e = at + (lo - 1) * 24
-  let start: Int = idx.load(fromByteOffset: e)
-  if key >= start + rtU32(idx, e + 8) {
-    return -1
-  }
-  return e
-}
-
-// The fact's x19 save offset from the frame pointer, 0 when it saves none; fatal for a save with no frame
+// The record's x19 save offset from the frame pointer, 0 when it saves none; fatal for a save with no frame
 // record, which no walk can find.
-fun rtFactX19(e: Int) -> Int {
-  let idx = rtFrameIndex()
-  let flags = rtU32(idx, e + 16)
-  if (flags & 2) != 0 {
+fun rtFactX19(rec: RawPtr) -> Int {
+  if (rtU16(rec, 12) & 2) != 0 {
     Runtime.fatal("nomu: a frame on a stopped stack saves x19 with no frame record")
   }
-  return rtI32(idx, e + 12)
+  return rtI32(rec, 8)
 }
 
-// A walk's lookup cache: a return address's stack-map record (rtFrameLookup) and x19 fact (rtFrameFact),
-// direct-mapped by address, `rtFrameCacheSlots` entries of { pc, record, fact } (pc 0: empty). A stack repeats
-// return addresses (recursion, a loop calling the same function), and each lookup is a binary search whose
-// loads depend on each other. An address's record and fact never change, so a cache stays valid for the whole
-// run: each thread keeps one in its carrier record (rtFrameCacheTake), warm from one walk to the next, and no
-// two threads share one. Go keeps a pcvalue cache per thread for its stack walks the same way.
+fun rtFactBasePointer(rec: RawPtr) -> Bool {
+  return (rtU16(rec, 12) & 1) != 0
+}
+
+// A walk's lookup cache: a return address's record and stop (rtFrameFind), direct-mapped by address,
+// `rtFrameCacheSlots` entries of { pc, record, stop, first location } (pc 0: empty). A stack repeats return
+// addresses (recursion, a loop calling the same function), and each lookup is a binary search whose loads
+// depend on each other. An address's entry never changes, so a cache stays valid for the whole run: each
+// thread keeps one in its carrier record (rtFrameCacheTake), warm from one walk to the next, and no two
+// threads share one. Go keeps a pcvalue cache per thread for its stack walks the same way.
 fun rtFrameCacheSlots() -> Int {
   return 64
 }
 
 fun rtFrameCacheNew() -> RawPtr {
-  let bytes = rtFrameCacheSlots() * 24
+  let bytes = rtFrameCacheSlots() * 32
   let cache = RawPtr.alloc(bytes: bytes, align: 8)
   cache.zeroBytes(bytes)
   return cache
@@ -256,20 +187,15 @@ fun rtFrameCacheDone(cache: RawPtr) {
   }
 }
 
-// The cache entry for `pc`, filled on a miss: its record at +8, its fact at +16.
+// The cache entry for `pc`, filled on a miss: its record at +8, its stop at +16, the stop's first location at +24.
 fun rtFrameCached(cache: RawPtr, pc: Int) -> RawPtr {
-  let at = cache.advanced(by: ((pc >> 2) & (rtFrameCacheSlots() - 1)) * 24)
+  let at = cache.advanced(by: ((pc >> 2) & (rtFrameCacheSlots() - 1)) * 32)
   let key: Int = at.load(fromByteOffset: 0)
   if key != pc {
     at.store(pc, toByteOffset: 0)
-    at.store(rtFrameLookup(pc), toByteOffset: 8)
-    at.store(rtFrameFact(pc), toByteOffset: 16)
+    rtFrameFind(at, pc)
   }
   return at
-}
-
-fun rtFactBasePointer(e: Int) -> Bool {
-  return (rtU32(rtFrameIndex(), e + 16) & 1) != 0
 }
 
 // Where the anchor frame's x19 is kept, for a fiber stopped at a park or a safepoint: walk the frame-pointer
@@ -285,9 +211,9 @@ fun rtX19AtAnchor(fib: RawPtr, anchorPc: Int) -> RawPtr {
     if fp.isNull {
       Runtime.fatal("nomu: the frame-pointer chain ends before the anchor")
     }
-    let e = rtFrameFact(pc)
-    if e >= 0 {
-      let off = rtFactX19(e)
+    let rec = rtFrameRecord(pc)
+    if !rec.isNull {
+      let off = rtFactX19(rec)
       if off != 0 {
         loc = fp.advanced(by: off)
       }
@@ -304,20 +230,22 @@ fun rtX19AtAnchor(fib: RawPtr, anchorPc: Int) -> RawPtr {
   return loc
 }
 
-// The base of a stack-map slot location: SP, the frame pointer (x29), or the frame's x19, read from where the
-// walk found it. Any other register is fatal; the frame index's build checked none occurs.
-fun rtSlotBase(reg: Int, sp: RawPtr, fp: RawPtr, x19At: RawPtr) -> RawPtr {
-  if reg == 29 {
-    return fp
+// A slot's address: its base register's value (SP, the frame pointer, or the frame's x19, read from where the
+// walk found it) plus its offset. Code generation checked no other register occurs.
+fun rtSlotAt(slot: Int, sp: RawPtr, fp: RawPtr, x19At: RawPtr) -> RawPtr {
+  let reg = slot & 3
+  let off = (slot - reg) / 4
+  if reg == 1 {
+    return fp.advanced(by: off)
   }
-  if reg == 31 {
-    return sp
+  if reg == 0 {
+    return sp.advanced(by: off)
   }
-  if reg == 19 && x19At.isNull == false {
+  if reg == 2 && x19At.isNull == false {
     let v: RawPtr = x19At.load(fromByteOffset: 0)
-    return v
+    return v.advanced(by: off)
   }
-  Runtime.fatal("nomu: a stack-map slot based waitOn a register the walk cannot read")
+  Runtime.fatal("nomu: a stack-map slot based on a register the walk cannot read")
   return sp
 }
 
@@ -339,26 +267,25 @@ fun rtSlotBase(reg: Int, sp: RawPtr, fp: RawPtr, x19At: RawPtr) -> RawPtr {
 // at the call statepoint (where the walk reads them). Moving the loop behind an ordinary call drops that
 // effect and the caller stops spilling its roots — they vanish from the statepoint (task 150 rung 2).
 fun rtCollectRoots(outBuf: RawPtr, cap: Int) -> Int {
-  let base = Runtime.gcStackmapBase()
   var n = 0
   let fp0 = Runtime.gcFrameAddr()
   var sp = fp0.advanced(by: 16)
   var pc = Runtime.gcReturnAddr()
   let x19At = RawPtr.null                    // a running stack's x19 is not tracked: no base-pointer frames here
+  let cache = rtFrameCacheTake()
   var walking = true
   while walking {
     var found = false
     var frameFp = sp
-    // The record of the statepoint returning to `pc`, through the GC frame index; none at the first frame
-    // that is not a statepoint's return address (the Nomu→C boundary).
-    let hit = rtFrameLookup(pc)
-    if hit >= 0 {
+    // The stop returning to `pc`, through the frame table; none at the first frame that is not a stop's
+    // return address (the Nomu→C boundary).
+    let cached = rtFrameCached(cache, pc)
+    let sh: RawPtr = cached.load(fromByteOffset: 16)
+    if !sh.isNull {
       found = true
-      let entry = hit / 4294967296
-      let recCur = hit - entry * 4294967296
-      let frameSize = rtFrameStack(entry)
-      let shapes = rtFrameShapes(entry)
-      let nloc = rtU16(base, recCur + 14)
+      let rec: RawPtr = cached.load(fromByteOffset: 8)
+      var loc: RawPtr = cached.load(fromByteOffset: 24)
+      let frameSize = rtFrameStack(rec)
       // A frame's record { saved FP, saved LR } sits at its CFA − 16, so a fixed-size frame's FP is
       // SP + size − 16. A frame of dynamic size (2^32 − 1) has no recorded size; its FP is the one its
       // callee saved, in the callee's frame record just below this frame's SP.
@@ -367,69 +294,45 @@ fun rtCollectRoots(outBuf: RawPtr, cap: Int) -> Int {
         let savedFp: RawPtr = sp.load(fromByteOffset: -16)
         frameFp = savedFp
       }
-      // Shaped roots (task 176 Stage 4) — the NumDeopt deopt range before the ordinary GC pointers, kept
-      // in lockstep with `rtWalkFrom` and the C walker. The 3rd meta location's inline Constant value is
-      // NumDeopt; the range is (shape-id Constant, slot Direct) pairs. Each is resolved to its kind-2
-      // descriptor and run through the shared enumerator over the 16-byte value at the slot — the tag read
-      // yields no offset for an `immortal`/`small` String and the one buffer word for a `heap` one. This
-      // walk emits root VALUES (its counting/marking contract), so the buffer pointer is marked.
-      var numDeopt = 0
-      if nloc > 2 {
-        numDeopt = rtU32(base, recCur + 16 + 2 * 12 + 8)
-      }
-      let deoptEnd = 3 + numDeopt
-      var di = 3
-      while di + 1 < deoptEnd {
-        let cLoc = recCur + 16 + di * 12
-        let dLoc = recCur + 16 + (di + 1) * 12
-        let cw: Int = base.load(fromByteOffset: cLoc)
-        let cKind = cw - cw / 256 * 256
-        let dw: Int = base.load(fromByteOffset: dLoc)
-        let dKind = dw - dw / 256 * 256
-        if cKind == 4 && dKind == 2 {           // Constant (shape ordinal) + Direct[reg+off] (slot)
-          let ordinal = rtU32(base, cLoc + 8)
-          let dReg = rtU16(base, dLoc + 4)
-          let dOff = rtI32(base, dLoc + 8)
-          let vbBase = rtSlotBase(dReg, sp, frameFp, x19At)
-          let valbase = vbBase.advanced(by: dOff)
-          let descId: Int = shapes.load(fromByteOffset: 8 + ordinal * 8)
-          let cnt = rtLiveCount(descId, valbase)
-          var sk = 0
-          while sk < cnt {
-            let soff = rtLiveOffsetAt(descId, valbase, sk)
-            let wordPtr = valbase.advanced(by: soff)
-            let sroot = rtUntag(wordPtr.load(fromByteOffset: 0))
-            if !rtNotObject(sroot) {
-              if n < cap {
-                outBuf.store(sroot, toByteOffset: n * 8)
-              }
-              n = n + 1
-            }
-            sk = sk + 1
-          }
-        }
-        di = di + 2
-      }
-      var li = deoptEnd                       // the GC pointers' (base, derived) pairs: the base is the root
-      while li + 1 < nloc {
-        let locOff = recCur + 16 + li * 12
-        let w0: Int = base.load(fromByteOffset: locOff)
-        let kind = w0 - w0 / 256 * 256          // u8 kind at +0
-        if kind == 3 {                          // Indirect [reg + offset] — a stack slot
-          let reg = rtU16(base, locOff + 4)
-          let slotOff = rtI32(base, locOff + 8)
-          let slotBase = rtSlotBase(reg, sp, frameFp, x19At)
-          let slotPtr = slotBase.advanced(by: slotOff)
-          let root = rtUntag(slotPtr.load(fromByteOffset: 0))
-          let rootNull = rtNotObject(root)
-          if !rootNull {
+      // Shaped roots (task 176 Stage 4), kept in lockstep with `rtWalkFrom`: each is its descriptor and the
+      // slot holding the value, run through the shared enumerator — the tag read yields no offset for an
+      // `immortal`/`small` String and the one buffer word for a `heap` one. This walk emits root VALUES (its
+      // counting/marking contract), so the buffer pointer is marked.
+      var k = 0
+      let nshaped = rtU16(sh, 4)
+      while k < nshaped {
+        let descId = rtU32(loc, 0)
+        let valbase = rtSlotAt(rtI32(loc, 4), sp, frameFp, x19At)
+        let cnt = rtLiveCount(descId, valbase)
+        var sk = 0
+        while sk < cnt {
+          let wordPtr = valbase.advanced(by: rtLiveOffsetAt(descId, valbase, sk))
+          let sroot = rtUntag(wordPtr.load(fromByteOffset: 0))
+          if !rtNotObject(sroot) {
             if n < cap {
-              outBuf.store(root, toByteOffset: n * 8)
+              outBuf.store(sroot, toByteOffset: n * 8)
             }
             n = n + 1
           }
+          sk = sk + 1
         }
-        li = li + 2
+        loc = loc.advanced(by: 8)
+        k = k + 1
+      }
+      // The GC pointers' (base, derived) slot pairs: the base is the root.
+      k = 0
+      let nroots = rtU16(sh, 6)
+      while k < nroots {
+        let slotPtr = rtSlotAt(rtI32(loc, 0), sp, frameFp, x19At)
+        let root = rtUntag(slotPtr.load(fromByteOffset: 0))
+        if !rtNotObject(root) {
+          if n < cap {
+            outBuf.store(root, toByteOffset: n * 8)
+          }
+          n = n + 1
+        }
+        loc = loc.advanced(by: 8)
+        k = k + 1
       }
     }
     if !found {
@@ -441,6 +344,7 @@ fun rtCollectRoots(outBuf: RawPtr, cap: Int) -> Int {
       sp = cfa
     }
   }
+  rtFrameCacheDone(cache)
   return n
 }
 
@@ -459,7 +363,6 @@ fun rtCollectRoots(outBuf: RawPtr, cap: Int) -> Int {
 // A saved-context anchor carries no such dependency — its frame's roots were already spilled at the fiber's
 // park/safepoint — so factoring the loop here is sound; only rtCollectRoots must keep it inline.
 fun rtWalkFrom(spIn: RawPtr, pcIn: Int, x19In: RawPtr, roots: RawPtr, n0: Int, emitSlots: Int, cache: RawPtr) -> Int {
-  let base = Runtime.gcStackmapBase()
   var x19At = x19In
   var n = n0
   var sp = spIn
@@ -468,17 +371,15 @@ fun rtWalkFrom(spIn: RawPtr, pcIn: Int, x19In: RawPtr, roots: RawPtr, n0: Int, e
   while walking {
     var found = false
     var frameFp = sp
-    // The record of the statepoint returning to `pc`, through the GC frame index; none at the first frame
-    // that is not a statepoint's return address (the Nomu→C boundary). Both lookups go through the walk's cache.
+    // The stop returning to `pc`, through the frame table and the walk's cache; none at the first frame that
+    // is not a stop's return address (the Nomu→C boundary).
     let cached = rtFrameCached(cache, pc)
-    let hit: Int = cached.load(fromByteOffset: 8)
-    if hit >= 0 {
+    let sh: RawPtr = cached.load(fromByteOffset: 16)
+    if !sh.isNull {
       found = true
-      let entry = hit / 4294967296
-      let recCur = hit - entry * 4294967296
-      let frameSize = rtFrameStack(entry)
-      let shapes = rtFrameShapes(entry)
-      let nloc = rtU16(base, recCur + 14)
+      let rec: RawPtr = cached.load(fromByteOffset: 8)
+      var loc: RawPtr = cached.load(fromByteOffset: 24)
+      let frameSize = rtFrameStack(rec)
       // A frame's record { saved FP, saved LR } sits at its CFA − 16, so a fixed-size frame's FP is
       // SP + size − 16. A frame of dynamic size (2^32 − 1) has no recorded size; its FP is the one its
       // callee saved, in the callee's frame record just below this frame's SP.
@@ -487,100 +388,69 @@ fun rtWalkFrom(spIn: RawPtr, pcIn: Int, x19In: RawPtr, roots: RawPtr, n0: Int, e
         let savedFp: RawPtr = sp.load(fromByteOffset: -16)
         frameFp = savedFp
       }
-      // Shaped roots (task 176 Stage 4). The 3rd meta
-      // location's inline Constant value is NumDeopt; the deopt range that follows (before the ordinary
-      // GC pointers) is our shaped roots — (shape-id Constant, slot Direct) pairs. For each, resolve the
-      // ordinal to its kind-2 descriptor and run the shared enumerator over the 16-byte value at the slot:
-      // it reads the tag and yields the live managed-word offsets, so an `immortal`/`small` String
-      // contributes nothing and a `heap` String yields its one buffer word (emitted slot-mode so a moving
-      // collection rewrites `word0` in place, which the mutator's volatile reload then observes).
-      var numDeopt = 0
-      if nloc > 2 {
-        numDeopt = rtU32(base, recCur + 16 + 2 * 12 + 8)
-      }
-      let deoptEnd = 3 + numDeopt
-      var di = 3
-      while di + 1 < deoptEnd {
-        let cLoc = recCur + 16 + di * 12
-        let dLoc = recCur + 16 + (di + 1) * 12
-        let cw: Int = base.load(fromByteOffset: cLoc)
-        let cKind = cw - cw / 256 * 256
-        let dw: Int = base.load(fromByteOffset: dLoc)
-        let dKind = dw - dw / 256 * 256
-        if cKind == 4 && dKind == 2 {               // Constant (shape ordinal) + Direct[reg+off] (slot)
-          let ordinal = rtU32(base, cLoc + 8)
-          let dReg = rtU16(base, dLoc + 4)
-          let dOff = rtI32(base, dLoc + 8)
-          let vbBase = rtSlotBase(dReg, sp, frameFp, x19At)
-          let valbase = vbBase.advanced(by: dOff)
-          let descId: Int = shapes.load(fromByteOffset: 8 + ordinal * 8)
-          let cnt = rtLiveCount(descId, valbase)
-          var sk = 0
-          while sk < cnt {
-            let soff = rtLiveOffsetAt(descId, valbase, sk)
-            let wordPtr = valbase.advanced(by: soff)
-            let sroot = rtUntag(wordPtr.load(fromByteOffset: 0))
-            if !rtNotObject(sroot) {
-              if emitSlots != 0 {
-                rtQueuePush(roots, n, wordPtr)
-              } else {
-                rtQueuePush(roots, n, sroot)
-              }
-              n = n + 1
-            }
-            sk = sk + 1
-          }
-        }
-        di = di + 2
-      }
-      // The GC pointers: (base, derived) location pairs after the deopt values, then the recorded allocas
-      // (Direct, skipped). The base is the root. A derived pointer in a slot of its own is an interior
-      // pointer (`nomu.raw.interior`); slot mode keeps the pair (`rtRootsAddDerived`), so a moving
-      // collection recomputes it from its base and the stack copier adjusts it.
-      var li = deoptEnd
-      while li + 1 < nloc {
-        let locOff = recCur + 16 + li * 12
-        let w0: Int = base.load(fromByteOffset: locOff)
-        let kind = w0 - w0 / 256 * 256
-        if kind == 3 {
-          let reg = rtU16(base, locOff + 4)
-          let slotOff = rtI32(base, locOff + 8)
-          let slotBase = rtSlotBase(reg, sp, frameFp, x19At)
-          let slotPtr = slotBase.advanced(by: slotOff)
-          let root = rtUntag(slotPtr.load(fromByteOffset: 0))
-          let rootNull = rtNotObject(root)
-          if !rootNull {
-            // emitSlots != 0: store the slot ADDRESS (a moving collection rewrites it in place with
-            // the forwarded pointer); else store the root VALUE (for counting / non-moving scans).
+      // Shaped roots (task 176 Stage 4): each is its descriptor and the slot holding the value. The shared
+      // enumerator reads the value's tag and yields its live managed-word offsets, so an `immortal`/`small`
+      // String contributes nothing and a `heap` String yields its one buffer word (emitted slot-mode so a
+      // moving collection rewrites `word0` in place, which the mutator's volatile reload then observes).
+      var k = 0
+      let nshaped = rtU16(sh, 4)
+      while k < nshaped {
+        let descId = rtU32(loc, 0)
+        let valbase = rtSlotAt(rtI32(loc, 4), sp, frameFp, x19At)
+        let cnt = rtLiveCount(descId, valbase)
+        var sk = 0
+        while sk < cnt {
+          let wordPtr = valbase.advanced(by: rtLiveOffsetAt(descId, valbase, sk))
+          let sroot = rtUntag(wordPtr.load(fromByteOffset: 0))
+          if !rtNotObject(sroot) {
             if emitSlots != 0 {
-              rtQueuePush(roots, n, slotPtr)
+              rtQueuePush(roots, n, wordPtr)
             } else {
-              rtQueuePush(roots, n, root)
+              rtQueuePush(roots, n, sroot)
             }
             n = n + 1
-            let dw: Int = base.load(fromByteOffset: locOff + 12)
-            if emitSlots != 0 && dw - dw / 256 * 256 == 3 {
-              let dBase = rtSlotBase(rtU16(base, locOff + 16), sp, frameFp, x19At)
-              let dSlot = dBase.advanced(by: rtI32(base, locOff + 20))
-              if dSlot.toInt() != slotPtr.toInt() {
-                rtRootsAddDerived(roots, slotPtr, dSlot)
-              }
+          }
+          sk = sk + 1
+        }
+        loc = loc.advanced(by: 8)
+        k = k + 1
+      }
+      // The GC pointers: (base, derived) slot pairs. The base is the root. A derived pointer in a slot of its
+      // own is an interior pointer (`nomu.raw.interior`); slot mode keeps the pair (`rtRootsAddDerived`), so a
+      // moving collection recomputes it from its base and the stack copier adjusts it.
+      k = 0
+      let nroots = rtU16(sh, 6)
+      while k < nroots {
+        let slotPtr = rtSlotAt(rtI32(loc, 0), sp, frameFp, x19At)
+        let root = rtUntag(slotPtr.load(fromByteOffset: 0))
+        if !rtNotObject(root) {
+          // emitSlots != 0: store the slot ADDRESS (a moving collection rewrites it in place with the
+          // forwarded pointer); else store the root VALUE (for counting / non-moving scans).
+          if emitSlots != 0 {
+            rtQueuePush(roots, n, slotPtr)
+          } else {
+            rtQueuePush(roots, n, root)
+          }
+          n = n + 1
+          if emitSlots != 0 {
+            let dSlot = rtSlotAt(rtI32(loc, 4), sp, frameFp, x19At)
+            if dSlot.toInt() != slotPtr.toInt() {
+              rtRootsAddDerived(roots, slotPtr, dSlot)
             }
           }
         }
-        li = li + 2
+        loc = loc.advanced(by: 8)
+        k = k + 1
       }
     }
     if !found {
       walking = false
     } else {
       // The caller's x19: this frame's save slot when it saved x19, else where this frame's was.
-      let fe: Int = cached.load(fromByteOffset: 16)
-      if fe >= 0 {
-        let off = rtFactX19(fe)
-        if off != 0 {
-          x19At = frameFp.advanced(by: off)
-        }
+      let rec: RawPtr = cached.load(fromByteOffset: 8)
+      let off = rtFactX19(rec)
+      if off != 0 {
+        x19At = frameFp.advanced(by: off)
       }
       let cfa = frameFp.advanced(by: 16)
       let nextPc: Int = cfa.load(fromByteOffset: -8)
@@ -589,23 +459,6 @@ fun rtWalkFrom(spIn: RawPtr, pcIn: Int, x19In: RawPtr, roots: RawPtr, n0: Int, e
     }
   }
   return n
-}
-
-// The GC frame index (`__DATA_CONST,__nomu_frameidx`, layout in the driver's FrameIndex.swift) maps a return
-// address to its stack-map record; `nomu build` writes it after the link. A binary with stack maps but no
-// index was linked another way, and its roots could not be found, so startup stops. The index starts at the
-// section's first 8-aligned address with the magic "NFIX" and version 3.
-let rtFrameIndexChecked = rtCheckFrameIndex()
-
-fun rtCheckFrameIndex() -> Int {
-  if Runtime.gcStackmapSize() > 0 {
-    let fx = Runtime.gcFrameIndexBase()
-    let at = fx.advanced(by: (8 - fx.toInt() % 8) % 8)
-    if Runtime.loadInt32(at, at: 0) != 1481197134 || Runtime.loadInt32(at, at: 4) != 3 {
-      Runtime.fatal("nomu: this binary has no GC frame index (it was linked without `nomu build`)")
-    }
-  }
-  return 1
 }
 
 // ---- Typed-root shadow stack (task 100.4.3.6: GC-trace of an opaque erased `T`) ----

@@ -1,6 +1,6 @@
 // A `select` in a generic function compiled once: the channels' element is a type parameter, so each case's
 // value moves through its witness. A two-case select here gives a frame LLVM addresses through a base pointer
-// (x19): its roots are found and its stack moved through the frame index's x19 facts.
+// (x19): its roots are found and its stack moved through the x19 facts in its frame table record.
 
 // The first value from either channel, or `.none` once one of them is closed and drained.
 package fun firstOf<shared T>(a: Channel<T>, b: Channel<T>) -> Option<T> {

@@ -1,6 +1,6 @@
 // A generic specialized by two consumer modules (task 195). Under `--mono=all` each consumer's object holds
-// its own copy of `churnKeep<Cell>`, weak, and the linker keeps one; every copy's stackmap records stay in
-// the binary, bound to the kept copy. The frame index keeps only the kept copy's records.
+// its own copy of `churnKeep<Cell>`, weak, and the linker keeps one. Every copy's frame table entry survives
+// the link, naming the kept copy; the driver's directory step keeps only the entry from the kept copy's object.
 package class Cell {
   var v: Int
 }

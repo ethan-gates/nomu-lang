@@ -1358,26 +1358,71 @@ fun rtAgeMinorEnd(bytes: Int) {
   rtAge.store(had + bytes, toByteOffset: at)
 }
 
-// A live object the major's trace has just marked: `orig` its address before evacuation (whose line carries
-// the tag), `obj` its address now.
-fun rtAgeLive(space: RawPtr, orig: RawPtr, obj: RawPtr) {
+// The age tag of the line `orig` sits on, or 0 when it has none (no table yet, a large or immortal object, or
+// an untagged line).
+fun rtAgeTagOf(space: RawPtr, orig: RawPtr) -> Int {
   let tbl: RawPtr = rtAge.load(fromByteOffset: 8)
   if tbl.isNull {
-    return
+    return 0
   }
   let base: Int = space.load(fromByteOffset: 40)
   let nb: Int = space.load(fromByteOffset: 8)
   let a = orig.toInt()
   if a < base || a >= base + nb * 32768 {
-    return                                       // large and immortal objects have no lines
+    return 0                                     // large and immortal objects have no lines
   }
   let tag: UInt8 = tbl.load(fromByteOffset: (a - base) >> 8)
-  if tag.int == 0 {
+  return tag.int
+}
+
+// A live object the serial major's trace has just marked: `orig` its address before evacuation (whose line
+// carries the tag), `obj` its address now.
+fun rtAgeLive(space: RawPtr, orig: RawPtr, obj: RawPtr) {
+  let tag = rtAgeTagOf(space, orig)
+  if tag == 0 {
     return
   }
-  let at = 2064 + tag.int * 8
+  let at = 2064 + tag * 8
   let had: Int = rtAge.load(fromByteOffset: at)
   rtAge.store(had + rtObjSize(obj), toByteOffset: at)
+}
+
+// rtAgeLive for a parallel major's worker `w`: into the worker's own counts (record +200, one word per tag),
+// which rtAgeWorkersSum adds up after the trace, so the workers share no counter.
+fun rtAgeLiveOn(space: RawPtr, w: RawPtr, orig: RawPtr, obj: RawPtr) {
+  let tag = rtAgeTagOf(space, orig)
+  if tag == 0 {
+    return
+  }
+  var buf: RawPtr = w.load(fromByteOffset: 200)
+  if buf.isNull {
+    buf = rtReserve(2048, 8)
+    w.store(buf, toByteOffset: 200)
+  }
+  let had: Int = buf.load(fromByteOffset: tag * 8)
+  buf.store(had + rtObjSize(obj), toByteOffset: tag * 8)
+}
+
+// Add every worker's counts from rtAgeLiveOn into the major's, and zero them.
+fun rtAgeWorkersSum(space: RawPtr) {
+  var wi = 0
+  while wi <= rtCarrierCount {
+    let buf: RawPtr = rtCopyWorker(space, wi).load(fromByteOffset: 200)
+    if !buf.isNull {
+      var t = 1
+      while t < 256 {
+        let v: Int = buf.load(fromByteOffset: t * 8)
+        if v != 0 {
+          let at = 2064 + t * 8
+          let had: Int = rtAge.load(fromByteOffset: at)
+          rtAge.store(had + v, toByteOffset: at)
+          buf.store(0, toByteOffset: t * 8)
+        }
+        t = t + 1
+      }
+    }
+    wi = wi + 1
+  }
 }
 
 // The bucket of an age: 0, 1, 2, 3, 4–7, 8–15, 16 and over.

@@ -194,9 +194,10 @@ final class LLVMGen {
     var managedBufferMapIds: [String: UInt64] = [:]  // "Header$Element" → managed-buffer type-id (task 180)
     var valueDescIds: [String: UInt64] = [:]     // type description → value-layout descriptor id (VWT type_id, 100.4.7.4)
     // Frame-root shape ordinals (task 176.3): a shaped-containing value aggregate recorded in a deopt bundle
-    // carries an ordinal the walker maps to its descriptor through this object's `__nomu_shape_table`. The shaped
-    // leaves take the first ordinals (`ShapeLeaf.allCases` order); aggregates follow in first-recorded order, so
-    // `shapeOrdinalDescIds[i]` is ordinal `ShapeLeaf.allCases.count + i`'s descriptor id.
+    // carries an ordinal that code generation maps to its descriptor through this object's `__nomu_shape_table`;
+    // the frame table's printer writes the descriptor into the record. The shaped leaves take the first ordinals
+    // (`ShapeLeaf.allCases` order); aggregates follow in first-recorded order, so `shapeOrdinalDescIds[i]` is
+    // ordinal `ShapeLeaf.allCases.count + i`'s descriptor id.
     var shapeOrdinalForType: [String: Int32] = [:]
     var shapeOrdinalDescIds: [UInt64] = []
     // Enum shaped (kind-2) descriptors (task 176.3b): a discriminant-conditional value whose payload carries

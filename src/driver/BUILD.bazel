@@ -46,3 +46,15 @@ swift_test(
     ],
     deps = [":driver"],
 )
+
+# The link step over the GC frame table's directory: left alone in order, sorted otherwise, folded copies checked.
+swift_test(
+    name = "frame_directory_tests",
+    srcs = ["tests/FrameDirectoryTests.swift"],
+    copts = [
+        "-cxx-interoperability-mode=default",
+        "-Xcc",
+        "-std=c++17",
+    ],
+    deps = [":driver"],
+)

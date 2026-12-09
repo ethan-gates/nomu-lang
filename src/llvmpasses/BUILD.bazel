@@ -8,6 +8,7 @@ cc_library(
     srcs = [
         "CallBundles.cpp",
         "FrameAddressSplit.cpp",
+        "GCFrameTable.cpp",
         "LargeValues.cpp",
         "LoopPolls.cpp",
         "ReferenceAggregates.cpp",
@@ -22,7 +23,9 @@ cc_library(
     deps = [
         "@llvm-project//llvm:Analysis",
         "@llvm-project//llvm:CodeGen",
+        "@llvm-project//llvm:BinaryFormat",
         "@llvm-project//llvm:Core",
+        "@llvm-project//llvm:MC",
         "@llvm-project//llvm:Passes",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",

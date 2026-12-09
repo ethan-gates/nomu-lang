@@ -14,6 +14,7 @@ built; each may become a task of its own when it is taken up.
 - **269.1** A method's own type parameters ([170](170-method-level-generics.md)).
 - **269.2** Associated types and where-clauses ([118](118-associated-types.md)).
 - **269.3** Operators as interface requirements: generic code cannot yet compare or hash a `T` (`generics.md` §10).
+  Built on [274](274-operators-as-functions.md), operators as functions; design in progress.
 - **269.4** Static type-argument inference ([151](151-generic-type-methods.md)).
 - **269.5** Mutating calls on a class's struct field, rejected today ([249](249-barrier-through-mutating-self.md)).
 

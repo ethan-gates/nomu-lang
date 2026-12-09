@@ -1,7 +1,7 @@
 import CommonCrypto
 import Foundation
 
-// Re-signing a binary after the driver patches it (the GC frame index). On arm64 macOS the linker ad-hoc
+// Re-signing a binary after the driver changes it (the frame directory's sort, `strip`). On arm64 macOS the linker ad-hoc
 // signs every binary: an embedded code directory holding a SHA-256 hash of each 4 KB page up to the
 // signature. A patch leaves the page count and the directory's size unchanged, so re-signing rehashes the
 // pages and writes the hashes over the old ones in place, with no `codesign` process (as Go's linker signs).
@@ -14,7 +14,7 @@ enum CodeSignature {
 
     static func resign(binary: String) throws -> Outcome {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: binary), options: .alwaysMapped) else {
-            throw FrameIndex.Failure("cannot read '\(binary)'")
+            throw FrameDirectory.Failure("cannot read '\(binary)'")
         }
         guard data.count >= 32, data.le32(0) == 0xFEED_FACF else { return .unsupported("not a 64-bit Mach-O file") }
         // LC_CODE_SIGNATURE (linkedit_data_command { cmd, cmdsize, dataoff, datasize }).
@@ -60,13 +60,13 @@ enum CodeSignature {
                 }
             }
         }
-        guard let h = FileHandle(forWritingAtPath: binary) else { throw FrameIndex.Failure("cannot write '\(binary)'") }
+        guard let h = FileHandle(forWritingAtPath: binary) else { throw FrameDirectory.Failure("cannot write '\(binary)'") }
         defer { try? h.close() }
         do {
             try h.seek(toOffset: UInt64(cd + hashOffset))
             try h.write(contentsOf: hashes)
         } catch {
-            throw FrameIndex.Failure("cannot write '\(binary)': \(error)")
+            throw FrameDirectory.Failure("cannot write '\(binary)': \(error)")
         }
         return .signed
     }

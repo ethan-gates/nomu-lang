@@ -6,7 +6,8 @@
 
 The named stdlib track. High-stakes sub-decisions are split into their own docs:
 [String / UTF-8 model](121-string-utf8-model.md), [numeric semantics](122-numeric-semantics.md),
-[copy-on-write](123-copy-on-write.md).
+[copy-on-write collections](276-copy-on-write-collections.md) (after [123](123-move-semantics.md)'s no-go on move
+semantics).
 
 **► Package layering settled by the modules design** ([174](174-prelude-as-packages.md),
 [`../../language/modules.md`](../../language/modules.md)): `core` is the *only* non-Nomu-source package

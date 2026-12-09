@@ -17,6 +17,14 @@ bazel-bin/src/compiler-test/compiler-test tests/suite
   (`-c no_escape`) and asserts identical output and exit status, on one carrier.
 - `gc-baseline.py` — times the benchmark workloads on 1 and 4 carriers, under the `genimmix` and `immix` plans (best
   of N runs), and records each run's GC report metrics (cycles, pauses, time to safepoint, peak heap).
+- `gcbench.py` — compares collector variants (task 273). A variant is `name=binary[,ENV=VALUE…]`, so one
+  binary under two runtime settings is two variants. `ab` runs interleaved rounds and stops once each variant
+  has separated from the first or ties with it (at least `--min` rounds, at most `--max`), optionally summing
+  each round over a spread of `--percents` (`NOMU_GC_PERCENT`); it prints best and median wall, median CPU and,
+  on darwin, mean and peak footprint. `sweep` makes one recording run per variant per percent (a `gc_record`
+  build) and prints promotion, majors, collector time and the longest pause. `pauses` pools the reports in
+  some directories: minor percentiles, majors, the longest minors, and promoted bytes still live at the next
+  major by the minors since promotion. Screen on binary-trees depth 19, confirm on depth 21.
 - `memcap.py` — runs a command under a memory cap and a time limit (default 2 GB, 60 s), killing it past
   either (`--stop` freezes it for a debugger instead); macOS does not enforce `ulimit -v`. For iterating
   on new tests and compiler features; the suite's steady-state cases run without it.
@@ -51,8 +59,8 @@ bazel-bin/src/compiler-test/compiler-test tests/suite
   checkout it runs in, so a commit older than the script takes a copy of it kept outside the tree.
   The tree's `cfg.yaml` sets `cfg.unknown_settings: ignore`, so a snapshot skips settings added after it was
   built; a snapshot from before that key existed rejects the file.
-- `stackmap-count.py` — counts the stack-map records (statepoints) in a binary or object, per linked
-  object and in total.
+- `stackmap-count.py` — counts the GC frame table's functions, stops (statepoints) and root locations in a
+  binary or object, with its section sizes.
 - `workspace_status.sh` — feeds the build's commit stamp (`.bazelrc`).
 
 `install/` is unrelated tooling, left as-is.

@@ -61,7 +61,9 @@ bazel-bin/src/compiler-test/compiler-test tests/suite                         # 
 bazel-bin/src/compiler-test/compiler-test tests/suite --tier full --repeat 3  # before a runtime change lands
 ```
 
-`--compiler <path>` tests another compiler (a snapshot). Selection, tiers and adding cases:
+While changing the collector, `--select collector --tier full` (about a minute) runs its cases and every group's
+collector legs; the two runs above, with the fast tier under `--run-setting gc_parallel_min=0 --run-setting
+gc_verify=1`, before the change lands. `--compiler <path>` tests another compiler (a snapshot). Selection, tiers and adding cases:
 [tests/README.md](tests/README.md). Unit tests are Bazel targets (`bazel test //src/...`); `bazel test` repoints
 `bazel-bin` to a fastbuild compiler, one more reason to run compilers from `bin/` or a snapshot.
 
@@ -87,8 +89,9 @@ $(tools/snapshot.py path before) build -c release practice/gen/richards && cp bu
 
 ## Measure
 
-- Scheduler: `tools/schedbench.py` (workloads × settings × carrier counts). Collector: `tools/gc-baseline.py`,
-  and `-c gc_record` with `NOMU_GC_REPORT_DIR`. Optimizer passes: `tools/perf-tier.py`. Stops and preemption:
+- Scheduler: `tools/schedbench.py` (workloads × settings × carrier counts). Collector: `tools/gcbench.py`
+  (variants compared in interleaved rounds that stop once the answer is clear, over a spread of heap settings;
+  recording sweeps; pooled pauses), `tools/gc-baseline.py`, and `-c gc_record` with `NOMU_GC_REPORT_DIR`. Optimizer passes: `tools/perf-tier.py`. Stops and preemption:
   `tools/stopbench.py`. Each is described in [tools/README.md](tools/README.md).
 - Against Go: `practice/go/` holds the twins; `practice/bench.sh` runs binary-trees in both.
 

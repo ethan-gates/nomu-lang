@@ -14,6 +14,10 @@ extern "C" {
 // call, in this process. Idempotent.
 void nomuRegisterFrameAddressSplit(void);
 
+// Moves `module`'s statepoint functions to Nomu's GC strategy, whose printer writes the frame table in place
+// of `__llvm_stackmaps` (`GCFrameTable.cpp`). Call after the statepoint rewrite, before code generation.
+void nomuUseGCFrameTable(LLVMModuleRef module);
+
 // LLVMRunPasses, with Nomu's IR passes available by name in `pipeline`: `nomu-track-frame-addresses` turns
 // the pointers marked with `nomu.frame.addr` into tracked values (`TrackFrameAddresses.cpp`; run it after
 // optimization and before `rewrite-statepoints-for-gc`), `nomu-drop-frame-addresses` drops the markers

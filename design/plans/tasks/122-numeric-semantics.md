@@ -7,7 +7,8 @@
 
 The numeric-type contract — a high-stakes decision pulled out of the [stdlib track](120-stdlib-core.md):
 - fixed-width integer types (`Int` / `Int8…64` / `UInt*`),
-- **overflow behavior** — trap-in-debug / wrap-in-release (Swift), always-checked, or always-wrap,
+- **overflow behavior** — agreed in [274](274-operators-as-functions.md): Swift's rules (`+ - *` trap in every build,
+  `&+ &- &*` wrap, smart shifts),
 - `Float` / `Double`,
 - conversions (`.double` / `.int` exist, `double_core.nomu`).
 

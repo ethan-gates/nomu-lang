@@ -124,12 +124,9 @@ iterations for every array. The common kind-0 object path and the array hot path
   the consumer's job — allocate a larger buffer, copy, repoint, drop the old one. A moving/compacting
   collector cannot extend an object in place, so growth is "new buffer + copy" regardless; keeping it in the
   consumer holds the primitive to one job and makes `cap` an invariant the GC reads with no synchronization.
-- **The COW refcount is storage-owned, placed when [127 LXR](127-lxr-collector.md) lands.** 180 reserves no
-  physical slot — the current generational Immix collector carries no refcount, and spending 8 bytes per
-  buffer now would tax every allocation. What 180 fixes is only that the refcount lives on the buffer (every
-  reference to the shared storage reads one count); its representation — header-word bits (the LXR style) or a
-  prefix slot — is a 127/123 call, and the header layout stays extensible so it drops in without disturbing
-  consumers.
+- **Copy-on-write state is storage-owned.** 180 reserves no physical slot: spending 8 bytes per buffer would tax
+  every allocation, and no count is needed. [276](276-copy-on-write-collections.md) keeps a shared bit and a lent
+  bit in the buffer's header word, restored by the collector, under either collector.
 
 ## Surface (decided)
 
@@ -169,8 +166,8 @@ should be a real, reusable type).
   ad-hoc kind-1 path onto the shared primitive (the existing buffer is the validation baseline), retiring the
   ad-hoc kind-1 machinery. Split out of 180.4 because it carries a real layout change; see task 181.
 - **[124 generic hash map](124-generic-hashmap.md)** — its storage buffer.
-- **[123 copy-on-write](123-copy-on-write.md) / [127 LXR](127-lxr-collector.md)** — the header is where a
-  refcount lives once RC gives uniqueness directly.
+- **[127 LXR](127-lxr-collector.md)** — the header is where a refcount lives under RC. Uniqueness comes from
+  [276](276-copy-on-write-collections.md)'s header bits.
 - **Rests on:** [125 unsafe raw memory](125-unsafe-raw-memory.md) (element access), the existing kind-1
   array-buffer machinery (generalized here), and the GC type-descriptor machinery
   (`internals/memory-model.md` §6, `LLVMGenGCMaps`). Both collectors stay in lockstep on the generalized

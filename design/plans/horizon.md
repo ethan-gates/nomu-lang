@@ -33,39 +33,43 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
 127  LXR — RC-primary reclamation, on Immix backing; then the GenImmix–LXR comparison   ◀ end goal
 └── benchmark against Go and Swift, on GenImmix (when the language is complete)
     │   Language functionality first, in this order:
-    ├── 194  GC frame metadata — decided: extended statepoints (epic: 239–244, 247)  ◀ next
-    │   └── 247  frame table — F2, built at link time
+    ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3
+    ├── 276  copy-on-write collections — direction agreed after 123's no-go on ownership; 276.1 design  ◀ next
     ├── 269  generic language features — a method's own type parameters, associated types, operators as
-    │        requirements (each needs design and agreement)
+    │   │    requirements (each needs design and agreement)
+    │   └── 274  operators as functions — 274.1 design partly agreed
+    │   275  higher-order function design — design done (275.1–275.6); implementation after 276 and 269.1
     │   Then the performance work:
     ├── 254  scheduler performance — the gaps 235 left: wake churn, the one-carrier cost, fan-in across carriers
     │        254.4 (switch follow-ups from 250), 254.7 (small jobs spreading, from 237)
     ├── 268  compiled-once performance — a benchmark set first, then the dictionary, buffers and barriers
     ├── 182  cross-module inlining & inlinable stdlib                    (perf-accuracy)
     │        complements 179 (value-level GC classification)
-    ├── 262  collector gaps — GenImmix against Go: promotion, large objects, the header log bit, parallel
-    │        marking  (active; 262.5.3 nursery and aging)
     └── 217  build graph granularity — sliced keys, scheduler (staged jobs deferred)  (dev-productivity)
 ```
 
 **Where we are:** [237](tasks/237-handoff-primitives.md) (handoffs in the runtime) is done: a fiber hop on 8
 carriers takes 28 ns (65 before) and a channel hop 58 ns at a tenth of the CPU, and the design is in
-`runtime.md` §1.1. Next is [194](tasks/194-gc-frame-metadata.md)'s implementation. binary-trees at depth 21 runs in 3.1 s at 445 MB against Go's 5.0 s and 224 MB;
-Richards runs 693 ms against Go's 486. [262](tasks/262-collector-gaps.md) (collector gaps, active ahead of 194: 262.5.3, nursery size and aging)
-compares compilers through [257](tasks/257-toolchain-version-manager.md)'s snapshots. The stack policies (growth,
+`runtime.md` §1.1. [194](tasks/194-gc-frame-metadata.md)'s implementation is done: [247](tasks/247-frame-table.md)'s frame
+table, written at code generation, lets the linker strip unused functions with stops, which halves binaries
+(binary_tree 350 → 179 KB). [262](tasks/262-collector-gaps.md) (collector
+gaps) is done: binary-trees at depth 21 runs in about 2.2 s at a 315 MiB peak against Go's 5.0 s and 224 MB;
+Richards runs about 510 ms against Go's 486. 262 compared compilers through [257](tasks/257-toolchain-version-manager.md)'s snapshots. The stack policies (growth,
 starting sizes, shrinking, pool sizes) wait in [258](tasks/258-runtime-policy-tuning.md) for real programs to
 tune against, and the libc-or-own choices in [259](tasks/259-libc-or-own-per-routine.md).
 
 **Order of the next run:** language functionality before performance work, so the benchmark measures the
 language as designed and tuning is not redone after features land. Functionality:
-[194](tasks/194-gc-frame-metadata.md)'s implementation, and [269](tasks/269-generic-language-features.md)'s
-features as each is agreed. Performance: [254](tasks/254-scheduler-performance.md),
+[276](tasks/276-copy-on-write-collections.md) (copy-on-write collections) first, since it changes what assignment
+does for collections; [123](tasks/123-move-semantics.md) (move semantics) ended in a no-go on ownership annotations,
+which led to it. Then [274](tasks/274-operators-as-functions.md) and the rest of
+[269](tasks/269-generic-language-features.md)'s features as each is agreed. Performance: [254](tasks/254-scheduler-performance.md),
 which tunes the paths preemption and 237 changed, then
-[268](tasks/268-compiled-once-performance.md),
-[182](tasks/182-cross-module-inlining.md) and [262](tasks/262-collector-gaps.md). All come before the benchmark
-against Go and Swift.
-[194](tasks/194-gc-frame-metadata.md) is decided (extended statepoints) and its implementation,
-[247](tasks/247-frame-table.md) (the link-time frame table), is open.
+[268](tasks/268-compiled-once-performance.md) and
+[182](tasks/182-cross-module-inlining.md). All come before the benchmark against Go and Swift.
+[273](tasks/273-iteration-speed.md) (iteration speed) is done: `--select collector` runs the suite's collector
+cases and legs in about a minute, and `tools/gcbench.py` compares collector variants.
+[194](tasks/194-gc-frame-metadata.md) keeps 244 and its after-implementation work (194.1–194.3) open.
 [217](tasks/217-build-graph-granularity.md)'s remaining design (the slice's closure, the header format and
 hash, per-declaration keys on direct dependencies) is paused. [265](tasks/265-compiler-dev-loop.md).3, a
 checked-in A/B benchmark runner, would serve every measurement on this chain. Off this chain:
@@ -111,11 +115,11 @@ String follow-ons
 ├── 117  loop improvements: for … in, iteration, loops that keep a bounds check
 │   └── 120  stdlib core — iterator/sequence interface, String↔Array<UInt8> interop
 │       └── 115  error handling — the Result-returning I/O half of 120
-├── 123  copy-on-write — StringBuilder mutation path + COW elision
+├── 276  copy-on-write collections — on the LXR chain above
 └── 163  manifest/YAML parser (the motivating consumer)
 ```
 
 Task docs: [185](tasks/185-substring.md), [184](tasks/184-string-unicode-views.md),
 [183](tasks/183-precondition-bounds-checks.md), [117](tasks/117-loop-improvements.md),
-[120](tasks/120-stdlib-core.md), [115](tasks/115-error-handling.md), [123](tasks/123-copy-on-write.md),
+[120](tasks/120-stdlib-core.md), [115](tasks/115-error-handling.md), [276](tasks/276-copy-on-write-collections.md),
 [163](tasks/163-manifest-yaml.md).

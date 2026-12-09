@@ -6,11 +6,13 @@ import Foundation
 // off the project root and the manifest.
 
 let USAGE = """
-    usage: compiler-test <manifest> [--enable a,b,*] [--disable a,b,*] [--where axis=value,…] [--tier fast|full]
+    usage: compiler-test <manifest> [--select NAME] [--enable a,b,*] [--disable a,b,*] [--where axis=value,…] [--tier fast|full]
                          [--repeat N] [--compiler PATH] [--deadline SEC] [--jobs N] [--check-reproducible]
                          [--run-setting name=value] [--compile-setting name=value]
 
     manifest         the manifest directory, e.g. tests/suite (required)
+    --select NAME    run a selection the manifest names under `selections` (e.g. `collector`): its areas'
+                     cases and its group runs; --enable adds to it, --disable takes from it
     --enable LIST    run only these cases (base becomes empty, then these are added)
     --disable LIST   run everything except these
     --where LIST     run only group runs with these dimension values (axis=value, comma-separated)
@@ -40,6 +42,7 @@ struct Ctx {
     let enableList: [String]
     let disableList: [String]
     let whereList: [(String, String)]   // dimension → value filters (`--where`)
+    let selection: Selection?           // `--select`: the base, in place of every case
     let tier: Tier
     let repeatCount: Int
     let deadline: Double
@@ -53,11 +56,11 @@ struct Ctx {
     let extraRunEnv: [String: String]   // `--run-setting`s, lowered: added to every run's environment
     let extraCompileArgs: [String]      // `--compile-setting`s, lowered: added to every build's arguments
 
-    // The tier's cases; base = all of them, or empty if --enable was given; add --enable; remove --disable;
-    // keep only group runs matching every --where.
+    // The tier's cases; base = the --select selection's, else all of them, or none if --enable was given; add
+    // --enable; remove --disable; keep only group runs matching every --where.
     func selectedCases() -> [ResolvedCase] {
         cases.filter { c in
-            let inBase = enableList.isEmpty
+            let inBase = selection.map { $0.takes(c) } ?? enableList.isEmpty
             return c.tier <= tier
                 && (inBase || anyMatch(c.name, enableList)) && !anyMatch(c.name, disableList)
                 && whereList.allSatisfy { c.dims[$0.0] == $0.1 }
@@ -66,7 +69,7 @@ struct Ctx {
 
     // Whether the selection is the whole tier (no name or dimension filter): only then does a run rewrite
     // the persisted order.
-    var selectsWholeTier: Bool { enableList.isEmpty && disableList.isEmpty && whereList.isEmpty && extraRunEnv.isEmpty && extraCompileArgs.isEmpty }
+    var selectsWholeTier: Bool { selection == nil && enableList.isEmpty && disableList.isEmpty && whereList.isEmpty && extraRunEnv.isEmpty && extraCompileArgs.isEmpty }
 
     // Where a configuration's binary is kept: each (fixture, compile settings) gets its own directory under
     // `build/compiler-test/`, so builds of one fixture under different settings never share a path. The
@@ -107,6 +110,7 @@ struct Ctx {
         var enableList: [String] = []
         var disableList: [String] = []
         var whereList: [(String, String)] = []
+        var selectName: String? = nil
         var tier = Tier.fast
         var repeatCount = 1
         var compiler: String? = nil
@@ -136,6 +140,8 @@ struct Ctx {
             case "--repeat":
                 guard let n = Int(v), n >= 1 else { die("--repeat needs a positive integer") }
                 repeatCount = n
+            case "--select":
+                selectName = v
             default:
                 compiler = v
             }
@@ -155,11 +161,12 @@ struct Ctx {
             case "--disable":
                 i += 1; guard i < argv.count else { die("--disable needs a list") }
                 disableList += splitList(argv[i])
-            case "--where", "--tier", "--repeat", "--compiler", "--run-setting", "--compile-setting":
+            case "--where", "--tier", "--repeat", "--compiler", "--run-setting", "--compile-setting", "--select":
                 i += 1; guard i < argv.count else { die("\(a) needs a value") }
                 parseValued(a, argv[i])
             case let f where f.hasPrefix("--where=") || f.hasPrefix("--tier=") || f.hasPrefix("--repeat=")
-                || f.hasPrefix("--compiler=") || f.hasPrefix("--run-setting=") || f.hasPrefix("--compile-setting="):
+                || f.hasPrefix("--compiler=") || f.hasPrefix("--run-setting=") || f.hasPrefix("--compile-setting=")
+                || f.hasPrefix("--select="):
                 let eq = f.firstIndex(of: "=")!
                 parseValued(String(f[..<eq]), String(f[f.index(after: eq)...]))
             case "--deadline":
@@ -209,7 +216,24 @@ struct Ctx {
                 die("--where: dimension '\(axis)' has no value '\(value)'")
             }
         }
-        return Ctx(enableList: enableList, disableList: disableList, whereList: whereList, tier: tier,
+        var selection: Selection? = nil
+        if let name = selectName {
+            guard let s = manifest.selections?[name] else {
+                let known = (manifest.selections ?? [:]).keys.sorted().joined(separator: ", ")
+                die("--select: the manifest has no selection '\(name)' (it has: \(known))")
+            }
+            for area in s.areas ?? [] where !manifest.areas.contains(area) {
+                die("selection '\(name)': no cases/\(area).yaml")
+            }
+            for (axis, value) in s.filter ?? [:] {
+                guard let values = manifest.dimensions?[axis] else { die("selection '\(name)': unknown dimension '\(axis)'") }
+                guard values.contains(where: { $0.name == value }) else {
+                    die("selection '\(name)': dimension '\(axis)' has no value '\(value)'")
+                }
+            }
+            selection = s
+        }
+        return Ctx(enableList: enableList, disableList: disableList, whereList: whereList, selection: selection, tier: tier,
                    repeatCount: repeatCount, deadline: deadline * Double(repeatCount),
                    poolCapacity: capacity, configPath: configPath, manifest: manifest, projectRoot: root,
                    nomu: resolveNomu(projectRoot: root, override: compiler), cases: cases, checkReproducible: checkReproducible,

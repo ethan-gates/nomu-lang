@@ -968,35 +968,31 @@ final class BuildTests: XCTestCase {
         XCTAssertTrue(refused.stderr.contains("is build"), refused.stderr)
     }
 
-    // The GC frame index (task 195): a built binary carries it, version 3 with entries, and collects
-    // correctly across modules; with the index erased, the program aborts at startup with a message instead
-    // of missing roots, whether or not it would collect.
-    func testBinaryWithoutFrameIndexAborts() throws {
+    // The GC frame table (`src/llvmpasses/GCFrameTable.cpp`): a built binary carries a sorted directory and no
+    // LLVM stack maps, collects correctly with roots in two modules' frames, and has lost an unused function
+    // with stops (its marker string) along with its entry.
+    func testFrameTableSurvivesTheLink() throws {
         let r = try build("tests/fixtures/gc_roots_across_modules")
         let binary = try XCTUnwrap(r.binary)
-        let gc = ["NOMU_GC_STRESS": "65536"]
-        XCTAssertEqual(try run(binary, env: gc).stdout, "2014000\n6042\n")
+        XCTAssertEqual(try run(binary, env: ["NOMU_GC_STRESS": "65536"]).stdout, "2014000\n6042\n")
 
-        var data = try Data(contentsOf: URL(fileURLWithPath: binary))
-        let (address, fileOffset, size) = try XCTUnwrap(section(of: data, "__DATA_CONST", "__nomu_frameidx"))
-        let at = fileOffset + Int((8 - address % 8) % 8)
-        XCTAssertLessThanOrEqual(at + 16, fileOffset + size)
-        XCTAssertEqual(data.subdata(in: at..<(at + 4)), Data("NFIX".utf8), "index magic")
-        XCTAssertEqual(data[at + 4], 3, "index version")
-        XCTAssertGreaterThan(data[at + 8], 0, "index entries")
-
-        data.replaceSubrange(at..<(at + 16), with: Data(count: 16))
-        try data.write(to: URL(fileURLWithPath: binary))
-        XCTAssertEqual(try run("/usr/bin/codesign", ["-f", "-s", "-", binary]).status, 0)
-        let erased = try run(binary, env: gc)
-        XCTAssertNotEqual(erased.status, 0)
-        XCTAssertTrue(erased.stderr.contains("no GC frame index"), erased.stderr)
-        let quiet = try run(binary)
-        XCTAssertNotEqual(quiet.status, 0)
-        XCTAssertTrue(quiet.stderr.contains("no GC frame index"), quiet.stderr)
+        let data = try Data(contentsOf: URL(fileURLWithPath: binary))
+        XCTAssertNil(section(of: data, "__LLVM_STACKMAPS", "__llvm_stackmaps"), "no LLVM stack maps")
+        XCTAssertNil(section(of: data, "__DATA_CONST", "__nomu_frameidx"), "no post-link index")
+        let (address, fileOffset, size) = try XCTUnwrap(section(of: data, "__TEXT", "__nomu_frmdir"))
+        XCTAssertGreaterThan(size, 0)
+        XCTAssertEqual(size % 8, 0)
+        func i32(_ o: Int) -> Int64 { Int64(data.subdata(in: o..<(o + 4)).withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }) }
+        var previous: Int64 = 0
+        for k in 0..<(size / 8) {
+            let function = Int64(address) + Int64(k * 8) + i32(fileOffset + k * 8)
+            XCTAssertGreaterThanOrEqual(function, previous, "directory sorted at entry \(k)")
+            previous = function
+        }
+        XCTAssertNil(data.range(of: Data("frame-table-unused-marker".utf8)), "the unused function was dropped")
     }
 
-    // The driver redoes the linker's signature after writing the frame index (CodeSignature.swift): the
+    // The driver redoes the linker's signature after changing the binary (CodeSignature.swift): the
     // signature verifies, stays linker-signed ad hoc, and names the binary.
     func testBinarySignatureVerifies() throws {
         let r = try build("tests/fixtures/gc_roots_across_modules")

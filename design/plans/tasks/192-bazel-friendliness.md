@@ -11,8 +11,11 @@ inputs and outputs, and settle how Bazel supplies them.
 ## Direction
 
 Bazel drives `nomu compile` (one module per action, from its job file) and a `nomu link` command still to
-be built (the link, the settings object, the `__nomu_config` record, the GC frame index and the re-sign that
-`linkBinary` does inside `build`); it never runs `nomu build`. `nomu compile` does no caching: Bazel's action
+be built (the link, the settings object, the `__nomu_config` record, the GC frame table's directory step and the
+re-sign that `linkBinary` does inside `build`); it never runs `nomu build`. Linking through `nomu` is required:
+the directory step (`FrameDirectory.swift`) drops the entries of weak copies the linker did not keep and sorts
+the directory, and the runtime trusts the result without checking it, so a binary linked another way can lose
+roots silently. `nomu compile` does no caching: Bazel's action
 cache does that job, and 172's cache belongs to `build`, `run` and `test`. Bazel fixes its action graph at
 analysis time, so the module graph comes from the rules (BUILD targets per module), and `nomu` actions can
 only produce data other actions read.

@@ -35,21 +35,9 @@ func linkBinary(_ link: LinkInputs, into dir: String, timings: Timings) -> [Stri
     var linkArgs = ["-o", binary] + linkFlags + ["-Wl,-oso_prefix," + link.workspaceRoot + "/"]
         + link.objects + [settingsObject, link.runtimeArchive]
     linkArgs.append("-Wl,-sectcreate,__TEXT,__nomu_config,\(recordFile)")
-    // The GC frame index (FrameIndex.swift): the link reserves its section and writes a link map; afterwards
-    // the index is written into the binary and its signature's page hashes are redone (CodeSignature.swift).
-    let reserveFile = work + "/frameidx.bin", mapFile = work + "/link.map"
-    do {
-        let size = try FrameIndex.reserveSize(objects: link.objects)
-        guard fm.createFile(atPath: reserveFile, contents: Data(count: size)) else {
-            fputs("error: cannot write '\(reserveFile)'\n", stderr)
-            return nil
-        }
-    } catch {
-        fputs("error: frame index: \(error)\n", stderr)
-        return nil
-    }
-    linkArgs += ["-Wl,-sectcreate,\(FrameIndex.segment),\(FrameIndex.section),\(reserveFile)",
-                 "-Wl,-map,\(mapFile)"]
+    // The link map tells the frame directory step which object each kept function and each entry came from.
+    let mapFile = work + "/link.map"
+    linkArgs.append("-Wl,-map,\(mapFile)")
     // `ZERO_AR_DATE` records zero for each object's time in the debug map (its `N_OSO` entries), which
     // otherwise reaches the binary's UUID and signature.
     let linkStatus = timings.measure("link", "cc") {
@@ -59,9 +47,13 @@ func linkBinary(_ link: LinkInputs, into dir: String, timings: Timings) -> [Stri
         fputs("error: link failed\n", stderr)
         return nil
     }
-    let indexed = timings.measure("link", "frame index") { Result { try FrameIndex.write(binary: binary, linkMap: mapFile) } }
-    if case .failure(let error) = indexed {
-        fputs("error: frame index: \(error)\n", stderr)
+    // The GC frame table's directory: only kept copies' entries, sorted for the runtime's search
+    // (FrameDirectory.swift).
+    let checked = timings.measure("link", "frame directory") {
+        Result { try FrameDirectory.check(binary: binary, linkMap: mapFile) }
+    }
+    if case .failure(let error) = checked {
+        fputs("error: frame directory: \(error)\n", stderr)
         return nil
     }
     // `dsym`: gather the debug info into a dSYM beside the binary, then strip the debug map, before signing. The

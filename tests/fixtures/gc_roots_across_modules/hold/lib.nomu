@@ -1,6 +1,6 @@
-// A library module whose frames hold GC roots across collections (task 195). Each object carries its own
-// stackmap blob; these frames' records are in this module's blob, not the entry's, so the collector finds
-// their roots only through the frame index over every blob.
+// A library module whose frames hold GC roots across collections (task 195). These frames' records come
+// from this module's object, not the entry's, so the collector finds their roots only through a frame table
+// covering every object.
 package class Box {
   var v: Int
 }
@@ -38,4 +38,14 @@ package fun churn() -> Int {
     i = i + 1
   }
   return t
+}
+
+// Never called, and it has stops: the link drops it, with its frame table entry. A build test checks that its
+// marker string is gone from the binary.
+package fun unusedWithStops() -> Int {
+  let keep = Box(v: 7)
+  print("frame-table-unused-marker")
+  var xs: Array<Box> = []
+  xs.append(Box(v: 1))
+  return keep.v + xs[0].v
 }

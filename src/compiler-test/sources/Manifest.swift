@@ -15,7 +15,9 @@ struct Manifest {
     var defaults: Defaults?
     var dimensions: [String: [DimensionValue]]?
     var groups: [Group]?
+    var selections: [String: Selection]?
     var cases: [Case]
+    var areas: [String]           // the `cases/<area>.yaml` files, by area
 }
 
 // `suite.yaml`.
@@ -23,6 +25,22 @@ struct SuiteFile: Decodable {
     var defaults: Defaults?
     var dimensions: [String: [DimensionValue]]?
     var groups: [Group]?
+    var selections: [String: Selection]?
+}
+
+// A named selection (`--select`): the flat cases of some areas, and the group runs with some dimension values.
+struct Selection: Decodable {
+    var areas: [String]?          // `cases/<area>.yaml` files whose cases it takes
+    var filter: [String: String]? // dimension → value: the group runs it takes match every entry; none without it
+    enum CodingKeys: String, CodingKey {
+        case areas, filter = "where"
+    }
+
+    func takes(_ c: ResolvedCase) -> Bool {
+        if c.dims.isEmpty { return (areas ?? []).contains(c.area ?? "") }
+        guard let f = filter else { return false }
+        return f.allSatisfy { c.dims[$0.key] == $0.value }
+    }
 }
 
 // One `cases/<area>.yaml`.
@@ -143,6 +161,7 @@ struct Group: Decodable {
     var fixtures: String          // a directory glob: `dir/*` (every subdirectory of `dir`)
     var exclude: [String]?        // subdirectories the glob leaves out, by name
     var across: [String]          // dimension names, in name order
+    var only: [String: [String]]? // per axis, the values the group keeps (every value when absent)
     var expect: Expect?           // the default; a fixture's own `expected.txt` wins
     var compileSettings: Settings?
     var runSettings: Settings?
@@ -154,7 +173,7 @@ struct Group: Decodable {
     var tier: Tier?
     var stderrMatch: [StderrMatch]?
     enum CodingKeys: String, CodingKey {
-        case name, fixtures, exclude, across, expect, compileSettings = "compile_settings", runSettings = "run_settings",
+        case name, fixtures, exclude, across, only, expect, compileSettings = "compile_settings", runSettings = "run_settings",
              iterations, fullIterations = "full_iterations", carriers, timeoutSec = "timeout_sec", weight, tier,
              stderrMatch = "stderr_match"
     }
@@ -185,6 +204,7 @@ struct Case: Decodable {
     var stdinFile: String?
     var stdinAfter: String?
     var tier: Tier?
+    var area: String? = nil       // the `cases/<area>.yaml` it came from, set by the loader
     enum CodingKeys: String, CodingKey {
         case name, fixture, compileArgs = "compile_args", compileSettings = "compile_settings",
              runSettings = "run_settings", expect, iterations, fullIterations = "full_iterations", carriers,
@@ -218,6 +238,7 @@ struct ResolvedCase {
     var stdinAfter: String?  // the file's bytes are written into the stdin pipe once stderr shows this text
     var tier: Tier
     var dims: [String: String]   // dimension → value, for a group run (selection by `--where`)
+    var area: String? = nil      // a flat case's area (selection by `--select`)
 
     // Key for shared compilation — a fixture built once per distinct (compile-env, compile-args).
     var compileKey: String {
@@ -286,7 +307,8 @@ extension Manifest {
                 stdinFile: c.stdinFile,
                 stdinAfter: c.stdinAfter,
                 tier: c.tier ?? .fast,
-                dims: [:]
+                dims: [:],
+                area: c.area
             )
         }
         for g in groups ?? [] { out += expand(g, capacity: capacity, projectRoot: projectRoot, tier: tier) }
@@ -302,7 +324,14 @@ extension Manifest {
             guard let values = dimensions?[axis], !values.isEmpty else {
                 die("group '\(g.name)': unknown dimension '\(axis)'")
             }
-            return (axis, values)
+            guard let kept = g.only?[axis] else { return (axis, values) }
+            for name in kept where !values.contains(where: { $0.name == name }) {
+                die("group '\(g.name)': only names '\(name)', which dimension '\(axis)' does not have")
+            }
+            return (axis, values.filter { kept.contains($0.name) })
+        }
+        for axis in (g.only ?? [:]).keys where !g.across.contains(axis) {
+            die("group '\(g.name)': only names dimension '\(axis)', which the group is not across")
         }
         var combos: [[(String, DimensionValue)]] = [[]]
         for (axis, values) in axes {
@@ -378,10 +407,18 @@ func loadManifest(_ dir: String) -> Manifest {
     let fm = FileManager.default
     guard let names = try? fm.contentsOfDirectory(atPath: dir + "/cases") else { die("\(dir): no cases directory") }
     var cases: [Case] = []
+    var areas: [String] = []
     for name in names.sorted() where name.hasSuffix(".yaml") {
-        cases += decodeFile(CasesFile.self, dir + "/cases/" + name).cases
+        let area = String(name.dropLast(".yaml".count))
+        areas.append(area)
+        cases += decodeFile(CasesFile.self, dir + "/cases/" + name).cases.map { c in
+            var c = c
+            c.area = area
+            return c
+        }
     }
-    return Manifest(defaults: suite.defaults, dimensions: suite.dimensions, groups: suite.groups, cases: cases)
+    return Manifest(defaults: suite.defaults, dimensions: suite.dimensions, groups: suite.groups,
+                    selections: suite.selections, cases: cases, areas: areas)
 }
 
 private func decodeFile<T: Decodable>(_ type: T.Type, _ path: String) -> T {

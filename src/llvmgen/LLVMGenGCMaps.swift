@@ -220,9 +220,9 @@ extension LLVMGen {
     // The frame-root shape ordinal for a value recorded in a deopt bundle (task 176.3). The shaped leaves take
     // the first ordinals, in registry order (`String` is 0), and a wrapper takes its leaf's; any other recorded
     // type gets the next ordinal and its descriptor registered, so this object's `__nomu_shape_table` resolves
-    // it. The ordinal is a compile-time i32 constant the stackmap can hold; the descriptor's section offset (a
-    // link-time value it cannot hold) lives in the table. Ordinals are numbered per object, so they mean
-    // something only with their object's table.
+    // it. The ordinal is a compile-time i32 constant the stackmap can hold; the frame table's printer replaces it
+    // with the descriptor's section offset (a link-time value) in the record, so ordinals, numbered per object,
+    // never leave it.
     func shapeOrdinal(_ t: Type) -> Int32 {
         if let leaf = shapes.leaf(t) { return Int32(ShapeLeaf.allCases.firstIndex(of: leaf)!) }
         let key = t.description
@@ -249,10 +249,9 @@ extension LLVMGen {
     // in its stackmap records (task 176.3): word 0 is the ordinal count, then one entry per ordinal: the
     // shaped leaves' kind-2 descriptors first (`String` is ordinal 0), then each recorded aggregate's.
     // The entries are link-time offsets from the `__nomu_descs` section start (the `type_id`
-    // the runtime's `rtLiveCount` / `rtLiveOffsetAt` consume). Local to the object and kept from dead stripping (`llvm.used`): the
-    // driver's frame index (task 195) points each object's stackmap records at its own table, found by this
-    // name and the object in the link map. Its references also keep the leaf descriptors, which no object
-    // header stamps, from being stripped.
+    // the runtime's `rtLiveCount` / `rtLiveOffsetAt` consume). Kept through optimization (`llvm.used`) for
+    // code generation, whose frame-table printer names each shaped root's descriptor in its record
+    // (`src/llvmpasses/GCFrameTable.cpp`); it moves the table into metadata first, so the object holds none.
     func emitShapeOrdinalTable() {
         var entries: [LLVMValueRef?] = ShapeLeaf.allCases.map { descOffsetHeader(leafShapeId($0)) }
         for d in shapeOrdinalDescIds { entries.append(descOffsetHeader(d)) }

@@ -204,6 +204,45 @@ cases:
       - 1
     iterations: 5
 
+  # A large array scanned in slices shared by the team (selfhosted-gc.md §11.10): every collection a parallel
+  # minor in the first, a parallel major in the second, with the heap verifier on.
+  - name: gc-los-slices-minor
+    fixture: tests/fixtures/gc_los_slices
+    compile_settings:
+      escape: false
+    run_settings:
+      nursery_blocks: 8
+      gc_parallel_min: 0
+      gc_verify: 1
+    expect:
+      stdout: "sum 450009000\n"
+    carriers:
+      - 1
+      - 2
+      - 4
+    collections:
+      - kind: minor
+        min: 10
+
+  - name: gc-los-slices-major
+    fixture: tests/fixtures/gc_los_slices
+    compile_settings:
+      escape: false
+    run_settings:
+      nursery_blocks: 8
+      mature_floor: 1000000
+      gc_parallel_min: 0
+      gc_verify: 1
+    expect:
+      stdout: "sum 450009000\n"
+    carriers:
+      - 1
+      - 2
+      - 4
+    collections:
+      - kind: major
+        min: 10
+
   - name: stw-collect
     fixture: tests/fixtures/stw_collect
     compile_settings:
@@ -527,7 +566,7 @@ cases:
       escape: false
       rt_prelude: true
     expect:
-      stdout: "99\nTOTAL 2\nLIVE 0 1\nLIVE 1 1\nLIVE 2 0\nLIVE 3 0\nLIVE 4 0\nFP 32523553956047741\n"
+      stdout: "99\nTOTAL 2\nLIVE 0 1\nLIVE 1 1\nFP 32523553956047741\n"
     carriers: []
 
   - name: mark-verify-arr
@@ -536,7 +575,7 @@ cases:
       escape: false
       rt_prelude: true
     expect:
-      stdout: "TOTAL 5\nLIVE 0 1\nLIVE 1 1\nLIVE 2 3\nLIVE 3 0\nLIVE 4 0\nLIVE 5 0\nFP 219055701645145072\n"
+      stdout: "TOTAL 5\nLIVE 0 1\nLIVE 1 1\nLIVE 2 3\nFP 219055701645145072\n"
     carriers: []
 
   - name: walk-mark

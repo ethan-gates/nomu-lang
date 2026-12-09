@@ -104,6 +104,11 @@ A design answers four questions, which combine:
   function by dead stripping and folding as `eh_frame` is; lookup through a sorted index. Produced from the
   stack maps by a link-time step (with A or B), or emitted directly (with C or D). Adds R8's per-function
   argument kinds for the stack check.
+  **Built (247)** from the stack maps at code generation: Nomu's GC strategy has a metadata printer that
+  writes, per function, a directory entry referencing only the function (a `live_support` atom) and a record
+  reached only from it (stops, root slots, shaped roots by descriptor, frame size, x19 save and base
+  pointer). The link step keeps, of a function's copies' entries, the one from the kept copy's object (from
+  the link map), and checks the order. Layout: `src/llvmpasses/GCFrameTable.cpp`.
 
 ### The stack
 

@@ -702,8 +702,8 @@ final class SSAIRToLLVM {
     }
 
     // The `"deopt"` shaped-root operands for the homed values in `ids` (task 176 Stage 4): per root an i32
-    // shape ordinal (its type's) and its home-slot pointer. The walker maps the ordinal to the type's
-    // descriptor and scans the slot conditionally.
+    // shape ordinal (its type's) and its home-slot pointer. The frame table's printer replaces the ordinal with
+    // the type's descriptor, and the walker scans the slot through it.
     private func shapedDeoptOps(homed: Set<Int>, slots: Set<Int>) -> [LLVMValueRef?] {
         var ops: [LLVMValueRef?] = []
         for id in homed.sorted() {
@@ -713,7 +713,8 @@ final class SSAIRToLLVM {
         }
         // A shaped-containing value-aggregate slot (task 176.3a): record its base + the aggregate's shape
         // ordinal. The base is the bare `stackAlloc` alloca, which records as a `Direct` stackmap location
-        // (a non-zero sub-field GEP records as `Indirect` and is dropped — see shaped-roots.md Stage 3b).
+        // (a non-zero sub-field GEP records as `Indirect`, which the frame table rejects — see shaped-roots.md
+        // Stage 3b).
         for id in slots.sorted() {
             guard let t = shapedSlots[id], let base = values[id] else { continue }
             let ord = e.shapeOrdinal(t)
@@ -3257,23 +3258,18 @@ final class SSAIRToLLVM {
             // the object as its base (`rawInterior`), so a moving collection updates it.
             let a = e.managedAddress(val(args[0]))
             return e.rawInterior(a, LLVMConstInt(e.i64, 0, 0), "obj.raw")
-        case "__gcStackmapBase", "__gcStackmapSize":
+        case "__gcFrameTableBase", "__gcFrameTableSize":
             // The linker synthesizes `section$start$<seg>$<sect>` / `section$end$…` symbols whose addresses
-            // bracket the section — the libc-free way to reach `__llvm_stackmaps` from generated code. The
-            // `\u{01}` prefix suppresses LLVM's automatic `_` Mach-O mangling so the literal ld64 name is used.
-            let startName = "\u{01}section$start$__LLVM_STACKMAPS$__llvm_stackmaps"
-            let endName = "\u{01}section$end$__LLVM_STACKMAPS$__llvm_stackmaps"
+            // bracket the section — the libc-free way to reach the frame table's directory from generated code.
+            // The `\u{01}` prefix suppresses LLVM's automatic `_` Mach-O mangling so the literal ld64 name is used.
+            let startName = "\u{01}section$start$__TEXT$__nomu_frmdir"
+            let endName = "\u{01}section$end$__TEXT$__nomu_frmdir"
             let start = LLVMGetNamedGlobal(e.mod, startName) ?? LLVMAddGlobal(e.mod, e.i8ptr, startName)
-            if name == "__gcStackmapBase" { return start }
+            if name == "__gcFrameTableBase" { return start }
             let end = LLVMGetNamedGlobal(e.mod, endName) ?? LLVMAddGlobal(e.mod, e.i8ptr, endName)
-            let sb = LLVMBuildPtrToInt(b, start, e.i64, "sm.b")!
-            let se = LLVMBuildPtrToInt(b, end, e.i64, "sm.e")!
-            return LLVMBuildSub(b, se, sb, "sm.size")
-        case "__gcFrameIndexBase":
-            // The GC frame index section's start, through its linker section-bracket symbol, as for
-            // `__gcStackmapBase` (the driver always creates the section).
-            let name = "\u{01}section$start$__DATA_CONST$__nomu_frameidx"
-            return LLVMGetNamedGlobal(e.mod, name) ?? LLVMAddGlobal(e.mod, e.i8ptr, name)
+            let sb = LLVMBuildPtrToInt(b, start, e.i64, "ft.b")!
+            let se = LLVMBuildPtrToInt(b, end, e.i64, "ft.e")!
+            return LLVMBuildSub(b, se, sb, "ft.size")
         case "__gcFrameAddr":
             let (fn, fty) = e.runtimeFn("llvm.frameaddress.p0", ret: e.i8ptr, params: [e.i32], varArg: false)
             return e.buildCall(fn, fty, [LLVMConstInt(e.i32, 0, 0)])
@@ -3283,7 +3279,7 @@ final class SSAIRToLLVM {
             return LLVMBuildPtrToInt(b, ra, e.i64, "retaddr")
         case "__gcTypeCount", "__gcDescBase":
             // The descriptor section (`__DATA,__nomu_descs`), through its linker section-bracket symbols as for
-            // `__gcStackmapBase`: its start, or its record count (byte size / the 32-byte record). A type-id is
+            // `__gcFrameTableBase`: its start, or its record count (byte size / the 32-byte record). A type-id is
             // a record's byte offset from the start.
             let startName = "\u{01}section$start$__DATA$__nomu_descs"
             let start = LLVMGetNamedGlobal(e.mod, startName) ?? LLVMAddGlobal(e.mod, e.i8ptr, startName)

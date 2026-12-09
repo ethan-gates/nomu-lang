@@ -277,12 +277,14 @@ value-semantics language otherwise bleeds.
 
 **Soundness asymmetry.** Concluding "unique" wrongly and mutating in place corrupts a value another holder
 can see — a wrong-answer bug, not a dangling pointer. So the analysis **assumes aliased unless it proves
-unique**, and takes the in-place path only on a proof (an elided check must be backed by a static proof,
-since nothing checks at runtime).
+unique**, and takes the in-place path only on a proof (an elided check must be backed by a static proof;
+where none exists, 276's header bits check at run time).
 
-**Collector interaction.** LXR carries a refcount, so a runtime `isUniquelyReferenced` check is the cheap
-dynamic fallback and static uniqueness *elides* it. Tracing (GenImmix) has no cheap refcount, so static
-uniqueness is the *primary* lever there. The fact matters under both, more under the one shipped first.
+**Collector interaction.** Neither collector can say whether a buffer is shared right now: tracing keeps no
+counts, and LXR's counts leave out stack references and are applied in batches. The run-time check is a shared bit
+in the buffer header, set where a second holder is created, with a lent bit for arguments read from places other
+code can reach; the collector clears the shared bit on buffers it reaches once
+([276](../plans/tasks/276-copy-on-write-collections.md)). Static uniqueness elides the marking and the check.
 
 Two forms, both riding the substrate:
 
@@ -298,7 +300,7 @@ Two forms, both riding the substrate:
 **Form 3 — general may-alias / must-alias** is left to LLVM rather than rebuilt.
 
 Dependency: Form 2's payoff lands when the COW collection types are built to consume the fact (mutate in
-place when told unique, copy otherwise) — the deferred `Array` representation (`memory-model.md` §6.1).
+place when told unique, copy otherwise) — [276](../plans/tasks/276-copy-on-write-collections.md).
 The inference is designable now; its value is realized when those consumers exist.
 
 ---

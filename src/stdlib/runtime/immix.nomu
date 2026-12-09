@@ -12,7 +12,7 @@
 // Space descriptor (200 bytes):
 //   { heapBase: RawPtr @0, numBlocks: Int @8, lineTable: RawPtr @16, blockTable: RawPtr @24,
 //     freeCursor: Int @32, heapBaseInt: Int @40, copyWorkers: RawPtr @48, (unused) @56,
-//     losHead: RawPtr @64, (unused) @72, (unused) @80, freeList: RawPtr @88,
+//     losHead: RawPtr @64, pendingLarge: Int @72, (unused) @80, freeList: RawPtr @88,
 //     freeListTop: Int @96, scanBlock: Int @104, defragTable: RawPtr @112, poolLock: Int @120,
 //     nurseryReserve: Int @128, nurseryUsed: Int @136, (unused) @144, recorder: RawPtr @152,
 //     heapLimit: Int @160, losBytes: Int @168, liveBlocks: Int @176, returnedTable: RawPtr @184,
@@ -24,7 +24,9 @@
 // heapLimit (L) is mature space's soft limit in blocks, set after each major (rtHeapResize); the nursery
 // reserve sits on top of it, and the mutator's block pool hands out blocks below the two together
 // (rtHeapCap). The collector's own copies may pass it, up to the reservation. losBytes counts the large
-// objects' bytes: the live ones after the last major plus those allocated since. liveBlocks is what the last
+// objects' bytes: the live ones after the last major plus those allocated since. pendingLarge is the blocks of
+// the large objects waiting on a major to make room for them (rtTlabAlloc), counted live when it sizes the heap.
+// liveBlocks is what the last
 // major left live, large objects included, in blocks (0 before the first). Only
 // blocks below freeCursor have ever been used, so every pass over the blocks or the side tables stops there:
 // a pass that read the tables to numBlocks would make the whole reservation's tables resident (on darwin a
@@ -90,7 +92,7 @@ fun rtImmixNew(heap: RawPtr, numBlocks: Int, limitBlocks: Int) -> RawPtr {
   ctl.store(rtCopyWorkersNew(), toByteOffset: 48)
   ctl.store(0, toByteOffset: 56)     // unused
   ctl.store(0, toByteOffset: 64)     // losHead (null)
-  ctl.store(0, toByteOffset: 72)     // unused
+  ctl.store(0, toByteOffset: 72)     // pendingLarge
   ctl.store(0, toByteOffset: 80)     // unused
   ctl.store(freeList, toByteOffset: 88)
   ctl.store(0, toByteOffset: 96)     // freeListTop
@@ -274,12 +276,17 @@ fun rtHeapReturnFree(space: RawPtr) {
 }
 
 // After a major, which empties the nursery: record the live blocks and set L from them and the fibers' stacks.
+// A large object the major ran to make room for counts as live: sized without it, the heap it lands in is
+// already past L, and the next collection is a major at once.
 fun rtHeapResize(space: RawPtr) {
   let live = rtMatureBlocks(space)
   space.store(live, toByteOffset: 176)
+  let pending: Int = space.atomicLoad(fromByteOffset: 72)
+  space.atomicStore(0, toByteOffset: 72)
+  let kept = live + pending
   let stackBytes: Int = rtStackScanBytes.load(fromByteOffset: 0)
   let stacks = (stackBytes + 32767) / 32768
-  rtHeapSetLimit(space, live + (live + stacks) * rtGcPercent / 100)
+  rtHeapSetLimit(space, kept + (kept + stacks) * rtGcPercent / 100)
 }
 
 // The base address of block `bi`.
@@ -450,6 +457,7 @@ fun rtNextRecyclable(space: RawPtr) -> Int {
 //   112 the carry list: base @112, cap @120 (a handle for rtQueuePush), count @192
 //   128 the survivor cursor of age 1, 160 of age 2: cursor @0, limit @8 (heap-relative offsets), block @16
 //      (−1 = none); reset at every minor's end, since a survivor block becomes a source at the next minor
+//   200 a major's survival-by-age counts, when the collector records (rtAgeLiveOn), null until first used
 // A worker bumps within its own block and takes whole blocks under rtCopyLock, so the lines it marks and the
 // log bits of the objects it copies are its own. The cursors keep their place from one minor to the next;
 // a major resets them (rtCopyWorkersReset).
@@ -472,6 +480,7 @@ fun rtCopyWorkersNew() -> RawPtr {
     rec.store(RawPtr.null, toByteOffset: 112)  // no carry list until an old object points at a survivor
     rec.store(0, toByteOffset: 120)
     rec.store(0, toByteOffset: 192)
+    rec.store(RawPtr.null, toByteOffset: 200)
     rtCopyCursorReset(rec.advanced(by: 128))
     rtCopyCursorReset(rec.advanced(by: 160))
     w = w + 1

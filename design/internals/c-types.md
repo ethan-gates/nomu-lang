@@ -66,8 +66,8 @@ reuse.
 
 `Array<T>` is a **reference type**: a managed handle shared on assignment (`var b = a` aliases `a`;
 mutation is visible through every reference, like a class). Value semantics with copy-on-write is the
-intended end state but needs an ownership/retain layer the language does not have yet, so reference
-semantics is the interim. — **Decided (2026-08; value-later Open).**
+intended end state ([276](../plans/tasks/276-copy-on-write-collections.md), after
+[123](../plans/tasks/123-move-semantics.md)'s no-go on moves), so reference semantics is the interim. — **Decided (2026-08; value-later Open).**
 
 ### 3.1 Layout
 
@@ -117,8 +117,8 @@ buffer are updated. Validated: `tests/fixtures/arr_gc.nomu` + `tools/arr-gc.sh` 
 
 ### 3.4 Open / Deferred
 
-- **Value semantics with COW** — the end goal (better reasoning + fewer defensive copies). Blocked on an
-  ownership/retain layer under the tracing GC (no release hook to detect uniqueness). — **Open.**
+- **Value semantics** — the end goal: collections as copy-on-write values, one pointer to a buffer holding the
+  count, the capacity and the elements ([276](../plans/tasks/276-copy-on-write-collections.md)). — **Open.**
 - **Whole-aggregate element by value.** Storing aggregate-with-reference elements is fine, but reading
   a whole such element out by value (`let p = a[i]` where `p` mixes values and refs) recreates the
   category-3 FCA case (§2) and needs the same D6 spill seam. Field-wise access and reference/scalar

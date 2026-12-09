@@ -11,6 +11,8 @@ bazel-bin/src/compiler-test/compiler-test tests/suite   # the manifest directory
 ```
 
 Flags:
+- `--select NAME` — run a selection named in `suite.yaml`'s `selections` (see "Selections"); `--enable` adds to
+  it, `--disable` takes from it.
 - `--enable a,b,gc-*` — run only these (base becomes empty, then these are added).
 - `--disable a,b,gc-*` — run everything except these.
 - `--where axis=value,…` — run only group runs with these dimension values (`--where gc=stress-major`).
@@ -180,7 +182,8 @@ A `group` names fixtures by a directory glob (`dir/*`, every subdirectory), the 
 shared settings and a default `expect`. It expands to one run per fixture and combination of values, named
 `group/fixture/value/…` (`shape/local_string/release/stress-major`). A fixture's own `expected.txt`, beside
 its source, wins over the group's `expect`. A run's tier is the highest of its group's and its values'.
-`exclude` lists subdirectories the glob leaves out, by name; each must exist, and the manifest says why it is
+`only` keeps some of an axis's values, by name (`only: { gc: [default, stress-minor] }` in block form); each must be
+a value of a dimension the group is across. `exclude` lists subdirectories the glob leaves out, by name; each must exist, and the manifest says why it is
 excluded.
 - `shape` — `tests/fixtures/shape_matrix/*` across `pipeline` × `gc`: a heap `String` held in every
   position a program can hold one, read back across collections (task 176.5). Each prints `bad 0`.
@@ -188,7 +191,8 @@ excluded.
   (`stack_move`): addresses into a moved stack held across parks — a field-writing method's `self` passed
   down three calls, an erased generic's buffers, a shadow-stack node (task 243, claim 3). Each prints `bad 0`.
 - `stack-move-checks` — the same fixtures, moving the stack at every function-entry stack check
-  (`stack_move_checks: 1`) instead of at resumes (task 104).
+  (`stack_move_checks: 1`) instead of at resumes (task 104), on the `default` and `stress-minor` legs only
+  (`only`): a run takes about 1.4 s, and `stack-move` covers the other legs.
 - `value-refs` — `tests/fixtures/value_ref_matrix/*` across `pipeline` × `gc`, escape analysis on
   (`shape` turns it off): structs and enums holding class objects, their escape, the barrier for stores into
   mature objects, and a stack-promoted object's `String` and enum fields (task 260). Each prints `bad 0`.
@@ -216,6 +220,20 @@ fixture of their own, as does a fixture another case also uses with other settin
 `nursery` and `stress-minor` legs. Budget about 60 s wall. `full` (`--tier full`) adds the `release` and
 `noinline` pipelines, `stress-major`, `stress-mixed` and `stress-minor-verify`; budget about 5 minutes. A whole-tier run reports when it exceeds
 its budget, and every run lists its five slowest cases.
+
+## Selections
+
+`suite.yaml`'s `selections` names subsets for iterating on one part of the system. A selection takes the flat
+cases of the `cases/<area>.yaml` files it lists (`areas`) and the group runs whose dimension values match every
+entry of its `where`; the tier still applies. `collector` takes `cases/gc.yaml` and every group's runs on the
+debug pipeline, whose `gc` axis carries every collector leg:
+
+```
+bazel-bin/src/compiler-test/compiler-test tests/suite --select collector --tier full   # about a minute
+```
+
+It is for the loop while changing the collector. Before the change lands, run the full tier with `--repeat 3`
+and the fast tier with `--run-setting gc_parallel_min=0 --run-setting gc_verify=1`.
 
 ## Scheduling order
 

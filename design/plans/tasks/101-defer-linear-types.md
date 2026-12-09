@@ -7,6 +7,11 @@
 is one problem space — decide the fork (GC-finalized `deinit` vs deterministic cleanup only through
 linear/`defer`) alongside this. Design-ahead, not build-ahead.
 
+**After [123](123-move-semantics.md)'s no-go:** values copy and collections copy on write
+([276](276-copy-on-write-collections.md)), so the language has no moves for a linear type to build on. A linear
+type would bring its own: values of that type move and must be consumed exactly once. That weighs on the open
+question below.
+
 ## What
 
 - **`defer`** — scoped cleanup that runs on scope exit. Wanted as soon as the language does I/O

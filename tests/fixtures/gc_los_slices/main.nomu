@@ -1,0 +1,49 @@
+// A large Array<Box> of 30000 elements is scanned in slices, each a work-stack entry of its own that any worker
+// of a parallel minor or major may take (selfhosted-gc.md §11.10). Each round stores young Boxes into every
+// fifth element, so every slice holds young referents, then allocates enough to drive collections. A slice
+// scanned twice, skipped, or cut at the wrong element loses or corrupts a Box, and the final sum is wrong.
+class Box {
+  var v: Int
+}
+fun churn(xs: Array<Box>, from: Int, n: Int) {
+  var i = from
+  let end = from + n
+  while i < end {
+    xs[i % 100] = Box(v: i)
+    i = i + 1
+  }
+}
+fun main() {
+  let n = 30000
+  var big: Array<Box> = []
+  var i = 0
+  while i < n {
+    big.append(Box(v: i))
+    i = i + 1
+  }
+  var xs: Array<Box> = []
+  var w = 0
+  while w < 100 {
+    xs.append(Box(v: 0))
+    w = w + 1
+  }
+  var r = 0
+  while r < 4 {
+    var j = r
+    while j < n {
+      big[j] = Box(v: big[j].v + 1)
+      j = j + 5
+    }
+    churn(xs, r * 100000, 100000)
+    r = r + 1
+  }
+  var sum = 0
+  i = 0
+  while i < n {
+    sum = sum + big[i].v
+    i = i + 1
+  }
+  print("sum ")
+  print(sum)
+  print("\n")
+}

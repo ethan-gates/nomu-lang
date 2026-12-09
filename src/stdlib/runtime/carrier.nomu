@@ -498,6 +498,7 @@ fun rtTlabAlloc(tlab: RawPtr, space: RawPtr, n: Int, anchorSp: RawPtr, anchorPc:
     let blocks = (need + 32767) / 32768
     let limit: Int = space.load(fromByteOffset: 160)
     if limit - rtMatureBlocks(space) < blocks {
+      let was: Int = space.atomicFetchAdd(blocks, atByteOffset: 72)   // counted live when the major sizes the heap
       let ran = rtSelfhostOom(6, anchorOff, anchorPc)
       let after: Int = space.load(fromByteOffset: 160)
       if rtHeapAtMax(space) && after - rtMatureBlocks(space) < blocks {

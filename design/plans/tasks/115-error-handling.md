@@ -44,6 +44,12 @@ when the mechanism is designed.
   the `.nmi` interface (an inferred set becomes part of the published signature); decide whether public API
   must pin an explicit set.
 
+## Required by higher-order functions
+
+[275](275-higher-order-functions.md) (E1–E3) needs a stage to be generic over its closure's error set, with no
+`rethrows`-style keyword: generic parameters that range over error sets, an empty set meaning "cannot fail" (a
+call needs no propagation keyword), and one representation for an error union in code compiled once.
+
 ## Dependencies & triggers
 
 - **Interacts with:** [110](110-pattern-matching.md) pattern matching (binding + exhaustive error handling),

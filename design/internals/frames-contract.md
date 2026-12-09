@@ -78,10 +78,10 @@ used after the stop. The two silent bugs in 240 (problems 5 and 10) were copies 
 **R3. For each H2 value, the shape is named with the location,** resolvable across separately compiled
 objects (240, problem 8).
 
-**R2a. The base pointer is the one callee-saved register the runtime reads and fixes.** After the link, the
-driver records in the frame index where each function saves x19 (from `__unwind_info`, or the function's
-`__eh_frame` FDE) and whether its prologue sets a base pointer, and checks that every stack-map slot is based
-on SP, x29, or x19 in a base-pointer function. The walk carries each frame's x19 location outward from the
+**R2a. The base pointer is the one callee-saved register the runtime reads and fixes.** Code generation
+records in each function's frame table record where it saves x19 (its save slot against the frame record's)
+and whether it uses a base pointer (x19 reserved), and checks that every stack-map slot is based on SP, x29,
+or x19 in a base-pointer function (`src/llvmpasses/GCFrameTable.cpp`). The walk carries each frame's x19 location outward from the
 context; the copier adjusts the saved x19 of each base-pointer frame (`runtime/stackmove.nomu`).
 
 **R4. No H3 value is live across a stop,** or each one is named with its base, and the collector rewrites it

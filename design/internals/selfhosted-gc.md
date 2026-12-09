@@ -299,8 +299,9 @@ tolerate a slow, full-featured mechanism. The walk mechanism is pinned below.
 
 **Two things the walk needs per frame:** (a) the frame boundary + return address, to step to the caller;
 (b) which slots hold live pointers — the roots. Part (b) is the precise stackmap, inherent to precise GC
-and already emitted (`__llvm_stackmaps` v3; the per-statepoint slot records the C walker reads at
-`runtime.c`). Part (a) is where the mechanism choice lives.
+and already emitted: the GC frame table, one record per function with each stop's root slots
+(`src/llvmpasses/GCFrameTable.cpp`, read by `runtime/stackwalk.nomu`). Part (a) is where the mechanism choice
+lives.
 
 **Three candidate mechanisms for (a):**
 - **CFI / DWARF interpreter** (what libunwind does). General — any frame, any PC, full register recovery —
@@ -311,7 +312,7 @@ and already emitted (`__llvm_stackmaps` v3; the per-statepoint slot records the 
   where registers are scarce), and is wrong at arbitrary PCs (mid-prologue / async).
 - **Per-PC frame-size table (Go `pcsp` shape).** Read the frame size from a PC-keyed table, step by it.
   Fast to walk, reserves no register, correct at arbitrary PCs. The frame-size data it needs is already in
-  the stackmap (per-function `StackSize` in the v3 function records, read at `runtime.c`).
+  the frame table (each function record's stack size).
 
 **Pin — one `pcsp`-shaped route for all native targets.** The root map is PC-keyed, with SP-relative slot
 offsets and a per-function frame size. The GC walk is frame-pointer-free: read the current SP/PC, look up
@@ -1097,3 +1098,81 @@ for the bytes kept young and the objects carried per minor. The survival curve (
 shows what promotion is left. Tests: a suite value with ages 0 beside the default, and a fixture whose objects
 survive one, two and three minors while held from a remembered mature object, from a parent promoted ahead of
 them, and from a queued message, each read back after the minors; every stress value runs with aging on.
+
+### 11.9 Parallel major marking (Built)
+
+The major's trace runs on the parallel minor's machinery (§11.7): the same job (`rtMinorJob`), workers (the
+coordinator and the carriers parked at the stop), root claiming, chunk pool, termination, recruiting and
+growth, with the job's mode word (+104) set to major. Task: [262](../plans/tasks/262-collector-gaps.md) 262.6.
+Majors cost the enum tree about 36% of its wall time and binary-trees depth 21 about 7%, nearly all of it the
+trace (262.6). Built: on binary-trees depth 21 majors went 155 → 41 ms a run (longest 54 → 16 ms), on the
+enum tree 109 → 52 ms (longest 36 → 8). Concurrent marking is LXR's backup trace, designed with LXR
+([127](../plans/tasks/127-lxr-collector.md)).
+
+**The claim (`rtMajorSlot`).** Where the minor claims only young objects and copies each, the major claims
+every reachable object once, and the worker that claims it scans it (`rtMajorScanObj`), marking its lines:
+- an object in a defrag source (block state 3) is claimed as the minor claims (busy, copy, publish forwarded;
+  `rtMajorClaimSource`), its copy's header carrying this cycle's mark, and the log bit under the generational
+  plan;
+- any other object (in place, large or immortal) is marked with a plain load and store of its header, this
+  cycle's mark and, for an in-heap object under the generational plan, the log bit. No mutator runs and nothing
+  else writes that header, so two workers racing on it write the same word; the race costs at most a second
+  scan, which finds the children claimed. A compare-and-swap per object made the trace 2.5× slower on one
+  worker.
+Line marks are byte stores of 1, so two workers marking lines of one block agree. The heap's bounds, the mark
+value and the log bit are read once per trace and passed down, and a fixed-layout object's slots take the
+in-place path written out in the scan, with the work stack's base and capacity in locals; arrays and defrag
+sources go through `rtMajorSlot`. With two calls per slot and those values reloaded in each, one worker ran the
+trace at 1.7× the serial one's time; with one call per slot, 1.3×; written out, 1.17× (binary-trees depth 21)
+and 1.18× (the enum tree).
+
+**Copy room.** Each worker copies through its own cursor into blocks past every used one
+(`rtSetupCopyAllocator`), so a parallel major leaves up to one part-filled block per worker beyond what the
+serial one would. When a copy finds no room the object is marked in place instead: its header goes back to
+unforwarded with this cycle's mark, and the sweep, which works by line marks, keeps its block as recyclable.
+
+**Roots and team.** Roots are the stack slots only: the major reaches large objects by tracing and sweeps the
+unreached. The team is one helper per `rtMajorBlocksPerHelper` (128) blocks of the last major's live set (the space's
+`liveBlocks`); the last minor's copies say nothing of a major's size. 128 against 64: 9–37 ms less CPU on the
+enum tree and binary-trees depth 19 at 4 and 8 carriers, the same wall time. The minor's sizing is left as it was.
+
+**Unchanged.** Source selection, the sweep, the large-object sweep, heap sizing; the single-root collectors
+(`rtImmixEvacMark`, used by `rtImmixEvacCollect` and `rtImmixCollectDefrag`) stay serial. Recording builds count
+survival by age per worker (`rtAgeLiveOn`, worker record +200) and add the counts up after the trace: one
+shared atomic counter per object more than doubled the recorded major pauses at 5 workers.
+
+### 11.10 Large objects in the parallel collectors (Built)
+
+Task: [262](../plans/tasks/262-collector-gaps.md) 262.5.4. A program that builds large arrays by appending
+(`practice/gen/enum260`: 2M-element arrays rebuilt 5 times, each round's array growing through doubling buffers)
+ran the generational plan at 2.7× `gc_immix`'s build time with 16 MiB arrays. Two causes, both fixed:
+
+**A major run for a large allocation counts it live.** A large allocation that does not fit under L runs a major
+(the large-object path in `rtTlabAlloc`). The major sized L from the live set alone, so the object it ran for
+landed past the new L at once, and the next nursery-full escalated to a major wherever the program stood, here
+with two rounds' arrays live (96 ms against 31). The allocating carrier adds the object's blocks to the space's
+`pendingLarge` (descriptor @72) before it raises the major, and `rtHeapResize` counts them with the live set and
+clears them. `gc_immix` escaped the overshoot only by its L, which has no nursery taken from it.
+
+**Large buffers are scanned in slices.** A buffer of more than two slices' elements (`rtSliceElems`, 4096) is
+scanned a slice at a time, each slice a work-stack entry of its own, so the team shares it; scanned whole it was
+one worker's work, in the minor's large-object walk and in the major's trace alike, with the rest of the team
+idle until its children were shared. The scan that reaches the buffer handles its header's pointers and pushes
+its slices (`rtPushSlices`), slice 0 on top. A slice entry is the buffer's address plus (k + 1) × 2^47: addresses
+lie below 2^47 (a buffer above it is scanned whole), so an entry at or past 2^47 is a slice, and sharing and the
+pool move it as any other word, with no allocation. A buffer that would need more than 65535 slices takes larger
+ones, which keeps the entry below 2^63. Only large objects are that long; a heap buffer fits a block.
+
+Built, best of 5 builds (ms):
+
+| program | before | sizing | and slices | `gc_immix` before | `gc_immix` with slices |
+|---|---|---|---|---|---|
+| 16 MiB arrays (`option`) | 714 | 568 | 98 | 261 | 54 |
+| 16 MiB arrays (`two`) | 704 | 552 | 96 | 252 | 55 |
+| 32 MiB arrays (`shape`) | 256 | 235 | 51 | 259 | 50 |
+
+Majors 31 → 3 ms, minors 94 → 14 ms; collector time over the run 553 → 77 ms. The slice check costs one compare
+per popped object: binary-trees, the enum tree and Richards within noise. What remains between the plans is the
+minors' copying of the boxes, all live, which `gc_immix` never copies. Young large objects (a minor freeing the
+large objects allocated since the last collection that it does not reach, as MMTk's nursery large-object space
+does) would stop the minor scanning dead growth buffers; not built.

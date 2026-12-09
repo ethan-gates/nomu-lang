@@ -98,6 +98,21 @@ Because today's monomorphization specializes all generic code (`generics.md` §6
 
 ---
 
+### 5.3 No downcasts or conformance queries — Decided
+
+An interface-typed value (`any I`, `some I`, a `T: I` parameter) is used only through its interfaces. The language
+has no cast back to the concrete type (`as? Circle`) and no query for another conformance ("does this value also
+conform to `J`?"); upcasts (§5.1) are the only conversions.
+
+- **Why:** an interface then limits what a receiver can do. A function given a `some Reader` can only read, which
+  a cast or a query would undo.
+- **What covers the uses elsewhere:** enums with exhaustive `match` for closed sets and dynamic data (JSON);
+  typed error sets for inspecting errors ([115](../plans/tasks/115-error-handling.md)); requirements with
+  default implementations for fast paths (Rust's `Iterator::fold` and `Read::read_to_end`, Swift's
+  `underestimatedCount`), resolved at compile time under `some` and generics where Go's `io.Copy` tests at run time.
+- **The compiler may still test types internally** (guarded devirtualization); that is implementation, invisible
+  to the language.
+
 ## 6. `Self`-requirements & existential legality
 
 A requirement may mention `Self`, standing for the conforming type (`fun clone() -> Self`, `fun combined(with: Self) -> Self`). In a `<T: I>` body and behind `some I`, `Self` binds to the one known/hidden concrete type. The interesting question is whether such an interface can be used as `any I`.

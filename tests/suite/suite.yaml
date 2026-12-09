@@ -107,6 +107,17 @@ dimensions:
           min: 2
       tier: full
 
+# Named selections, run with `--select <name>`. `collector`, for iterating on the collector (task 273): the
+# collector's cases, and every group's runs on the debug pipeline, whose `gc` axis carries every collector leg;
+# with `--tier full`, about a minute once compiled. The full tier with `--repeat 3`, and the fast tier under
+# `gc_parallel_min=0` and `gc_verify=1`, still run before a collector change lands.
+selections:
+  collector:
+    areas:
+      - gc
+    where:
+      pipeline: debug
+
 groups:
   - name: shape
     fixtures: tests/fixtures/shape_matrix/*
@@ -128,11 +139,17 @@ groups:
       stack_move: 1
     expect:
       stdout: "bad 0\n"
+  # Moving at every check tests how frames and addresses survive a move, which the pipeline decides; `stack-move`
+  # runs every collector leg with moves at resumes, so this group keeps two (task 273: a run here takes 1.4 s).
   - name: stack-move-checks
     fixtures: tests/fixtures/stack_move_matrix/*
     across:
       - pipeline
       - gc
+    only:
+      gc:
+        - default
+        - stress-minor
     compile_settings:
       escape: false
     run_settings:

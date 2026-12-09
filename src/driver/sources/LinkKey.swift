@@ -34,7 +34,7 @@ struct LinkInputs {
 // descriptors are weak-ODR definitions, and an exported weak definition is bound by the dynamic loader, so
 // every call to one went through a stub. Local symbols are kept, so profiles and crash reports name functions.
 let linkFlags = ["-Wl,-dead_strip", "-Wl,-exported_symbols_list,/dev/null"]
-let linkRecipe = (["cc"] + linkFlags + ["ZERO_AR_DATE=1", "| frame-index", "| dsym: dsymutil, strip -S", "| sign"])
+let linkRecipe = (["cc"] + linkFlags + ["ZERO_AR_DATE=1", "-map", "| frame-directory", "| dsym: dsymutil, strip -S", "| sign"])
     .joined(separator: " ")
 
 extension JobKeyer {
