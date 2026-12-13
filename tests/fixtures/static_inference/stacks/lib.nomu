@@ -1,0 +1,14 @@
+// A generic type whose static methods a module importing this one calls without type arguments.
+
+package struct Two<T> {
+    let first: T
+    let second: T
+
+    static fun of(a: T, b: T) -> Two<T> {
+        return Two<T>(first: a, second: b)
+    }
+
+    static fun same(x: T) -> Two<T> {
+        return Two<T>(first: x, second: x)
+    }
+}

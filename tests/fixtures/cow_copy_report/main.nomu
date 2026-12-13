@@ -1,0 +1,63 @@
+// The copy report (`NOMU_COPY_REPORT=1`): the copies a run makes, by the site that made them. Three sites:
+// one copies a 4-element array on each of 100 iterations (100 copies, 3,200 bytes); one copies a 1-element array
+// once (8 bytes); one copies a 2-element array 50 times in each of four fibers started by one `fiber` statement
+// (200 copies, 3,200 bytes), counted at once from every carrier.
+
+// A copy of the parameter in each iteration, written: each write copies the caller's buffer.
+fun rewrite(xs: Array<Int>, n: Int) -> Int {
+  var total = 0
+  var i = 0
+  while i < n {
+    var m = xs
+    m[0] = i
+    total = total + m[0]
+    i = i + 1
+  }
+  return total
+}
+
+fun bump(xs: Array<Int>) -> Int {
+  var m = xs
+  m[1] = 5
+  return m[1]
+}
+
+fun spin(xs: Array<Int>, done: Channel<Int>) {
+  var total = 0
+  var i = 0
+  while i < 50 {
+    total = total + bump(xs)
+    i = i + 1
+  }
+  done.send(total)
+}
+
+fun main() {
+  print(rewrite([1, 2, 3, 4], 100))
+  print(" ")
+
+  var ys = [7]
+  var keep = ys
+  ys.append(8)
+  print(keep.count + ys.count)
+  print(" ")
+
+  let done = Channel<Int>.make(capacity: 4)
+  let shared = [1, 2]
+  var f = 0
+  while f < 4 {
+    fiber spin(shared, done)
+    f = f + 1
+  }
+  var got = 0
+  var k = 0
+  while k < 4 {
+    switch done.receive() {
+    case .some(let v): got = got + v
+    case .none:
+    }
+    k = k + 1
+  }
+  print(got)
+  print("\n")
+}

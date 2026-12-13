@@ -2,14 +2,14 @@
 // (header bit 32, as rung 2) and additionally marks the lines each live in-heap object spans. No reclaim,
 // no move — a checkpoint like mark-verify, proving line marking before 150.3.5 reclaims by it.
 //
-// Seeded from an Array<Box> (50 boxes): the live set is the handle + the pointer buffer (spanning several
+// Seeded from an Array<Box> (50 boxes): the live set is the array's pointer buffer (spanning several
 // lines) + the 50 Box objects (fixed, one line each, packed a few per line) — exercising both the fixed
 // (kind 0) and variable-size (kind 1) span computations. rtLineMarkCheck then re-derives the line set
 // independently and confirms completeness (every live object sits on marked lines) and soundness (no line
 // marked beyond the live footprint). Object marking + fingerprint are the same logic rung 2's mark-verify
 // already checks.
 //
-// Expected output: TOTAL 52 / LINECHECK 0 / LINES>0 1.
+// Expected output: TOTAL 51 / LINECHECK 0 / LINES>0 1.
 class Box {
   var v: Int
 }
@@ -28,7 +28,7 @@ fun main() {
 
   let total = rtMarkVerifyImmix(space, addrOf(xs), counts, fp)
   print("TOTAL ")
-  print(total)                    // 52 (handle + buffer + 50 Boxes)
+  print(total)                    // 51 (buffer + 50 Boxes)
   print("\n")
 
   let status = rtLineMarkCheck(space, addrOf(xs))

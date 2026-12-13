@@ -120,8 +120,8 @@ private func appendStmt(_ stmt: Stmt, ind: String, into lines: inout [String]) {
         lines.append("\(ind)\(kw) \(b.name)\(annot) = \(describeExpr(b.value))")
     case .assign(let lhs, let rhs, _):
         lines.append("\(ind)\(describeExpr(lhs)) = \(describeExpr(rhs))")
-    case .compoundAssign(let lhs, let rhs, _):
-        lines.append("\(ind)\(describeExpr(lhs)) += \(describeExpr(rhs))")
+    case .compoundAssign(let op, let lhs, let rhs, _):
+        lines.append("\(ind)\(describeExpr(lhs)) \(describeOp(op))= \(describeExpr(rhs))")
     case .ret(let e, _):
         lines.append("\(ind)return\(e.map { " \(describeExpr($0))" } ?? "")")
     case .ifStmt(let s):
@@ -210,28 +210,7 @@ private func describePattern(_ p: Pattern) -> String {
     }
 }
 
-private func describeOp(_ op: BinOp) -> String {
-    switch op {
-    case .add: return "+"
-    case .sub: return "-"
-    case .mul: return "*"
-    case .div: return "/"
-    case .mod: return "%"
-    case .eq:  return "=="
-    case .neq: return "!="
-    case .lt:  return "<"
-    case .gt:  return ">"
-    case .lte: return "<="
-    case .gte: return ">="
-    case .bitAnd: return "&"
-    case .bitOr:  return "|"
-    case .bitXor: return "^"
-    case .shl:    return "<<"
-    case .shr:    return ">>"
-    case .and:    return "&&"
-    case .or:     return "||"
-    }
-}
+private func describeOp(_ op: BinOp) -> String { op.spelling }
 
 private func describeUnaryOp(_ op: UnaryOp) -> String {
     switch op {

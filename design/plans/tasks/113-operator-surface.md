@@ -6,7 +6,8 @@
 ## Shipped (2026-08-20)
 
 Bitwise `& | ^`, shift `<< >>`, and prefix `- ! ~` (Int + UInt8; `- ! ~` desugar to binary forms in
-`Sema.checkUnary`). Overflow is raw wrapping arithmetic, no panics (decided 2026-08-20). Comparison
+`Sema.checkUnary`). Overflow was raw wrapping arithmetic; [274](274-operators-as-functions.md).5.2 replaced it with
+Swift's rules (checked `+ - *`, `&+ &- &*` wrapping). Comparison
 type-checking rejects non-numeric `== != < >` with a clean error (`Sema.binaryResult`).
 
 Logical `&&` / `||` (short-circuit). Both operands `Bool`, result `Bool` (`Sema.binaryResult`). They

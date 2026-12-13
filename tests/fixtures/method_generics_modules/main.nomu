@@ -1,0 +1,32 @@
+// A method's own type parameters across a module boundary (task 170): the imported types' generic methods, instance
+// and static, on a non-generic type and a generic one, compiled once in debug and specialized in release.
+
+import pkg/lib
+
+fun main() {
+    var log = Logger(tag: 1, seen: 0)
+    print(log.note(5) + log.note(6))
+    print(" ")
+    print(log.note("x"))
+    print(" ")
+    print(log.seen)
+    print("\n")
+    print(log.echo(41) + 1)
+    print(" ")
+    print(log.echo("str"))
+    print(" ")
+    print(log.larger(3, 8))
+    print(" ")
+    print(log.larger("pear", "apple"))
+    print("\n")
+    print(Logger.wrap(x: 2.5).value)
+    let h = Holder<Int>(value: 20)
+    print(h.map(f: { (n: Int) -> String in return "mapped" }).value)
+    print(" ")
+    print(h.pick(1, 2, false))
+    print(" ")
+    print(Holder<Int>.both(t: 3, u: "both").value)
+    print(" ")
+    print(Holder.both(t: true, u: 9).value)
+    print("\n")
+}

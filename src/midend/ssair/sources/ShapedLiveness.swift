@@ -85,8 +85,8 @@ public func isSafepointInst(_ k: SSAInstKind) -> Bool {
 }
 
 // The operands an instruction stores into an object it allocates (an array literal's elements, a boxed
-// value, an actor message's arguments, an appended element when the append grows the buffer). The lowering
-// reads them after its allocation, so they are live at that safepoint even when the instruction is their
+// value, an actor message's arguments, an appended or set element when the mutation first copies the buffer). The
+// lowering reads them after its allocation, so they are live at that safepoint even when the instruction is their
 // last use.
 public func storedOperands(_ k: SSAInstKind) -> [SSAValue] {
     switch k {
@@ -95,6 +95,7 @@ public func storedOperands(_ k: SSAInstKind) -> [SSAValue] {
     case .actorSend(_, _, let args):        return args
     case .call(let c):
         if case .direct("__arrayAppend") = c.kind, c.args.count == 2 { return [c.args[1]] }
+        if case .direct("__arraySet") = c.kind, c.args.count == 3 { return [c.args[2]] }
         return []
     default:                                return []
     }

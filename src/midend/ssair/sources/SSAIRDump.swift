@@ -87,6 +87,11 @@ private func renderKind(_ kind: SSAInstKind) -> String {
     case .fieldAddr(let base, let i):          return "fieldAddr \(val(base)), #\(i)"
     case .elementAddr(let base, let idx):      return "elementAddr \(val(base)), \(val(idx))"
     case .arrayLen(let a):                     return "arrayLen \(val(a))"
+    case .copyValue(let v, let isMove):        return "\(isMove ? "move" : "copyValue") \(val(v))"
+    case .lend(let v):                         return "lend \(val(v))"
+    case .unlend(let v, let token):            return "unlend \(val(v)), \(val(token))"
+    case .exclusive(let v):                    return "exclusive \(val(v))"
+    case .endExclusive(let v, let current):    return "endExclusive \(val(v))" + (current.map { ", \(val($0))" } ?? "")
     case .boundscheck(let idx, let len):       return "boundscheck \(val(idx)), \(val(len))"
 
     case .call(let c):                         return renderCall(c)
@@ -164,25 +169,4 @@ private func kindWord(_ k: NamedKind) -> String {
     }
 }
 
-private func sym(_ op: BinOp) -> String {
-    switch op {
-    case .add: return "+"
-    case .sub: return "-"
-    case .mul: return "*"
-    case .div: return "/"
-    case .mod: return "%"
-    case .eq:  return "=="
-    case .neq: return "!="
-    case .lt:  return "<"
-    case .gt:  return ">"
-    case .lte: return "<="
-    case .gte: return ">="
-    case .bitAnd: return "&"
-    case .bitOr:  return "|"
-    case .bitXor: return "^"
-    case .shl:    return "<<"
-    case .shr:    return ">>"
-    case .and:    return "&&"
-    case .or:     return "||"
-    }
-}
+private func sym(_ op: BinOp) -> String { op.spelling }

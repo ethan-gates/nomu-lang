@@ -13,7 +13,7 @@ public func collectUsesStmt(_ stmt: NOIRStmt, _ bound: inout Set<String>, _ used
         collectUsesExpr(value, bound, &used); bound.insert(name)
     case .fiberStart(let call):
         collectUsesExpr(call, bound, &used)
-    case .assign(let t, let v), .compoundAssign(let t, let v):
+    case .assign(let t, let v):
         collectUsesExpr(t, bound, &used); collectUsesExpr(v, bound, &used)
     case .ret(let e):
         if let e = e { collectUsesExpr(e, bound, &used) }
@@ -48,7 +48,7 @@ public func collectUsesExpr(_ e: NOIRExpr, _ bound: Set<String>, _ used: inout [
         collectUsesExpr(base, bound, &used)
     case .construct(_, let args), .enumInit(_, _, let args):
         for a in args { collectUsesExpr(a.value, bound, &used) }
-    case .methodCall(let receiver, _, let args):
+    case .methodCall(let receiver, _, let args, _):
         collectUsesExpr(receiver, bound, &used)
         for a in args { collectUsesExpr(a, bound, &used) }
     case .call(let callee, let args, _):

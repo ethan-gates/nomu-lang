@@ -53,7 +53,7 @@ extension LLVMGen {
                              isMutating: mutating, span: zeroSpan)
             // The producer's symbol, declared without a body, as a direct call of an imported method declares it.
             guard let retTy = llvmType(f.returnType, zeroSpan), let st = selfLLVMType(typeName) else { return }
-            var paramTys: [LLVMTypeRef] = [byPointer ? (classMap[typeName] != nil ? p1 : LLVMPointerType(st, 0)!) : st]
+            var paramTys: [LLVMTypeRef] = !byPointer ? [st] : classMap[typeName] != nil ? [p1] : [p1, i64]
             for p in params { guard let t = llvmType(p.type, zeroSpan) else { return }; paramTys.append(t) }
             let symbol = Mangle.method(typeName, method, home: homeModule)
             let (fn, fnTy) = LLVMGetNamedFunction(mod, symbol).map { ($0, LLVMGlobalGetValueType($0)!) }
@@ -95,9 +95,9 @@ extension LLVMGen {
             guard let st = selfLLVMType(selfType) else { return }
             if selfByPointer {
                 // A class/actor receiver is the managed object pointer (addrspace 1). A struct/enum
-                // mutating receiver is a pointer to the stack-resident value (addrspace 0).
+                // mutating receiver is the object holding it and its offset (`mutatingSelfArguments`).
                 let isReference = classMap[selfType] != nil || actorMap[selfType] != nil
-                paramTys.append(isReference ? p1 : LLVMPointerType(st, 0)!)
+                paramTys += isReference ? [p1] : [p1, i64]
             } else {
                 paramTys.append(st)
             }

@@ -92,10 +92,6 @@ private func appendStmt(_ stmt: NOIRStmt, ind: String, into lines: inout [String
         lines.append("\(ind)assign")
         appendExpr(target, slot: "target", ind: c, into: &lines)
         appendExpr(value, slot: "value", ind: c, into: &lines)
-    case .compoundAssign(let target, let value):
-        lines.append("\(ind)assign +=")
-        appendExpr(target, slot: "target", ind: c, into: &lines)
-        appendExpr(value, slot: "value", ind: c, into: &lines)
     case .ifStmt(let cond, let then, let els):
         lines.append("\(ind)if")
         appendExpr(cond, slot: "cond", ind: c, into: &lines)
@@ -181,7 +177,7 @@ private func children(_ e: NOIRExpr) -> [(slot: String, expr: NOIRExpr)] {
         return [("base", base)]
     case .construct(_, let args), .enumInit(_, _, let args):
         return args.map { (argSlot($0), $0.value) }
-    case .methodCall(let recv, _, let args):
+    case .methodCall(let recv, _, let args, _):
         return [("receiver", recv)] + args.map { ("arg", $0) }
     case .call(let callee, let args, _):
         return [("callee", callee)] + args.map { (argSlot($0), $0.value) }
@@ -213,7 +209,8 @@ private func head(_ e: NOIRExpr) -> String {
     case .fieldAccess(_, let f):   return "fieldAccess .\(f)"
     case .construct(let t, _):     return "construct \(t)"
     case .enumInit(let t, let c, _): return "enumInit \(t).\(c)"
-    case .methodCall(_, let m, _): return "methodCall .\(m)"
+    case .methodCall(_, let m, _, let targs):
+        return "methodCall .\(m)" + (targs.isEmpty ? "" : "<" + targs.map(\.description).joined(separator: ", ") + ">")
     case .call:                    return "call"
     case .binary(let op, _, _):    return "binary \(opSym(op))"
     case .closure:                 return "closure"
@@ -228,12 +225,4 @@ private func head(_ e: NOIRExpr) -> String {
 
 private func argSlot(_ a: NOIRArg) -> String { a.label ?? "arg" }
 
-private func opSym(_ op: BinOp) -> String {
-    switch op {
-    case .add: return "+";  case .sub: return "-";  case .mul: return "*";  case .div: return "/";  case .mod: return "%"
-    case .eq:  return "=="; case .neq: return "!="; case .lt:  return "<"
-    case .gt:  return ">";  case .lte: return "<="; case .gte: return ">="
-    case .bitAnd: return "&"; case .bitOr: return "|"; case .bitXor: return "^"; case .shl: return "<<"; case .shr: return ">>"
-    case .and: return "&&"; case .or: return "||"
-    }
-}
+private func opSym(_ op: BinOp) -> String { op.spelling }

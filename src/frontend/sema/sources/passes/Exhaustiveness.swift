@@ -50,8 +50,7 @@ private struct ExhaustivenessPass {
         switch stmt.kind {
         case .letBinding(_, _, let value):    walkExpr(value)
         case .fiberStart(let call):           walkExpr(call)
-        case .assign(let t, let v),
-             .compoundAssign(let t, let v):   walkExpr(t); walkExpr(v)
+        case .assign(let t, let v):           walkExpr(t); walkExpr(v)
         case .ret(let e):                     if let e { walkExpr(e) }
         case .ifStmt(let cond, let then, let els):
             walkExpr(cond); walk(then); if let els { walk(els) }
@@ -77,7 +76,7 @@ private struct ExhaustivenessPass {
             walkExpr(base)
         case .construct(_, let args), .enumInit(_, _, let args):
             for a in args { walkExpr(a.value) }
-        case .methodCall(let receiver, _, let args):
+        case .methodCall(let receiver, _, let args, _):
             walkExpr(receiver); for a in args { walkExpr(a) }
         case .call(let callee, let args, _):
             walkExpr(callee); for a in args { walkExpr(a.value) }

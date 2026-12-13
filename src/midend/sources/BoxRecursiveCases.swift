@@ -196,7 +196,8 @@ struct CaseBoxer {
         }
         return NOIRModule(decls: decls, interfaces: module.interfaces, conformances: module.conformances,
                           composites: module.composites, opaqueUnderlyings: module.opaqueUnderlyings,
-                          externalMutatingMethods: module.externalMutatingMethods, monoTypeArgs: module.monoTypeArgs)
+                          externalMutatingMethods: module.externalMutatingMethods, monoTypeArgs: module.monoTypeArgs,
+                          staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers)
     }
 
     private mutating func fn(_ f: NOIRFunc) -> NOIRFunc {
@@ -215,8 +216,6 @@ struct CaseBoxer {
             k = .fiberStart(call: expr(call))
         case .assign(let target, let value):
             k = .assign(target: expr(target), value: expr(value))
-        case .compoundAssign(let target, let value):
-            k = .compoundAssign(target: expr(target), value: expr(value))
         case .ret(let v):
             k = .ret(v.map { expr($0) })
         case .ifStmt(let cond, let then, let els):
@@ -284,8 +283,8 @@ struct CaseBoxer {
             } else {
                 k = .enumInit(typeName: typeName, caseName: caseName, args: fields)
             }
-        case .methodCall(let receiver, let method, let a):
-            k = .methodCall(receiver: expr(receiver), method: method, args: a.map { expr($0) })
+        case .methodCall(let receiver, let method, let a, let typeArgs):
+            k = .methodCall(receiver: expr(receiver), method: method, args: a.map { expr($0) }, typeArgs: typeArgs)
         case .call(let callee, let a, let typeArgs):
             k = .call(callee: expr(callee), args: args(a), typeArgs: typeArgs)
         case .staticCall(let onType, let method, let a):

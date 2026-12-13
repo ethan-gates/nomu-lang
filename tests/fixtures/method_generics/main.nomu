@@ -1,0 +1,100 @@
+// A method's own type parameters (task 170): on a non-generic type and a generic one, instance and static, bounded,
+// inferred from the arguments or the expected type, each combination of the type's and the method's arguments its
+// own specialization.
+
+struct Logger {
+    var count: Int
+
+    // Changes `self`, so it is mutating.
+    fun note<U>(item: U) -> U {
+        count = count + 1
+        return item
+    }
+
+    fun echo<U>(item: U) -> U {
+        return item
+    }
+
+    fun larger<U: Comparable>(a: U, b: U) -> U {
+        if a < b {
+            return b
+        }
+        return a
+    }
+
+    static fun wrap<U>(x: U) -> Box<U> {
+        return Box<U>(value: x)
+    }
+}
+
+struct Box<T> {
+    let value: T
+
+    fun map<U>(f: (T) -> U) -> Box<U> {
+        return Box<U>(value: f(value))
+    }
+
+    fun pick<U>(a: U, b: U, useFirst: Bool) -> U {
+        if useFirst {
+            return a
+        }
+        return b
+    }
+
+    fun pair<U>(other: U) -> Pair<T, U> {
+        return Pair<T, U>(first: value, second: other)
+    }
+
+    static fun both<U>(t: T, u: U) -> Pair<T, U> {
+        return Pair<T, U>(first: t, second: u)
+    }
+}
+
+struct Pair<A, B> {
+    let first: A
+    let second: B
+}
+
+fun main() {
+    var log = Logger(count: 0)
+    print(log.note(5) + log.note(6))
+    print(" ")
+    print(log.note("x"))
+    print(" ")
+    print(log.count)
+    print("\n")
+    print(log.echo(41) + 1)
+    print("\n")
+    print(log.echo("same method, a String"))
+    print("\n")
+    print(log.larger(3, 8))
+    print(" ")
+    print(log.larger("pear", "apple"))
+    print("\n")
+    let w = Logger.wrap(x: 2.5)
+    print(w.value)
+
+    let b = Box<Int>(value: 20)
+    let s = b.map(f: { (n: Int) -> String in return "n is ".concat("set") })
+    print(s.value)
+    print("\n")
+    let d = b.map(f: { (n: Int) -> Double in return n.double / 8.0 })
+    print(d.value)
+    print(b.pick(1, 2, false))
+    print(" ")
+    print(b.pick("x", "y", true))
+    print("\n")
+    let p = b.pair(other: "second")
+    print(p.first)
+    print(" ")
+    print(p.second)
+    print("\n")
+    let q = Box<String>.both(t: "t", u: 7)
+    print(q.second)
+    print("\n")
+    let r = Box.both(t: true, u: 1.5)
+    print(r.second)
+    let chained = b.map(f: { (n: Int) -> Int in return n * 2 }).map(f: { (n: Int) -> String in return "chained" })
+    print(chained.value)
+    print("\n")
+}

@@ -1,0 +1,25 @@
+// A generic value type with a mutating method, called on a class's field and on an element of its array field from a
+// generic function (task 276). The library's compiled-once copies take the receiver as the object holding it and the
+// offset inside it, as a specialization does.
+package struct Box<T> {
+    var items: Array<T>
+    var n: Int
+    fun put(x: T) {
+        items.append(x)
+        n = n + 1
+    }
+}
+
+package class Shelf<T> {
+    var box: Box<T>
+    var boxes: Array<Box<T>>
+}
+
+package fun fill<T>(s: Shelf<T>, x: T, k: Int) {
+    var i = 0
+    while i < k {
+        s.box.put(x: x)
+        s.boxes[i % 2].put(x: x)
+        i = i + 1
+    }
+}

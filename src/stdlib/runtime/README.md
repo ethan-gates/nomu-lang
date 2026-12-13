@@ -18,7 +18,8 @@ One module over these files; a name declared in any file is visible in all of th
 | `collect.nomu` | forwarding, evacuation, whole-heap and minor collection, the defrag trigger, the GC coordinator thread |
 | `gcreport.nomu` | the collector's recorder and report |
 | `scheduler.nomu` | the M:N scheduler, timers, actor mailboxes, the stop-the-world handshake, entry points |
-| `io.nomu` | stdin line input and its poller, the array bounds trap |
+| `io.nomu` | stdin line input and its poller; the traps of generated checks: array bounds, integer overflow, division by zero |
+| `cow.nomu` | copy-on-write collections: the exclusive-access trap (generated code sets and tests the header bits), the copy report (`NOMU_COPY_REPORT=1`) |
 | `msgpool.nomu` | the actor message pool: raw slabs by size class, per-carrier free lists, the root walk over queued messages |
 | `channel.nomu` | the channel core under the prelude's `Channel<T>`: the buffer, the waiter queues, park and wake; the one-shot pair (fulfill, await) under `Task<T>`; and `select` (rtSelectWait, rtSelectDone) |
 | `fault.nomu` | the fault handler: the crash report, each runtime thread's alternate signal stack; fiber dumps (SIGQUIT, `NOMU_TRACEBACK=all`); the out-of-memory report |

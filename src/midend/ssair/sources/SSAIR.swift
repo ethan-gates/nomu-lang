@@ -73,7 +73,25 @@ public indirect enum SSAInstKind {
     case writeBarrier(object: SSAValue, value: SSAValue)   // explicit pre-store barrier; elision is a pass
     case fieldAddr(base: SSAValue, fieldIndex: Int)        // GEP to a reference type's field slot
     case elementAddr(base: SSAValue, index: SSAValue)      // array element slot (guard with `boundscheck`)
-    case arrayLen(SSAValue)                                // an array handle's length
+    case arrayLen(SSAValue)                                // an array's element count (its buffer's count word)
+    // A second holder of the operand's array buffers begins here (a binding, a store, a capture, a return):
+    // the result is the operand. Unless move inference proves this the operand's last use (`isMove`), the
+    // egress sets the shared bit on every array buffer the value holds, so a later mutation through either
+    // holder copies first.
+    case copyValue(SSAValue, isMove: Bool)
+    // Lending an array buffer to a call that might reach it through another place (task 276). `lend` sets the
+    // buffer's lent bit when it carries neither the shared nor the lent bit, so a mutation through the place copies
+    // it first; its result, a `Bool`, says whether this lend set the bit. `unlend` after the call clears the bit when
+    // its `token` (that result) says so.
+    case lend(SSAValue)
+    case unlend(SSAValue, token: SSAValue)
+    // A mutating call's window on a buffer it writes in place (task 276): the call's receiver is an element of the
+    // buffer, and the call runs code that may reach the buffer's place. `exclusive` sets the buffer's exclusive bit,
+    // so marking the buffer or mutating it through another path traps. `endExclusive` after the call clears it,
+    // first trapping unless `current`, the place's buffer read again, is still this one, when the place is one other
+    // code can assign.
+    case exclusive(SSAValue)
+    case endExclusive(SSAValue, current: SSAValue?)
 
     // Bounds check — an explicit op (Decided 2026-08-16, ssair.md) so BCE (7.5) is a pass
     // that proves it redundant and deletes it. The egress lowers a surviving `boundscheck` to the

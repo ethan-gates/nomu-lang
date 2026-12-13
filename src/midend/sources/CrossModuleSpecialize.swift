@@ -78,7 +78,8 @@ public func injectImportedTemplates(into module: NOIRModule, templates: [Importe
                             conformances: module.conformances, composites: module.composites,
                             opaqueUnderlyings: module.opaqueUnderlyings,
                             externalMutatingMethods: module.externalMutatingMethods,
-                            monoTypeArgs: module.monoTypeArgs)
+                            monoTypeArgs: module.monoTypeArgs, staticWitnesses: module.staticWitnesses,
+                            scalarConformers: module.scalarConformers)
     return SpecializeInjection(module: merged, localizedNames: localized)
 }
 

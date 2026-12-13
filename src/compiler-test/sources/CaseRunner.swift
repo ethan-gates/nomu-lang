@@ -62,6 +62,15 @@ struct CaseRunner {
         if !compile.ok {
             return result(.fail, ["  compile failed", "  stderr:"] + indented(compile.stderr) + ["  repro: \(compileRepro)"])
         }
+        // Compile stderr assertions: the warnings a successful compile printed.
+        for m in c.compile?.stderrMatch ?? [] {
+            let n = countOccurrences(compile.stderr, m.pattern)
+            if (m.min.map { n < $0 } ?? false) || (m.max.map { n > $0 } ?? false) {
+                let bound = [m.min.map { "min \($0)" }, m.max.map { "max \($0)" }].compactMap { $0 }.joined(separator: ", ")
+                return result(.fail, ["  compile stderr assertion failed: '\(m.pattern)' matched \(n)× (\(bound))",
+                                      "  stderr:"] + indented(compile.stderr) + ["  repro: \(compileRepro)"])
+            }
+        }
 
         // Object-symbol assertions: checked once against the fixture's own object, before any run —
         // defined symbols (`nm -U`) and undefined references (`nm -u`).

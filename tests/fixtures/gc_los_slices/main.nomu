@@ -5,13 +5,15 @@
 class Box {
   var v: Int
 }
-fun churn(xs: Array<Box>, from: Int, n: Int) {
+fun churn(xs: Array<Box>, from: Int, n: Int) -> Array<Box> {
+  var ys = xs
   var i = from
   let end = from + n
   while i < end {
-    xs[i % 100] = Box(v: i)
+    ys[i % 100] = Box(v: i)
     i = i + 1
   }
+  return ys
 }
 fun main() {
   let n = 30000
@@ -34,7 +36,7 @@ fun main() {
       big[j] = Box(v: big[j].v + 1)
       j = j + 5
     }
-    churn(xs, r * 100000, 100000)
+    xs = churn(xs, r * 100000, 100000)
     r = r + 1
   }
   var sum = 0

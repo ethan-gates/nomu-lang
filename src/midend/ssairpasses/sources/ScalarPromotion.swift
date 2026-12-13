@@ -293,6 +293,7 @@ private func escapingOperandIds(_ kind: SSAInstKind) -> [Int] {
     case .makeClosure(_, let env, _):       return env.map { [$0.id] } ?? []
     case .makeStruct(_, let fields):        return fields.map(\.id)
     case .makeEnum(_, _, let fields):       return fields.map(\.id)
+    case .copyValue(let v, _):              return [v.id]
     case .actorSend(let recv, _, let args): return [recv.id] + args.map(\.id)
     case .fiber(_, let env, _):          return env.map { [$0.id] } ?? []
     case .call(let c):                      return c.args.map(\.id)
@@ -319,7 +320,8 @@ private func typeOf(_ id: Int, _ f: SSAFunction) -> Type? {
     return nil
 }
 
-private func maxValueId(_ f: SSAFunction) -> Int {
+// The largest value id `f` uses, so a pass that adds instructions numbers their results past it.
+func maxValueId(_ f: SSAFunction) -> Int {
     var m = 0
     for p in f.params { m = max(m, p.id) }
     for blk in f.blocks {

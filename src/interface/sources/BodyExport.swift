@@ -48,7 +48,7 @@ public func collectReferencedNames(_ decl: NOIRDecl) -> Set<String> {
         case .construct(let tn, let args):         names.insert(tn); args.forEach { visitExpr($0.value) }
         case .enumInit(let tn, _, let args):       names.insert(tn); args.forEach { visitExpr($0.value) }
         case .fieldAccess(let base, _):            visitExpr(base)
-        case .methodCall(let r, _, let args):      visitExpr(r); args.forEach(visitExpr)
+        case .methodCall(let r, _, let args, _):   visitExpr(r); args.forEach(visitExpr)
         case .call(let callee, let args, _):       visitExpr(callee); args.forEach { visitExpr($0.value) }
         case .staticCall(let t, _, let args):      visitType(t); args.forEach(visitExpr)
         case .binary(_, let l, let r):             visitExpr(l); visitExpr(r)
@@ -64,7 +64,6 @@ public func collectReferencedNames(_ decl: NOIRDecl) -> Set<String> {
         case .letBinding(_, _, let v):             visitExpr(v)
         case .fiberStart(let c):                   visitExpr(c)
         case .assign(let t, let v):                visitExpr(t); visitExpr(v)
-        case .compoundAssign(let t, let v):        visitExpr(t); visitExpr(v)
         case .ret(let e):                          e.map(visitExpr)
         case .ifStmt(let c, let th, let el):       visitExpr(c); th.forEach(visitStmt); el?.forEach(visitStmt)
         case .whileStmt(let c, let body):          visitExpr(c); body.forEach(visitStmt)
@@ -182,8 +181,6 @@ private final class Canonicalizer {
             return (here(.letBinding(name: name, isMutable: isMutable, value: v)), bound.union([name]))
         case .assign(let target, let value):
             return (here(.assign(target: expr(target, bound), value: expr(value, bound))), bound)
-        case .compoundAssign(let target, let value):
-            return (here(.compoundAssign(target: expr(target, bound), value: expr(value, bound))), bound)
         case .ret(let e):
             return (here(.ret(e.map { expr($0, bound) })), bound)
         case .fiberStart(let call):
@@ -226,8 +223,9 @@ private final class Canonicalizer {
             return here(.construct(typeName: keyed(typeName), args: args.map { arg($0, bound) }))
         case .enumInit(let typeName, let caseName, let args):
             return here(.enumInit(typeName: keyed(typeName), caseName: caseName, args: args.map { arg($0, bound) }))
-        case .methodCall(let receiver, let method, let args):
-            return here(.methodCall(receiver: expr(receiver, bound), method: method, args: args.map { expr($0, bound) }))
+        case .methodCall(let receiver, let method, let args, let typeArgs):
+            return here(.methodCall(receiver: expr(receiver, bound), method: method, args: args.map { expr($0, bound) },
+                                    typeArgs: typeArgs.map(type)))
         case .call(let callee, let args, let typeArgs):
             return here(.call(callee: expr(callee, bound), args: args.map { arg($0, bound) }, typeArgs: typeArgs.map(type)))
         case .staticCall(let onType, let method, let args):

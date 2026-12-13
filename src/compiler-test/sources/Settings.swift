@@ -70,6 +70,8 @@ let settingTable: [String: SettingDef] = [
                                      help: "the collector's recorder at `limited` (`gc.record`)"),
     "gc_record_full":     SettingDef(stage: .compile, carrier: .configWhen(true, "gc_record_full"),
                                      help: "the collector's recorder at `full`: allocation counted (`gc.record`)"),
+    "lint_copies":        SettingDef(stage: .compile, carrier: .configWhen(true, "lint_copies"),
+                                     help: "warn at each array write a copy in the same function makes copy (`lint.copies`)"),
     // Run settings.
     "gc_stress_bytes":    SettingDef(stage: .run, carrier: .envValue("NOMU_GC_STRESS"),
                                      help: "a collection every N bytes a carrier allocates"),
@@ -111,6 +113,8 @@ let settingTable: [String: SettingDef] = [
                                      help: "`all`: a fault dumps every fiber after its backtrace (Go's GOTRACEBACK)"),
     "leak_report":        SettingDef(stage: .run, carrier: .envValue("NOMU_LEAK_REPORT"),
                                      help: "1: when `main` returns, report the fibers that can never wake"),
+    "copy_report":        SettingDef(stage: .run, carrier: .envValue("NOMU_COPY_REPORT"),
+                                     help: "1: when the program ends, report the array copies by site"),
 ]
 
 // The manifest decoder's snake_case conversion also rewrites dictionary keys (`gc_record` arrives as `gcRecord`),

@@ -1,0 +1,20 @@
+local 2000999
+boxed 2000999
+field 2000999
+element 0 125249
+element 1 125249
+local element 60297
+nested field 1829
+nested element 3658
+inferred 1392
+inferred element 6045
+kept 125249
+changed 127764
+absorbed sum 103
+absorbed seen sum 3
+absorbed seen count 0
+window read 13
+after window 14
+index
+argument
+ordered 20502

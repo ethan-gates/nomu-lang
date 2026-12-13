@@ -297,9 +297,8 @@ public struct Parser {
                          conformances: conformances, visibility: visibility, span: spanFrom(start))
     }
 
-    // A plain extension `extension T { … }` whose body holds only `fun` members.
-    // The conformance form (`extension T: I`) and stored properties are rejected
-    // with targeted diagnostics — both are M5 / never (M4.12; m4.12-spec.md §2).
+    // An extension `extension T { … }` or `extension T: I { … }`: `fun` and `static fun` members and computed
+    // properties. A stored property is rejected with a targeted diagnostic (extensions add no storage).
     private mutating func parseExtensionDecl() -> ExtensionDecl {
         let start = currentSpan
         expect(.kwExtension)
@@ -317,8 +316,8 @@ public struct Parser {
         while !check(.rBrace) && !check(.eof) {
             panicking = false
             let before = pos
-            if check(.kwFunc) {
-                requireLineStart("fun")
+            if check(.kwFunc) || check(.kwStatic) {
+                requireLineStart(check(.kwStatic) ? "static" : "fun")
                 methods.append(parseFuncDecl())
             } else if check(.kwVar) || check(.kwLet) {
                 // A computed property (`var x: T { … }`) is allowed in an extension; a stored
@@ -328,7 +327,7 @@ public struct Parser {
                 case .property(let p): properties.append(p)
                 }
             } else {
-                error("expected 'fun' or a computed property in extension body, got \(currentKind)")
+                error("expected 'fun', 'static fun', or a computed property in extension body, got \(currentKind)")
                 recover(to: Self.memberBoundary)
             }
             if pos == before { advance() }   // stray boundary token (e.g. `case`/`on`): force progress
@@ -376,7 +375,7 @@ public struct Parser {
         let start = currentSpan
         let isStatic = eat(.kwStatic)
         expect(.kwFunc)
-        let name = expectIdent()
+        let name = parseFuncName()
         let params = parseParamList()
         var returnType: TypeRef? = nil
         if eat(.arrow) { returnType = parseTypeRef() }
@@ -442,7 +441,7 @@ public struct Parser {
         // top-level dispatch keys on `fun`), so an accepted `static` here always precedes a member.
         let isStatic = eat(.kwStatic)
         expect(.kwFunc)
-        let name = expectIdent()
+        let name = parseFuncName()
         let generics = parseGenericParams()
         let params = parseParamList()
         var returnType: TypeRef? = nil
@@ -452,6 +451,33 @@ public struct Parser {
         let body = parseBlock()
         return FuncDecl(name: name, generics: generics, params: params, returnType: returnType, body: body, isStatic: isStatic, visibility: visibility, span: spanFrom(start))
     }
+
+    // A function's name: an identifier, or the operator a type defines as a function (`static fun +(…)`). `<<` and
+    // `>>` are two adjacent tokens, as in expressions.
+    private mutating func parseFuncName() -> String {
+        let shifts: [BinOp: String] = [.shl: "<<", .shr: ">>", .maskShl: "&<<", .maskShr: "&>>"]
+        if let op = compoundShiftOp(), let spelling = shifts[op] {
+            for _ in 0..<(spelling.count) { advance() }   // a token per character but the `=` of `<=` / `>=`
+            return spelling + "="
+        }
+        if let op = shiftOp(), let spelling = shifts[op] {
+            for _ in 0..<spelling.count { advance() }
+            return spelling
+        }
+        if let spelling = Self.operatorSpellings[currentKind] {
+            advance()
+            return spelling
+        }
+        return expectIdent()
+    }
+
+    private static let operatorSpellings: [TokenKind: String] = [
+        .plus: "+", .minus: "-", .star: "*", .slash: "/", .percent: "%", .amp: "&", .pipe: "|", .caret: "^",
+        .eqEq: "==", .bangEq: "!=", .lt: "<", .gt: ">", .ltEq: "<=", .gtEq: ">=", .bang: "!", .tilde: "~",
+        .plusEq: "+=", .minusEq: "-=", .starEq: "*=", .slashEq: "/=", .percentEq: "%=", .ampEq: "&=", .pipeEq: "|=",
+        .caretEq: "^=", .ampPlus: "&+", .ampMinus: "&-", .ampStar: "&*", .ampPlusEq: "&+=", .ampMinusEq: "&-=",
+        .ampStarEq: "&*=",
+    ]
 
     // MARK: - Fields and params
 
@@ -839,10 +865,43 @@ public struct Parser {
         if eat(.eq) {
             return .assign(lhs: lhs, rhs: parseExpr(), span: spanFrom(start))
         }
-        if eat(.plusEq) {
-            return .compoundAssign(lhs: lhs, rhs: parseExpr(), span: spanFrom(start))
+        if let op = compoundOp() {
+            if op == .shl || op == .shr { advance() }   // `<<=` and `>>=` are two tokens
+            if op == .maskShl || op == .maskShr { advance(); advance() }   // `&<<=` and `&>>=`, three
+            advance()
+            return .compoundAssign(op, lhs: lhs, rhs: parseExpr(), span: spanFrom(start))
         }
         return .expr(lhs)
+    }
+
+    // The operator of a compound assignment at the current token, which is not consumed.
+    private func compoundOp() -> BinOp? {
+        if let op = compoundShiftOp() { return op }
+        switch currentKind {
+        case .plusEq: return .add
+        case .minusEq: return .sub
+        case .starEq: return .mul
+        case .slashEq: return .div
+        case .percentEq: return .mod
+        case .ampEq: return .bitAnd
+        case .pipeEq: return .bitOr
+        case .caretEq: return .bitXor
+        case .ampPlusEq: return .wrapAdd
+        case .ampMinusEq: return .wrapSub
+        case .ampStarEq: return .wrapMul
+        default: return nil
+        }
+    }
+
+    // `<<=` and `>>=`: a `<` or `>` and an adjacent `<=` or `>=`, which the lexer reads as two tokens; `&<<=` and
+    // `&>>=` the same after an adjacent `&`.
+    private func compoundShiftOp() -> BinOp? {
+        guard adjacent(2) else { return nil }
+        if currentKind == .lt, peek() == .ltEq { return .shl }
+        if currentKind == .gt, peek() == .gtEq { return .shr }
+        if currentKind == .amp, adjacent(3), peek(1) == .lt, peek(2) == .ltEq { return .maskShl }
+        if currentKind == .amp, adjacent(3), peek(1) == .gt, peek(2) == .gtEq { return .maskShr }
+        return nil
     }
 
     // MARK: - Expressions
@@ -889,6 +948,7 @@ public struct Parser {
     }
 
     private func comparisonOp() -> BinOp? {
+        if compoundShiftOp() != nil { return nil }   // `<<=` / `>>=` end the expression
         switch currentKind {
         case .eqEq:  return .eq
         case .bangEq: return .neq
@@ -925,7 +985,7 @@ public struct Parser {
     private mutating func parseBitAnd() -> Expr {
         let start = currentSpan
         var lhs = parseShift()
-        while currentKind == .amp {
+        while currentKind == .amp && compoundOp() == nil {   // `&<<=` and `&>>=` end the expression
             advance()
             lhs = .binary(.bitAnd, lhs, parseShift(), span: spanFrom(start))
         }
@@ -937,6 +997,7 @@ public struct Parser {
         var lhs = parseAdditive()
         while let op = shiftOp() {
             advance(); advance()   // consume both `<`/`>` tokens
+            if op == .maskShl || op == .maskShr { advance() }   // and the `&`
             lhs = .binary(op, lhs, parseAdditive(), span: spanFrom(start))
         }
         return lhs
@@ -949,18 +1010,26 @@ public struct Parser {
         // The adjacency test reads the next token directly; guard the last-token case (the EOF
         // token is always last) so an expression that ends at EOF — e.g. from a missing closing
         // delimiter — does not index past the end. At EOF there is no two-token `<<`/`>>` anyway.
-        guard pos + 1 < tokens.count,
-              tokens[pos].span.endOffset == tokens[pos + 1].span.startOffset else { return nil }
+        guard adjacent(2) else { return nil }
         if currentKind == .lt, peek() == .lt { return .shl }
         if currentKind == .gt, peek() == .gt { return .shr }
+        // `&<<` and `&>>`, the masking shifts: three adjacent tokens.
+        if currentKind == .amp, adjacent(3), peek(1) == peek(2), peek(1) == .lt || peek(1) == .gt {
+            return peek(1) == .lt ? .maskShl : .maskShr
+        }
         return nil
+    }
+
+    // Whether the `n` tokens from the current one touch, with no space between them.
+    private func adjacent(_ n: Int) -> Bool {
+        guard pos + n - 1 < tokens.count else { return false }
+        return (pos..<(pos + n - 1)).allSatisfy { tokens[$0].span.endOffset == tokens[$0 + 1].span.startOffset }
     }
 
     private mutating func parseAdditive() -> Expr {
         let start = currentSpan
         var lhs = parseMultiplicative()
-        while currentKind == .plus || currentKind == .minus {
-            let op: BinOp = currentKind == .plus ? .add : .sub
+        while let op = [TokenKind.plus: BinOp.add, .minus: .sub, .ampPlus: .wrapAdd, .ampMinus: .wrapSub][currentKind] {
             advance()
             lhs = .binary(op, lhs, parseMultiplicative(), span: spanFrom(start))
         }
@@ -970,13 +1039,7 @@ public struct Parser {
     private mutating func parseMultiplicative() -> Expr {
         let start = currentSpan
         var lhs = parseUnary()
-        while currentKind == .star || currentKind == .slash || currentKind == .percent {
-            let op: BinOp
-            switch currentKind {
-            case .star:  op = .mul
-            case .slash: op = .div
-            default:     op = .mod   // .percent
-            }
+        while let op = [TokenKind.star: BinOp.mul, .slash: .div, .percent: .mod, .ampStar: .wrapMul][currentKind] {
             advance()
             lhs = .binary(op, lhs, parseUnary(), span: spanFrom(start))
         }

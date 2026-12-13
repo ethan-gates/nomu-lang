@@ -153,7 +153,7 @@ private func forEachExpr(_ stmts: [NOIRStmt], _ visit: (NOIRExpr) -> Void) {
             expr(base)
         case .construct(_, let args), .enumInit(_, _, let args):
             args.forEach { expr($0.value) }
-        case .methodCall(let receiver, _, let args):
+        case .methodCall(let receiver, _, let args, _):
             expr(receiver); args.forEach(expr)
         case .call(let callee, let args, _):
             expr(callee); args.forEach { expr($0.value) }
@@ -179,7 +179,7 @@ private func forEachExpr(_ stmts: [NOIRStmt], _ visit: (NOIRExpr) -> Void) {
             expr(value)
         case .fiberStart(let call):
             expr(call)
-        case .assign(let t, let v), .compoundAssign(let t, let v):
+        case .assign(let t, let v):
             expr(t); expr(v)
         case .ret(let e):
             if let e { expr(e) }
@@ -231,7 +231,7 @@ private func needs(of body: [NOIRStmt], params: Set<String>, classes: Set<String
                case .array(let element) = array, mentions(element, params) {
                 add(.arrayBuffer(element: element))
             }
-        case .methodCall(let receiver, let method, _):
+        case .methodCall(let receiver, let method, _, _):
             if case .generic(let base, let args) = receiver.type, mentions(receiver.type, params) {
                 add(.callee(symbol: "m:\(base):\(method)", typeArgs: args))
             }
@@ -284,8 +284,8 @@ public func dictionaryRecipes(_ decls: [NOIRDecl], imported: DictionaryRecipes? 
                                         needs: needs(of: body, params: Set(names), classes: classes, generics: generics),
                                         signature: signature))
     }
-    func method(_ type: String, _ typeParams: [NOIRGenericParam], _ m: NOIRFunc) {
-        let selfType = Type.generic(base: type, args: typeParams.map { .typeParam($0.name) })
+    func method(_ type: String, _ typeParams: [NOIRGenericParam], _ m: NOIRFunc, kind: NamedKind = .struct_) {
+        let selfType = typeParams.isEmpty ? Type.named(type, kind) : Type.generic(base: type, args: typeParams.map { .typeParam($0.name) })
         record("m:\(type):\(m.name)", typeParams + m.generics, m.body,
                signature: RecipeSignature(params: [selfType] + m.params.map(\.type), ret: m.returnType))
     }
@@ -299,6 +299,13 @@ public func dictionaryRecipes(_ decls: [NOIRDecl], imported: DictionaryRecipes? 
             for m in e.methods { method(e.name, e.generics, m) }
         case .classDecl(let c) where !c.generics.isEmpty:
             for m in c.methods { method(c.name, c.generics, m) }
+        // A non-generic type's methods with type parameters of their own, compiled once.
+        case .structDecl(let t):
+            for m in t.methods where !m.generics.isEmpty { method(t.name, [], m, kind: .struct_) }
+        case .enumDecl(let t):
+            for m in t.methods where !m.generics.isEmpty { method(t.name, [], m, kind: .enum_) }
+        case .classDecl(let t):
+            for m in t.methods where !m.generics.isEmpty { method(t.name, [], m, kind: .class_) }
         default:
             break
         }

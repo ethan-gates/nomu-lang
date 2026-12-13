@@ -22,6 +22,14 @@ The eventual map's algorithm (swiss-table or otherwise) and whether it lives in 
 in Nomu is undecided — see [SIMD](126-simd.md) (swiss-table control-byte scan) and
 [stdlib-core](120-stdlib-core.md).
 
+## Steps
+
+- **124.1** `Hashable`, refining `Equatable` (from [274](274-operators-as-functions.md).7): the interface the map's keys
+  conform to, decided with the table. Open: its shape, `fun hash() -> Int` or a `Hasher` value threaded through
+  (`fun hash(into h: Hasher) -> Hasher`), which lets the table own the seed and the algorithm; the algorithm; the
+  scalars' and `String`'s conformances in the prelude, as their `Comparable` ones are; `Array<T>: Hashable`, which
+  needs where-clauses ([269](269-generic-language-features.md).2).
+
 ## Refs
 
 deferred.md "Generic hash map / whole-aggregate element reads"; `c-types.md` §3.4 (D6 spill).

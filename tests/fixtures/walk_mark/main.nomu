@@ -1,7 +1,7 @@
 // Task 150 rung 2 — real-root discovery feeding the tracer. rtCollectRoots walks the current stack via
 // the pcsp route to recover live roots; each is handed to the mark-verify tracer. The array xs is used in
-// a loop after the walk, so it is unambiguously live across the rtCollectRoots statepoint (its handle is
-// the recovered root). Live set from xs: handle + buffer + 2 Boxes = 4. The fingerprint excludes addresses,
+// a loop after the walk, so it is unambiguously live across the rtCollectRoots statepoint (its buffer is
+// the recovered root). Live set from xs: buffer + 2 Boxes = 3. The fingerprint excludes addresses,
 // so it is identical across GC plans — proving the walk recovered a real, correct root, not a stale address.
 class Box {
   var v: Int

@@ -1,7 +1,8 @@
 import Foundation
 
-// A program's crash report or fiber dump (task 219, `runtime/fault.nomu`), symbolized against its binary: by
-// `nomu run`, from the file `NOMU_CRASH_REPORT` names, and by `nomu tool symbolize`, from a report saved anywhere.
+// A program's crash report or fiber dump (task 219, `runtime/fault.nomu`), or its copy report (`runtime/cow.nomu`),
+// symbolized against its binary: by `nomu run`, from the file `NOMU_CRASH_REPORT` names, and by
+// `nomu tool symbolize`, from a report saved anywhere.
 // The report carries raw addresses only, so binaries need no symbol names; the names and lines come from the
 // binary's debug info:
 // its `.dSYM` when the build gathered one (`link.debug_info_storage: dsym`), else one `dsymutil` makes now
@@ -14,17 +15,25 @@ enum CrashReport {
         NSTemporaryDirectory() + "nomu-crash-\(getpid())-\(UUID().uuidString).txt"
     }
 
-    // The symbolized backtrace for the report at `reportPath`, written by the program at `binary`, or nil when
-    // there is no report or nothing could be symbolized. Removes the report file and any dSYM it made.
+    // The symbolized report at `reportPath`, written by the program at `binary`, or nil when there is no report or
+    // nothing could be symbolized. A copy report goes only to the file, so one that cannot be symbolized comes back as
+    // it is. Removes the report file and any dSYM it made.
     static func symbolize(reportPath: String, binary: String) -> String? {
         defer { try? FileManager.default.removeItem(atPath: reportPath) }
         guard let text = try? String(contentsOfFile: reportPath, encoding: .utf8) else { return nil }
-        return symbolize(text: text, binary: binary)
+        if let out = symbolize(text: text, binary: binary) { return out }
+        let copies = text.split(separator: "\n").filter { $0.hasPrefix("nomu-copy: ") }
+        return copies.isEmpty ? nil : copies.joined(separator: "\n") + "\n"
+    }
+
+    // Whether a report line is its `image:` line.
+    private static func isImageLine(_ line: Substring) -> Bool {
+        line.hasPrefix("nomu-crash: image: ") || line.hasPrefix("nomu-copy: image: ")
     }
 
     // The build ID a report names (its `image:` line), canonical upper-case with dashes, or nil when it has none.
     static func reportBuildID(_ text: String) -> String? {
-        for line in text.split(separator: "\n") where line.hasPrefix("nomu-crash: image: ") {
+        for line in text.split(separator: "\n") where isImageLine(line) {
             let fields = line.split(separator: " ")
             if fields.count >= 3 { return String(fields[2]) }
         }
@@ -55,33 +64,44 @@ enum CrashReport {
 
     // The symbolized text of a report from the program at `binary`, or nil when nothing could be symbolized.
     static func symbolize(text: String, binary: String) -> String? {
-        // The faulting thread's frames, then each fiber's under its header (a fiber dump).
+        // The faulting thread's frames, then each fiber's under its header (a fiber dump); a copy report's sites.
         var base: String? = nil
         var groups: [(header: String, frames: [UInt64])] = [("nomu: crash backtrace", [])]
+        var sites: [(site: UInt64, copies: Int, bytes: Int)] = []
+        var other: (copies: Int, bytes: Int)? = nil
         for line in text.split(separator: "\n") {
             let fields = line.split(separator: " ")
-            if line.hasPrefix("nomu-crash: image: "), fields.count >= 4 { base = String(fields[3]) }
+            if isImageLine(line), fields.count >= 4 { base = String(fields[3]) }
             if line.hasPrefix("nomu-crash: fiber ") { groups.append((String(line.dropFirst("nomu-crash: ".count)), [])) }
             if line.hasPrefix("nomu-crash: frame "), fields.count >= 4, let a = UInt64(fields[3].dropFirst(2), radix: 16) {
                 groups[groups.count - 1].frames.append(a)
             }
+            if line.hasPrefix("nomu-copy: site "), fields.count >= 5, let a = UInt64(fields[2].dropFirst(2), radix: 16),
+               let c = Int(fields[3]), let b = Int(fields[4]) {
+                sites.append((a, c, b))
+            }
+            if line.hasPrefix("nomu-copy: other "), fields.count >= 4, let c = Int(fields[2]), let b = Int(fields[3]) {
+                other = (c, b)
+            }
         }
         let frames = groups.flatMap(\.frames)
-        guard let base, !frames.isEmpty else { return nil }
+        guard let base, !frames.isEmpty || !sites.isEmpty else { return nil }
 
         guard let (dwarf, made) = debugInfo(for: binary) else { return nil }
         defer { if let made { try? FileManager.default.removeItem(atPath: made) } }
         guard let atos = Toolchain.resolveTool("atos") else { return nil }
         // Every frame but the faulting thread's first is a return address, the instruction after the call: look
         // up each less one, so a call that ends its function names that function.
+        // A copy site is the return address of the copy's call, so it is looked up less one too.
         var lookups: [String] = []
         for (g, group) in groups.enumerated() {
             for (i, a) in group.frames.enumerated() { lookups.append("0x" + String(g == 0 && i == 0 ? a : a - 1, radix: 16)) }
         }
+        for s in sites { lookups.append("0x" + String(s.site - 1, radix: 16)) }
         guard let out = Toolchain.output(atos, ["-o", dwarf, "-l", base] + lookups) else { return nil }
         let names = out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        guard names.count >= frames.count else { return nil }
-        let demangled = demangle(Array(names.prefix(frames.count)))
+        guard names.count >= lookups.count else { return nil }
+        let demangled = demangle(Array(names.prefix(lookups.count)))
 
         var lines: [String] = []
         var k = 0
@@ -91,6 +111,25 @@ enum CrashReport {
             for (i, a) in group.frames.enumerated() {
                 lines.append("  " + pad(String(i), 3) + " " + "0x" + String(a, radix: 16) + "  " + describe(demangled[k], binary: binary))
                 k += 1
+            }
+        }
+        if !sites.isEmpty || other != nil {
+            // Sites with the same name and line are one: specializations and inlined copies of one write.
+            var bySite: [String: (copies: Int, bytes: Int)] = [:]
+            for s in sites {
+                let name = describe(demangled[k], binary: binary)
+                k += 1
+                bySite[name, default: (0, 0)].copies += s.copies
+                bySite[name, default: (0, 0)].bytes += s.bytes
+            }
+            var rows = bySite.map { (site: $0.key, copies: $0.value.copies, bytes: $0.value.bytes) }
+                .sorted { ($0.bytes, $0.copies, $1.site) > ($1.bytes, $1.copies, $0.site) }
+            if let other { rows.append(("(sites past the report's room)", other.copies, other.bytes)) }
+            if !lines.isEmpty { lines.append("") }
+            lines.append("nomu: array copies by site, most bytes first")
+            lines.append("  " + pad("copies", 10) + "  " + pad("bytes", 14) + "  site")
+            for r in rows {
+                lines.append("  " + pad(String(r.copies), 10) + "  " + pad(String(r.bytes), 14) + "  " + r.site)
             }
         }
         return lines.joined(separator: "\n") + "\n"

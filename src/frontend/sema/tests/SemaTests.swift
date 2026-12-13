@@ -8,13 +8,21 @@ import embedded
 
 final class SemaTests: XCTestCase {
 
-    // The prelude's `String` declaration (`std/prelude`), registered as an external the way a real build sees
-    // it through the implicit `import std`. Only `String` is taken: tests declare their own `Option`/`Result`.
+    // The prelude's `String` declaration (`std/prelude`), and the interfaces it conforms to, registered as externals
+    // the way a real build sees them through the implicit `import std` (merged, as its interface is built). Only
+    // these are taken: tests declare their own `Option`/`Result`.
     private static let preludeString: [TopDecl] = {
         guard let prelude = EmbeddedSources.stdModules.first(where: { $0.module == "prelude" }) else { return [] }
         var lexer = Lexer(prelude.source, file: prelude.name)
         var parser = Parser(lexer.tokenize())
-        return parser.parse().decls.filter { if case .structDecl(let d) = $0 { return d.name == "String" } else { return false } }
+        let program = mergeExtensions(parser.parse(), into: DiagnosticSink())
+        return program.decls.filter {
+            switch $0 {
+            case .structDecl(let d): return d.name == "String"
+            case .interfaceDecl(let i): return i.name == "Equatable" || i.name == "Comparable"
+            default: return false
+            }
+        }
     }()
 
     private func sema(_ source: String, runtimeTier: Bool = false) -> SemaResult {
@@ -219,6 +227,233 @@ final class SemaTests: XCTestCase {
         XCTAssertEqual(value.type, .named("Point", .struct_))
     }
 
+    // Operator functions lower to free functions, one symbol per overload: a second `*` and the prefix `-` get their
+    // own. One in an extension lowers the same way.
+    func testOperatorFunctionsLowerToOneSymbolEach() {
+        let r = sema("""
+        struct Vec {
+            let x: Double
+            static fun +(lhs: Vec, rhs: Vec) -> Vec { return Vec(x: lhs.x + rhs.x) }
+            static fun -(lhs: Vec, rhs: Vec) -> Vec { return Vec(x: lhs.x - rhs.x) }
+            static fun -(v: Vec) -> Vec { return Vec(x: 0.0 - v.x) }
+            static fun *(lhs: Vec, rhs: Double) -> Vec { return Vec(x: lhs.x * rhs) }
+            static fun *(lhs: Double, rhs: Vec) -> Vec { return Vec(x: lhs * rhs.x) }
+        }
+        extension Vec {
+            static fun <=(lhs: Vec, rhs: Vec) -> Bool { return lhs.x <= rhs.x }
+        }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        let names = r.module.decls.compactMap { d -> String? in if case .funcDecl(let f) = d { return f.name }; return nil }
+        XCTAssertEqual(names.sorted(), ["Vec.$add", "Vec.$le", "Vec.$mul", "Vec.$mul$1", "Vec.$neg", "Vec.$sub"])
+    }
+
+    func testOperatorFunctionDiagnostics() {
+        let cases: [(String, String)] = [
+            ("fun +(lhs: V, rhs: V) -> V { return lhs }",
+             "operator function '+' must be declared in a type or an extension of one"),
+            ("struct V {\n    fun +(rhs: V) -> V { return rhs }\n}",
+             "operator function '+' must be 'static'"),
+            ("struct V {\n    static fun +(v: V) -> V { return v }\n}",
+             "operator function '+' takes two parameters, not 1"),
+            ("struct V {\n    static fun !(lhs: V, rhs: V) -> V { return lhs }\n}",
+             "operator function '!' takes one parameter, not 2"),
+            ("struct V {\n    static fun -(a: V, b: V, c: V) -> V { return a }\n}",
+             "operator function '-' takes one parameter (negation) or two, not 3"),
+            ("struct V {\n    static fun +(lhs: Int, rhs: Int) -> V { return V() }\n}",
+             "operator function '+' declared on 'V' must take 'V' as a parameter"),
+            ("struct V {\n    static fun <(lhs: V, rhs: V) -> Int { return 0 }\n}",
+             "comparison operator function '<' must return 'Bool', not 'Int'"),
+            ("struct V {\n    static fun ==(lhs: V, rhs: V) { }\n}",
+             "comparison operator function '==' must return 'Bool', not 'Void'"),
+            ("struct V {\n    static fun *(lhs: V, rhs: Int) -> V { return lhs }\n    static fun *(lhs: V, rhs: Int) -> Int { return rhs }\n}",
+             "operator function '*' with parameters (V, Int) is already declared on 'V'"),
+            ("struct V {\n    static fun + <T>(lhs: V, rhs: T) -> V { return lhs }\n}",
+             "operator function '+' cannot have type parameters of its own"),
+        ]
+        for (source, message) in cases {
+            let r = sema(source)
+            XCTAssertEqual(r.diagnostics.diagnostics.map(\.message), [message], source)
+        }
+    }
+
+    // `a + b` on a user type is a call of its operator function; on scalars it stays a binary node.
+    func testOperatorResolvesToItsFunction() {
+        let r = sema("""
+        struct V {
+            let x: Int
+            static fun +(lhs: V, rhs: V) -> V { return V(x: lhs.x + rhs.x) }
+            static fun -(v: V) -> V { return V(x: 0 - v.x) }
+        }
+        fun f(a: V, b: V) -> V { return a + -b }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        guard case .funcDecl(let f)? = r.module.decls.first(where: { if case .funcDecl(let fn) = $0 { return fn.name == "f" }; return false }),
+              case .ret(let e?) = f.body[0].kind,
+              case .call(let callee, let args, _) = e.kind,
+              case .varRef(let name) = callee.kind,
+              case .call(let inner, _, _) = args[1].value.kind,
+              case .varRef(let innerName) = inner.kind else { XCTFail(); return }
+        XCTAssertEqual(name, "V.$add")
+        XCTAssertEqual(innerName, "V.$neg")
+        XCTAssertEqual(e.type, .named("V", .struct_))
+    }
+
+    // An untyped literal takes the type of the one parameter it fits; several, with the default among them, prefer it.
+    func testOperatorLiteralTakesItsParameterType() {
+        let r = sema("""
+        struct V {
+            let x: Int
+            static fun *(lhs: V, rhs: UInt8) -> V { return lhs }
+        }
+        fun f(v: V) -> V { return v * 3 }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        guard case .funcDecl(let f)? = r.module.decls.first(where: { if case .funcDecl(let fn) = $0 { return fn.name == "f" }; return false }),
+              case .ret(let e?) = f.body[0].kind,
+              case .call(_, let args, _) = e.kind else { XCTFail(); return }
+        XCTAssertEqual(args[1].value.type, .uint8)
+    }
+
+    func testOperatorResolutionDiagnostics() {
+        let v = "struct V {\n    let x: Int\n    static fun +(lhs: V, rhs: V) -> V { return lhs }\n    static fun ==(lhs: V, rhs: V) -> Bool { return true }\n}\n"
+        let cases: [(String, String)] = [
+            (v + "fun f(a: V) -> V { return a * a }", "'V' has no operator function '*'"),
+            (v + "fun f(a: V) -> Bool { return a != a }", "'V' has no operator function '!='"),
+            (v + "fun f(a: V) -> V { return -a }", "'V' has no prefix operator function '-'"),
+            (v + "fun f(a: V) -> V { return a + 1 }", "no operator function '+' takes 'V' and 'Int'; declared: (V, V)"),
+            (v + "fun f(a: V) -> V { return 1 + a }", "no operator function '+' takes 'Int' and 'V'; declared: (V, V)"),
+            (v + "struct W {\n    let y: Int\n}\nfun f(a: V, b: W) -> V { return a * b }", "neither 'V' nor 'W' has an operator function '*'"),
+            ("struct A {\n    static fun +(lhs: A, rhs: B) -> A { return lhs }\n}\nstruct B {\n    static fun +(lhs: A, rhs: B) -> A { return lhs }\n}\nfun f(a: A, b: B) -> A { return a + b }",
+             "operator '+' on 'A' and 'B' matches a function in each of 'A' and 'B'"),
+            ("struct V {\n    static fun *(lhs: V, rhs: UInt8) -> V { return lhs }\n    static fun *(lhs: V, rhs: UInt64) -> V { return lhs }\n}\nfun f(v: V) -> V { return v * 3 }",
+             "the literal in this '*' fits several of its functions: 'UInt64', 'UInt8'; give it a type"),
+        ]
+        for (source, message) in cases {
+            let r = sema(source)
+            XCTAssertEqual(r.diagnostics.diagnostics.map(\.message), [message], source)
+        }
+    }
+
+    // A type's own `+=` takes a method name and the statement calls it; without one, `+=` is the rewrite through `+`.
+    func testCompoundAssignmentCallsOrRewrites() {
+        let r = sema("""
+        struct V {
+            var x: Int
+            static fun +(lhs: V, rhs: V) -> V { return V(x: lhs.x + rhs.x) }
+            fun -=(rhs: V) { x = x - rhs.x }
+        }
+        fun f(a: V) -> V {
+            var v = a
+            v += a
+            v -= a
+            return v
+        }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        guard case .structDecl(let v)? = r.module.decls.first(where: { if case .structDecl(let d) = $0 { return d.name == "V" }; return false }),
+              case .funcDecl(let f)? = r.module.decls.first(where: { if case .funcDecl(let fn) = $0 { return fn.name == "f" }; return false })
+        else { XCTFail(); return }
+        XCTAssertEqual(v.methods.map(\.name), ["$subAssign"])
+        guard case .assign(_, let sum) = f.body[1].kind, case .call(let callee, _, _) = sum.kind,
+              case .varRef("V.$add") = callee.kind else { XCTFail("`+=` is the rewrite"); return }
+        guard case .ifStmt(_, let block, _) = f.body[2].kind, block.count == 2,
+              case .exprStmt(let call) = block[1].kind, case .methodCall(_, "$subAssign", _, _) = call.kind
+        else { XCTFail("`-=` calls the operator function"); return }
+    }
+
+    func testWrappingArithmeticDiagnostics() {
+        let cases: [(String, String)] = [
+            ("fun f(d: Double) {\n    let x = d &+ 1\n}", "wrapping arithmetic requires Int, UInt8, or UInt64, got 'Double'"),
+            ("fun f(a: Int, b: UInt8) -> Int { return a &* b }", "'&*' operands must match: 'Int' and 'UInt8' (no implicit conversion)"),
+            ("fun f(b: UInt8) -> UInt8 { return -b }", "unary '-' requires Int or Double, got 'UInt8' (an unsigned value has no negation; '0 &- x' wraps)"),
+        ]
+        for (source, message) in cases {
+            XCTAssertEqual(sema(source).diagnostics.diagnostics.map(\.message), [message], source)
+        }
+    }
+
+    // A conformer inherits the static defaults it does not define, as free functions it then calls by operator; a
+    // requirement filled by a type's second operator function of its operator names that function.
+    func testStaticOperatorDefaultsAndWitnesses() {
+        let r = sema("""
+        interface Eq {
+            static fun ==(lhs: Self, rhs: Self) -> Bool
+            static fun !=(lhs: Self, rhs: Self) -> Bool { return !(lhs == rhs) }
+        }
+        struct V: Eq {
+            let x: Int
+            static fun ==(lhs: V, rhs: Int) -> Bool { return lhs.x == rhs }
+            static fun ==(lhs: V, rhs: V) -> Bool { return lhs.x == rhs.x }
+        }
+        fun differ(a: V, b: V) -> Bool { return a != b }
+        fun same<T: Eq>(a: T, b: T) -> Bool { return a == b }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        let names = r.module.decls.compactMap { d -> String? in if case .funcDecl(let f) = d { return f.name }; return nil }
+        XCTAssertTrue(names.contains("V.$ne"), "\(names)")
+        XCTAssertEqual(r.module.staticWitnesses, ["V.$eq": "V.$eq$1"])
+        guard case .funcDecl(let differ)? = r.module.decls.first(where: { if case .funcDecl(let f) = $0 { return f.name == "differ" }; return false }),
+              case .ret(let e?) = differ.body[0].kind, case .call(let callee, _, _) = e.kind, case .varRef("V.$ne") = callee.kind
+        else { XCTFail("`a != b` calls the inherited default"); return }
+        guard case .funcDecl(let same)? = r.module.decls.first(where: { if case .funcDecl(let f) = $0 { return f.name == "same" }; return false }),
+              case .ret(let g?) = same.body[0].kind, case .staticCall(.typeParam("T"), "$eq", _) = g.kind
+        else { XCTFail("`==` on `T` dispatches through the bound"); return }
+    }
+
+    // Only the standard library declares a scalar or names a `Builtin` machine type.
+    func testScalarDeclarationsAreTheStandardLibrary() {
+        XCTAssertEqual(sema("struct Int {\n    let x: Int\n}").diagnostics.diagnostics.map(\.message),
+                       ["'Int' is a builtin type; a struct cannot take its name"])
+        XCTAssertEqual(sema("struct W {\n    let x: Builtin.Int64\n}").diagnostics.diagnostics.map(\.message),
+                       ["'Builtin.Int64' is a machine type under a scalar; only the standard library names one"])
+    }
+
+    func testCompoundAssignmentDiagnostics() {
+        let cases: [(String, String)] = [
+            ("struct V {\n    static fun +=(lhs: V, rhs: V) { }\n}",
+             "operator function '+=' must not be 'static': it assigns to its left operand, 'self'"),
+            ("struct V {\n    fun +=(a: V, b: V) { }\n}",
+             "operator function '+=' takes one parameter, its right operand, not 2"),
+            ("struct V {\n    fun +=(rhs: V) -> V { return rhs }\n}",
+             "operator function '+=' returns nothing, not 'V': it assigns to 'self'"),
+            ("struct V {\n    fun +=(rhs: Int) { }\n    fun +=(n: Int) { }\n}",
+             "operator function '+=' with parameter 'Int' is already declared on 'V'"),
+            ("fun f() {\n    let x = 1\n    x += 1\n}", "cannot assign to 'x' ('let' constant)"),
+            ("fun f(ys: Array<Int>) {\n    var xs = [1.5]\n    xs += ys\n}",
+             "'+=' on 'Array<Double>' appends the elements of another 'Array<Double>', not of 'Array<Int>'"),
+        ]
+        for (source, message) in cases {
+            let r = sema(source)
+            XCTAssertEqual(r.diagnostics.diagnostics.map(\.message), [message], source)
+        }
+    }
+
+    // A generic type's operator function takes the type with its parameters.
+    func testGenericTypeOperatorFunction() {
+        let r = sema("""
+        struct Pair<T> {
+            let a: T
+            static fun ==(lhs: Pair<T>, rhs: Pair<T>) -> Bool { return true }
+        }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+    }
+
+    // A `static fun` in an extension is called on the type, as one in the type's body is.
+    func testExtensionStaticMethod() {
+        let r = sema("""
+        struct P {
+            var x: Int
+        }
+        extension P {
+            static fun origin() -> P { return P(x: 0) }
+        }
+        fun main() -> Int { return P.origin().x }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+    }
+
     func testStaticMethodBodyCannotUseSelf() {
         let r = sema("""
         struct P {
@@ -284,7 +519,7 @@ final class SemaTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let f) = r.module.decls[1],
               case .ret(let e?) = f.body[0].kind,
-              case .methodCall(let recv, let method, let args) = e.kind else { XCTFail(); return }
+              case .methodCall(let recv, let method, let args, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(method, "sum")
         XCTAssertEqual(args.count, 0)
         XCTAssertEqual(e.type, .int)
@@ -524,7 +759,7 @@ final class SemaTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let f) = r.module.decls[1],
               case .ret(let e?) = f.body[0].kind,
-              case .methodCall(_, let method, let args) = e.kind else { XCTFail(); return }
+              case .methodCall(_, let method, let args, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(method, "area.get")
         XCTAssertEqual(args.count, 0)
         XCTAssertEqual(e.type, .int)
@@ -547,7 +782,7 @@ final class SemaTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let f) = r.module.decls[1],
               case .exprStmt(let e) = f.body[1].kind,
-              case .methodCall(_, let method, let args) = e.kind else { XCTFail(); return }
+              case .methodCall(_, let method, let args, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(method, "scale.set")
         XCTAssertEqual(args.count, 1)
     }
@@ -602,7 +837,7 @@ final class SemaTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let f) = r.module.decls[1],
               case .ret(let e?) = f.body[0].kind,
-              case .methodCall(_, let method, _) = e.kind else { XCTFail(); return }
+              case .methodCall(_, let method, _, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(method, "area.get")
         XCTAssertEqual(e.type, .int)
     }
@@ -789,7 +1024,7 @@ final class SemaTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let fn) = r.module.decls[0],
               case .ret(let e?) = fn.body[0].kind,
-              case .methodCall(let recv, let m, _) = e.kind else { XCTFail(); return }
+              case .methodCall(let recv, let m, _, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(m, "draw")
         XCTAssertEqual(recv.type, .existential("Drawable"))
     }
@@ -846,7 +1081,7 @@ final class SemaTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let fn) = r.module.decls[0],
               case .ret(let e?) = fn.body[0].kind,
-              case .methodCall(let recv, let m, _) = e.kind else { XCTFail(); return }
+              case .methodCall(let recv, let m, _, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(m, "name.get")
         XCTAssertEqual(recv.type, .existential("Drawable"))
     }
@@ -1672,15 +1907,71 @@ final class SemaTests: XCTestCase {
         XCTAssertFalse(f.generics.isEmpty)   // a generic template mono specializes per instantiation
     }
 
-    func testGenericStaticMethodNeedsExplicitTypeArgs() {
+    // A generic type's static method infers the type's arguments as a generic function does: from the value
+    // arguments, then the expected type; with neither, it cannot.
+    func testGenericStaticMethodInfersTypeArgs() {
         let r = sema("""
         struct Box<T> {
             var value: T
             static fun make(v: T) -> Box<T> { return Box<T>(value: v) }
         }
-        fun main() -> Int { let b = Box.make(v: 3) return 0 }
+        struct Holder<T> {
+            let n: Int
+            static fun empty() -> Holder<T> { return Holder<T>(n: 0) }
+        }
+        fun main() -> Int {
+            let b = Box.make(v: 3)
+            let z: Holder<Double> = Holder.empty()
+            return b.value
+        }
         """)
-        XCTAssertTrue(r.diagnostics.render().contains("needs explicit type arguments"), r.diagnostics.render())
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        guard case .funcDecl(let main)? = r.module.decls.first(where: { if case .funcDecl(let f) = $0 { return f.name == "main" }; return false }),
+              case .letBinding(_, _, let b) = main.body[0].kind, case .call(_, _, let bArgs) = b.kind,
+              case .letBinding(_, _, let z) = main.body[1].kind, case .call(_, _, let zArgs) = z.kind else { XCTFail(); return }
+        XCTAssertEqual(bArgs, [.int])
+        XCTAssertEqual(b.type, .generic(base: "Box", args: [.int]))
+        XCTAssertEqual(zArgs, [.double])
+        let bad = sema("""
+        struct Holder<T> {
+            let n: Int
+            static fun empty() -> Holder<T> { return Holder<T>(n: 0) }
+        }
+        fun main() -> Int { let z = Holder.empty() return 0 }
+        """)
+        XCTAssertTrue(bad.diagnostics.render().contains("cannot infer type parameter 'T' of 'Holder.empty'"), bad.diagnostics.render())
+    }
+
+    // A method's own type parameters: in scope for its signature and body, inferred at its calls and carried on them;
+    // one named like its type's is an error, as is a call that pins none of them.
+    func testMethodOwnGenerics() {
+        let r = sema("""
+        struct Logger {
+            let n: Int
+            fun echo<U>(item: U) -> U { return item }
+        }
+        struct Box<T> {
+            let value: T
+            fun pair<U>(other: U) -> U { return other }
+        }
+        fun main() -> Int {
+            let l = Logger(n: 1)
+            let b = Box<Int>(value: 2)
+            let s = b.pair(other: "x")
+            return l.echo(item: 3)
+        }
+        """)
+        XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
+        guard case .funcDecl(let main)? = r.module.decls.first(where: { if case .funcDecl(let f) = $0 { return f.name == "main" }; return false }),
+              case .letBinding(_, _, let pair) = main.body[2].kind, case .methodCall(_, "pair", _, let pairArgs) = pair.kind,
+              case .ret(let echo?) = main.body[3].kind, case .methodCall(_, "echo", _, let echoArgs) = echo.kind
+        else { XCTFail(); return }
+        XCTAssertEqual(pairArgs.map(\.description), ["String"])
+        XCTAssertEqual(echoArgs, [.int])
+        let shadow = sema("struct Box<T> {\n    let v: T\n    fun f<T>(x: T) -> T { return x }\n}")
+        XCTAssertEqual(shadow.diagnostics.diagnostics.map(\.message), ["type parameter 'T' of 'f' shadows its type's 'T'; give it another name"])
+        let uninferred = sema("struct L {\n    let n: Int\n    fun make<U>() -> Int { return 0 }\n}\nfun g(l: L) -> Int { return l.make() }")
+        XCTAssertTrue(uninferred.diagnostics.render().contains("cannot infer type parameter 'U' of 'make'"), uninferred.diagnostics.render())
     }
 
     func testGenericBindingTypeMismatchRejected() {
@@ -1985,6 +2276,45 @@ final class SemaTests: XCTestCase {
         }
         """)
         XCTAssertFalse(r.diagnostics.hasErrors, r.diagnostics.render())
+    }
+
+    // An array is shareable when its elements are, also as a field of a generic type (`Wrap<Int>`'s `Array<T>`) and
+    // inside a `shared T` (`Array<T>`).
+    func testSharedBoundAcceptsArrayOfShareable() {
+        let r = sema("""
+        struct Wrap<T> {
+            let xs: Array<T>
+        }
+        fun onTask<shared T>(x: T) -> T {
+            return x
+        }
+        fun forward<shared T>(xs: Array<T>) -> Array<T> {
+            return onTask(xs)
+        }
+        fun main() {
+            let a = onTask([1, 2])
+            let b = onTask([[1], [2]])
+            let w = onTask(Wrap<Int>(xs: [3]))
+            print(a.count + b.count + w.xs.count)
+        }
+        """)
+        XCTAssertFalse(r.diagnostics.hasErrors, r.diagnostics.render())
+    }
+
+    func testSharedBoundRejectsArrayOfMutableClass() {
+        let r = sema("""
+        class Counter {
+            var n: Int
+        }
+        fun onTask<shared T>(x: T) -> T {
+            return x
+        }
+        fun main() {
+            let xs = onTask([Counter(n: 0)])
+            print(xs.count)
+        }
+        """)
+        XCTAssertTrue(r.diagnostics.render().contains("type 'Array<Counter>' is not shareable"), r.diagnostics.render())
     }
 
     func testSharedParamForwardsToSharedBound() {

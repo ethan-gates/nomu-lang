@@ -1,0 +1,40 @@
+// Each line on stdin names a checked operation; its operands are made from the line, so nothing folds them. `+ - *`
+// trap on overflow (signed for `Int`, unsigned for `UInt8` and `UInt64`), negating `Int.min` too; `/` and `%` trap
+// on a zero divisor and on `Int.min / -1`.
+
+fun main() {
+    let op = readLine()
+    let n = op.count
+    let min = 0 - 9223372036854775807 - 1
+    print("start\n")
+    if op == "add" {
+        let a = 9223372036854775800 + n
+        print(a + 10)
+    } else if op == "sub" {
+        let a = 0 - 9223372036854775800 - n
+        print(a - 10)
+    } else if op == "mul" {
+        let a = 4611686018427387904 + n - 3
+        print(a * 2)
+    } else if op == "neg" {
+        let a = min + n - 3
+        print(-a)
+    } else if op == "div0" {
+        print(100 / (n - 4))
+    } else if op == "rem0" {
+        print(100 % (n - 4))
+    } else if op == "divmin" {
+        print(min / (5 - n))
+    } else if op == "remmin" {
+        print(min % (5 - n))
+    } else if op == "u8" {
+        let b: UInt8 = 250
+        print(b + n.uint8 * 3)
+    } else if op == "u64" {
+        let z: UInt64 = 0
+        print(z - n.uint64)
+    } else {
+        print("unknown\n")
+    }
+    print("not reached\n")
+}

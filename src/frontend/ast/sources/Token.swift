@@ -35,7 +35,10 @@ public enum TokenKind: Hashable {
 
     // Operators
     case eq                   // =
-    case plusEq               // +=
+    case plusEq, minusEq, starEq, slashEq, percentEq   // += -= *= /= %=
+    case ampEq, pipeEq, caretEq                         // &= |= ^= (`<<=` and `>>=` are recombined in the parser)
+    case ampPlus, ampMinus, ampStar                     // &+ &- &* — wrapping arithmetic (`&<<` `&>>` are recombined)
+    case ampPlusEq, ampMinusEq, ampStarEq               // &+= &-= &*=
     case plus, minus, star, slash, percent
     case eqEq, bangEq
     case lt, gt, ltEq, gtEq

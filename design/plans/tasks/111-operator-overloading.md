@@ -1,7 +1,8 @@
 # Operator overloading for user types
 
 **Avenue:** Usability · **Type/Lifecycle:** `language-feature · needs-design` · **Size:** M ·
-**Status:** needs-design · **Source:** deferred.md (2026-08-18 surface batch)
+**Status:** superseded by [274](274-operators-as-functions.md), operators as functions: fork 1 is its design, and
+fork 2 stays closed there · **Source:** deferred.md (2026-08-18 surface batch)
 
 Two forks, decided separately:
 

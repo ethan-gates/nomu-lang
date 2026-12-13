@@ -14,8 +14,12 @@ The numeric-type contract — a high-stakes decision pulled out of the [stdlib t
 
 ## Current state
 
-Arithmetic is raw wrapping today (no panics), decided 2026-08-20 for the operator surface. Whether
-that becomes the permanent policy or shifts to trap-in-debug is the open contract.
+Overflow is built ([274](274-operators-as-functions.md).5.2): on the integers `+ - *` trap on overflow in every
+build, `/` and `%` on a zero divisor and on `Int.min / -1`, and `<<` `>>` are smart shifts; `&+ &- &* &<< &>>` wrap
+or mask. Left here: the wider integer family (`UInt16`, `UInt32`, the signed widths), `Float`, and conversions.
+Each new scalar is declared in the prelude as the existing ones are ([274](274-operators-as-functions.md).6): a struct
+whose one field is its `Builtin` machine type (`Builtin.UInt16`), with its comparison operator functions and
+conformance.
 
 ## Why consequential
 

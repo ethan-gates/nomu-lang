@@ -1,0 +1,108 @@
+// Compound assignment: each operator's compound form on scalars, fields, elements and computed properties; the
+// target's index evaluated once; a type's own compound operator changing its target in place, and the rewrite
+// through its binary operator where it has none; `Array`'s `+=` appending in place.
+
+struct Vec {
+    var x: Int
+    var y: Int
+
+    static fun +(lhs: Vec, rhs: Vec) -> Vec {
+        return Vec(x: lhs.x + rhs.x, y: lhs.y + rhs.y)
+    }
+
+    static fun *(lhs: Vec, rhs: Int) -> Vec {
+        return Vec(x: lhs.x * rhs, y: lhs.y * rhs)
+    }
+
+    // `-=` in place; `+=` and `*=` are the rewrite through `+` and `*`.
+    fun -=(rhs: Vec) {
+        x = x - rhs.x
+        y = y - rhs.y
+    }
+}
+
+class Tally {
+    var total: Int
+    var items: Array<Int>
+
+    fun +=(n: Int) {
+        total = total + n
+        items.append(n)
+    }
+}
+
+struct Box {
+    var inner: Int
+    var doubled: Int {
+        get { inner * 2 }
+        set(v) { inner = v / 2 }
+    }
+}
+
+fun next(c: Tally) -> Int {
+    c.total = c.total + 100
+    return 1
+}
+
+fun say(n: Int) {
+    print(n)
+    print("\n")
+}
+
+fun main() {
+    var i = 10
+    i += 5
+    i -= 3
+    i *= 4
+    i /= 6
+    i %= 5
+    say(i)                          // 3
+    var b = 12
+    b &= 10
+    b |= 1
+    b ^= 3
+    b <<= 2
+    b >>= 1
+    say(b)                          // 20
+    var d = 1.5
+    d += 2.0
+    d *= 2.0
+    print(d)                        // 7.0
+
+    var v = Vec(x: 1, y: 2)
+    v += Vec(x: 10, y: 20)
+    v *= 3
+    v -= Vec(x: 3, y: 6)
+    say(v.x)                        // 30
+    say(v.y)                        // 60
+    v.x += 5
+    say(v.x)                        // 35
+
+    var xs = [1, 2, 3]
+    let t = Tally(total: 0, items: [])
+    xs[next(t)] += 40
+    say(xs[1])                      // 42
+    say(t.total)                    // 100, `next` ran once
+    t += 7
+    t += 8
+    say(t.total)                    // 115
+    say(t.items.count)              // 2
+
+    var bx = Box(inner: 4)
+    bx.doubled += 10
+    say(bx.inner)                   // 9
+
+    var ys = [4, 5]
+    xs += ys
+    xs += [6]
+    say(xs.count)                   // 6
+    say(xs[5])                      // 6
+    ys += ys
+    say(ys.count)                   // 4
+    say(ys[3])                      // 5
+    var vs = [Vec(x: 1, y: 1)]
+    vs[0] -= Vec(x: 1, y: 0)
+    vs[0] += Vec(x: 5, y: 5)
+    say(vs[0].x)                    // 5
+    say(vs[0].y)                    // 6
+}

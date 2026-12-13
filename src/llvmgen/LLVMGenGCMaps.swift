@@ -8,6 +8,14 @@ import ssair
 // M6 GC pointer-map machinery (moved into the shared emitter, ssair.md): assign a type-id +
 // managed-field offset map to each heap type (class/actor/closure/`any`-box/array-buffer/mailbox),
 // stamp it into an object header, and emit the flat runtime tables at module finalization.
+
+// A buffer's copy-on-write bits in its header word (`collect.nomu` has the whole layout): shared (a second holder
+// may exist), lent (a call reads the buffer from a place other code can reach) and exclusive (a mutation that runs
+// code the compiler cannot see is writing it).
+let bufferSharedBit: UInt64 = 1 << 37
+let bufferLentBit: UInt64 = 1 << 38
+let bufferExclusiveBit: UInt64 = 1 << 39
+
 extension LLVMGen {
     // Register a fixed-size object's pointer map (managed-field byte offsets) + total byte size; the
     // returned type-id indexes `typeMaps`/`typeSizes`/`typeKinds`/`typeStrides`.
@@ -146,20 +154,31 @@ extension LLVMGen {
         return id
     }
 
-    // The shared type-id for every Array handle `{ header, len, bufptr }` (bufptr at byte 16).
-    func arrayHandleTypeId() -> UInt64 {
-        if let id = arrayHandleMapId { return id }
-        let id = registerMap([16], sizeBytes: 24, symbol: Mangle.descriptor("arrayhandle", home: homeModule), foldable: true)
-        arrayHandleMapId = id
-        return id
-    }
-
-    // An `Array`'s element buffer is a `ManagedBuffer<EmptyHeader, Element>`: its descriptor, and where its
-    // elements begin (16, past the type-id and capacity words).
+    // An `Array` is one managed pointer to its buffer, a `ManagedBuffer<Int, Element>` whose header field is the
+    // count: `{ header, cap, count, elements }`. Its descriptor, where the count sits (16), and where the elements
+    // begin (24).
     func arrayBufTypeId(_ elem: Type) -> UInt64 {
-        managedBufferTypeId(header: .named("EmptyHeader", .struct_), element: elem)
+        managedBufferTypeId(header: .int, element: elem)
     }
-    var arrayElementStart: Int { managedBufferElementStart(header: .named("EmptyHeader", .struct_)) }
+    var arrayCountOffset: Int { 16 }
+    var arrayElementStart: Int { managedBufferElementStart(header: .int) }
+
+    // The buffer every empty `Array` points at: `{ header, cap 0, count 0 }`. Its header carries the shared bit, so
+    // the first mutation copies it and the program never writes it. One per module, folded at link. The collector
+    // marks it as it does any object outside the heap, so it is writable. Any buffer descriptor sizes it, since it
+    // has no elements.
+    func emptyArrayBuffer() -> LLVMValueRef {
+        if let ref = emptyArrayBufferRef { return ref }
+        let g = LLVMAddGlobal(mod, LLVMArrayType2(i64, 3), "__nomu_empty_array")!
+        let header = LLVMConstAdd(descOffsetHeader(arrayBufTypeId(.int)), LLVMConstInt(i64, bufferSharedBit, 0))!
+        var words: [LLVMValueRef?] = [header, LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, 0, 0)]
+        LLVMSetInitializer(g, words.withUnsafeMutableBufferPointer { LLVMConstArray2(i64, $0.baseAddress, 3) })
+        LLVMSetLinkage(g, LLVMLinkOnceODRLinkage)
+        LLVMSetAlignment(g, 8)
+        let ref = LLVMConstAddrSpaceCast(g, p1)!
+        emptyArrayBufferRef = ref
+        return ref
+    }
 
     // The managed-buffer type-id for `ManagedBuffer<Header, Element>` (task 180): a kind-1 buffer whose
     // header is `Header` (byte size + managed map) and whose elements are `Element` (stride + managed map).

@@ -22,6 +22,163 @@ public enum Result<T, E> {
     case err(error: E)
 }
 
+// Values compared for equality: `==`, and `!=` derived from it. A conforming type defines `==`, and may define `!=`
+// where it has a faster form.
+public interface Equatable {
+    static fun ==(lhs: Self, rhs: Self) -> Bool
+
+    static fun !=(lhs: Self, rhs: Self) -> Bool {
+        return !(lhs == rhs)
+    }
+}
+
+// Values in a total order: `<`, and `>`, `<=`, `>=` derived from it. A conforming type defines `==` and `<`, and
+// may define the others where it has a faster or more exact form (`Double`'s `<=`, which a NaN makes false).
+public interface Comparable: Equatable {
+    static fun <(lhs: Self, rhs: Self) -> Bool
+
+    static fun >(lhs: Self, rhs: Self) -> Bool {
+        return rhs < lhs
+    }
+
+    static fun <=(lhs: Self, rhs: Self) -> Bool {
+        return !(rhs < lhs)
+    }
+
+    static fun >=(lhs: Self, rhs: Self) -> Bool {
+        return !(lhs < rhs)
+    }
+}
+
+// The scalars. Each struct is the declaration of a builtin scalar: its one field the machine value the scalar is, so
+// it lays out nothing more, and its conformances are the scalar's. Its operator functions are the machine operations
+// (each body is the operator on two scalars, which compiles to the operation itself); generic code calls them through
+// a bound, and code on a known scalar uses the operation directly. `Double`'s `<=` and `>=` are its own: a NaN makes
+// them false, where `Comparable`'s derived ones would be true.
+public struct Int: Comparable {
+    let value: Builtin.Int64
+
+    static fun ==(lhs: Int, rhs: Int) -> Bool {
+        return lhs == rhs
+    }
+
+    static fun !=(lhs: Int, rhs: Int) -> Bool {
+        return lhs != rhs
+    }
+
+    static fun <(lhs: Int, rhs: Int) -> Bool {
+        return lhs < rhs
+    }
+
+    static fun >(lhs: Int, rhs: Int) -> Bool {
+        return lhs > rhs
+    }
+
+    static fun <=(lhs: Int, rhs: Int) -> Bool {
+        return lhs <= rhs
+    }
+
+    static fun >=(lhs: Int, rhs: Int) -> Bool {
+        return lhs >= rhs
+    }
+}
+
+public struct UInt8: Comparable {
+    let value: Builtin.UInt8
+
+    static fun ==(lhs: UInt8, rhs: UInt8) -> Bool {
+        return lhs == rhs
+    }
+
+    static fun !=(lhs: UInt8, rhs: UInt8) -> Bool {
+        return lhs != rhs
+    }
+
+    static fun <(lhs: UInt8, rhs: UInt8) -> Bool {
+        return lhs < rhs
+    }
+
+    static fun >(lhs: UInt8, rhs: UInt8) -> Bool {
+        return lhs > rhs
+    }
+
+    static fun <=(lhs: UInt8, rhs: UInt8) -> Bool {
+        return lhs <= rhs
+    }
+
+    static fun >=(lhs: UInt8, rhs: UInt8) -> Bool {
+        return lhs >= rhs
+    }
+}
+
+public struct UInt64: Comparable {
+    let value: Builtin.UInt64
+
+    static fun ==(lhs: UInt64, rhs: UInt64) -> Bool {
+        return lhs == rhs
+    }
+
+    static fun !=(lhs: UInt64, rhs: UInt64) -> Bool {
+        return lhs != rhs
+    }
+
+    static fun <(lhs: UInt64, rhs: UInt64) -> Bool {
+        return lhs < rhs
+    }
+
+    static fun >(lhs: UInt64, rhs: UInt64) -> Bool {
+        return lhs > rhs
+    }
+
+    static fun <=(lhs: UInt64, rhs: UInt64) -> Bool {
+        return lhs <= rhs
+    }
+
+    static fun >=(lhs: UInt64, rhs: UInt64) -> Bool {
+        return lhs >= rhs
+    }
+}
+
+public struct Double: Comparable {
+    let value: Builtin.Double
+
+    static fun ==(lhs: Double, rhs: Double) -> Bool {
+        return lhs == rhs
+    }
+
+    static fun !=(lhs: Double, rhs: Double) -> Bool {
+        return lhs != rhs
+    }
+
+    static fun <(lhs: Double, rhs: Double) -> Bool {
+        return lhs < rhs
+    }
+
+    static fun >(lhs: Double, rhs: Double) -> Bool {
+        return lhs > rhs
+    }
+
+    static fun <=(lhs: Double, rhs: Double) -> Bool {
+        return lhs <= rhs
+    }
+
+    static fun >=(lhs: Double, rhs: Double) -> Bool {
+        return lhs >= rhs
+    }
+}
+
+public struct Bool: Equatable {
+    let value: Builtin.Bool
+
+    static fun ==(lhs: Bool, rhs: Bool) -> Bool {
+        return lhs == rhs
+    }
+
+    static fun !=(lhs: Bool, rhs: Bool) -> Bool {
+        return lhs != rhs
+    }
+}
+
 // The Nomu `String` (task 121): a value-semantics UTF-8 string. Its one stored property is a `StringBase` —
 // the internal compiler-primitive carrying the 16-byte bit-stealing shaped value (`heap`/`immortal`/`small`;
 // task 121 Representation, 176 shape). A single-field wrapper is byte-identical to its field, so `String`
@@ -29,7 +186,7 @@ public enum Result<T, E> {
 // (the *single-field-wrapper-is-shaped* rule). The byte-layer surface (`count`, `isEmpty`, `eq`, `lt`,
 // `byte(at:)`, `concat`, literals, `print`) is compiler-recognized today and moves to Nomu methods over the
 // four `StringBase` ops as the layering is completed.
-public struct String {
+public struct String: Comparable {
     let base: StringBase
 
     // Byte count and emptiness (task 121.1.4) — Nomu computed properties over the `StringBase` `count` op.
@@ -45,7 +202,7 @@ public struct String {
         return self.base.bytePointer().compareBytes(with: other.base.bytePointer(), byteCount: n) == 0
     }
 
-    // Lexicographic byte ordering (`<` as a method until operators land): compare the shared prefix; on a tie
+    // Lexicographic byte ordering: compare the shared prefix; on a tie
     // the shorter string sorts first. One `compareBytes`, as in `eq`.
     fun lt(other: String) -> Bool {
         let an = self.base.count
@@ -55,6 +212,31 @@ public struct String {
         let c = self.base.bytePointer().compareBytes(with: other.base.bytePointer(), byteCount: n)
         if c != 0 { return c < 0 }
         return an < bn
+    }
+
+    // The comparisons, by bytes: `==` as `eq`, the orderings as `lt`.
+    static fun ==(lhs: String, rhs: String) -> Bool {
+        return lhs.eq(rhs)
+    }
+
+    static fun !=(lhs: String, rhs: String) -> Bool {
+        return !lhs.eq(rhs)
+    }
+
+    static fun <(lhs: String, rhs: String) -> Bool {
+        return lhs.lt(rhs)
+    }
+
+    static fun >(lhs: String, rhs: String) -> Bool {
+        return rhs.lt(lhs)
+    }
+
+    static fun <=(lhs: String, rhs: String) -> Bool {
+        return !rhs.lt(lhs)
+    }
+
+    static fun >=(lhs: String, rhs: String) -> Bool {
+        return !lhs.lt(rhs)
     }
 
     // Byte at a UTF-8 offset. Unchecked today — the caller guarantees `at` is within `0..<count`,

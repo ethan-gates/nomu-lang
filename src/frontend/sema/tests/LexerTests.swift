@@ -145,4 +145,13 @@ final class LexerTests: XCTestCase {
         _ = lexer.tokenize()
         XCTAssertTrue(diags.hasErrors)
     }
+
+    // A literal past `Int`'s range is an error, not a crash.
+    func testIntegerLiteralTooLarge() {
+        let diags = DiagnosticSink()
+        var lexer = Lexer("let w = 18446744073709551615", diagnostics: diags)
+        _ = lexer.tokenize()
+        XCTAssertEqual(diags.diagnostics.map(\.message),
+                       ["integer literal '18446744073709551615' is too large: a literal is at most 9223372036854775807"])
+    }
 }

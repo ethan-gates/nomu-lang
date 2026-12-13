@@ -1,4 +1,4 @@
-// Arrays of `T` in compiled-once bodies: an array is passed as its handle; elements are sized from the dictionary,
+// Arrays of `T` in compiled-once bodies: an array is passed as its buffer pointer; elements are sized from the dictionary,
 // and a new element buffer takes its descriptor from the dictionary, for literals and for a growing `append`.
 package struct Pair<T> {
     let a: T
@@ -23,10 +23,12 @@ package fun repeated<T>(x: T, n: Int) -> Array<T> {
     return out
 }
 
-package fun swapEnds<T>(xs: Array<T>) {
-    let first = xs[0]
-    xs[0] = xs[xs.count - 1]
-    xs[xs.count - 1] = first
+package fun swapEnds<T>(xs: Array<T>) -> Array<T> {
+    var ys = xs
+    let first = ys[0]
+    ys[0] = ys[ys.count - 1]
+    ys[ys.count - 1] = first
+    return ys
 }
 
 package fun pairs<T>(xs: Array<T>) -> Array<Pair<T>> {
@@ -74,7 +76,7 @@ package fun total<T: Weighed>(xs: Array<T>) -> Int {
 
 // An array passed from one compiled-once body to another.
 package fun doubled<T>(xs: Array<T>) -> Array<T> {
-    let out = repeated(xs[0], 0)
+    var out = repeated(xs[0], 0)
     var i = 0
     while i < xs.count {
         out.append(xs[i])

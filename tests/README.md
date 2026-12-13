@@ -108,7 +108,8 @@ since no package may sit at a workspace root. Fields:
   without oversubscribing — e.g. an 8-carrier case is `8` (near-exclusive), a 4-carrier case `4`, a
   couple of which then overlap. The legacy `heavy: true` still works and maps to weight 8.
 - `compile: { "expect_error": "<substring>" }` — a negative case: the compile must fail with that
-  substring, and no run happens.
+  substring, and no run happens. `compile: { stderr_match: [...] }` counts over a successful compile's stderr
+  (its warnings), in the shape of `stderr_match`.
 - `tier` — `fast` (default) or `full`; a `full` case runs only under `--tier full`.
 - `full_iterations` — repetitions under `--tier full`, when more than `iterations`: a case repeated to catch
   a timing-dependent race runs `iterations` times in the fast tier and `full_iterations` in the full tier.
@@ -129,7 +130,8 @@ setting at the wrong stage, is an error. Compile settings select configs declare
   selects `no_inline` and the like, turning the pass off), `rt_prelude` (fixtures that call `rt*` directly),
   `runtime_tier` (fixtures that call the `Runtime` intrinsics without the runtime prelude),
   `gc_record` (the collector's recorder at `limited`; `collections` turns it on), `gc_immix` (the `immix`
-  collector plan: whole-heap collection only, no write barrier).
+  collector plan: whole-heap collection only, no write barrier), `lint_copies` (the copy lint's warnings,
+  `lint.copies`).
 - Run: `gc_stress_bytes` (a
   collection every N bytes a carrier allocates), `nursery_blocks` (a minor collection when the nursery
   fills N 32 KiB blocks), `mature_floor` (every collection major below this mature size), `stack_move`
@@ -141,7 +143,8 @@ setting at the wrong stage, is an error. Compile settings select configs declare
   `NOMU_STACK_STATS`),
   `stack_start` (a new fiber's stack size in bytes, `NOMU_STACK_START`), `stack_max` (the size past which
   a fiber's stack does not grow, `NOMU_STACK_MAX`), `preempt` (`0` turns off the monitor, `NOMU_PREEMPT`),
-  `defer_wake` (`0` makes every readying into the slot wake a carrier at once, `NOMU_DEFER_WAKE`).
+  `defer_wake` (`0` makes every readying into the slot wake a carrier at once, `NOMU_DEFER_WAKE`),
+  `copy_report` (the array copies by site, printed to stderr when the program ends, `NOMU_COPY_REPORT`).
 
 `--run-setting name=value` adds a run setting to every run of the selection, over each case's own: for
 example `--run-setting stack_move=1` runs the whole suite moving stacks. `--compile-setting name=value` adds a

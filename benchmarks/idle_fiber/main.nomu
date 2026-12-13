@@ -8,7 +8,7 @@ fun spin(work: Int, seed: Int) -> Int {
     var x = seed
     var i = 0
     while i < work {
-        x = x * 6364136223846793005 + 1442695040888963407
+        x = x &* 6364136223846793005 &+ 1442695040888963407
         i += 1
     }
     return x
@@ -20,7 +20,7 @@ fun node(depth: Int, seed: Int) -> Int {
     }
     let a = task node(depth: depth - 1, seed: seed * 2)
     let b = task node(depth: depth - 1, seed: seed * 2 + 1)
-    return a.join() + b.join()
+    return a.join() &+ b.join()
 }
 
 fun main() {
@@ -30,7 +30,7 @@ fun main() {
     var i = 0
     while i < 200 {
         sleep(2)
-        x = x + node(depth: 3, seed: i)
+        x = x &+ node(depth: 3, seed: i)
         i += 1
     }
     print("idle_fiber bursts 200 ns ")

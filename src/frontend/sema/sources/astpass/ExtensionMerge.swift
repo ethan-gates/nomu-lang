@@ -3,7 +3,10 @@ import support
 // Extension merge (M4.12) — folds plain extensions (`extension T { … }`) into the
 // member set of their target struct/enum/class before typechecking, so every
 // downstream pass sees one type with all its methods and needs no extension-awareness
-// (design: m4.12-spec.md; interfaces.md §1, the plain-extension form).
+// (design: m4.12-spec.md; interfaces.md §1, the plain-extension form). With a type's
+// members complete, its compound operator functions take their method names here
+// (`OperatorFunction.namingCompoundOperators`), and an interface's operator requirements
+// theirs (`namingOperatorRequirements`).
 //
 // This is the only genuinely new machinery M4.12 adds — the decl-to-type member
 // merge that M5 Phase A's conformance extensions will reuse. Conformance extensions
@@ -54,15 +57,20 @@ private struct ExtensionMerger {
         for decl in program.decls {
             switch decl {
             case .structDecl(let s):
-                let methods = merged(s.methods, into: s.name)
+                let methods = OperatorFunction.namingCompoundOperators(merged(s.methods, into: s.name))
                 out.append(.structDecl(StructDecl(name: s.name, generics: s.generics, fields: s.fields, properties: mergedProperties(s.properties, into: s.name), methods: methods, conformances: s.conformances + extConformances(s.name), visibility: s.visibility, span: s.span)))
             case .enumDecl(let e):
-                let methods = merged(e.methods, into: e.name)
+                let methods = OperatorFunction.namingCompoundOperators(merged(e.methods, into: e.name))
                 out.append(.enumDecl(EnumDecl(name: e.name, generics: e.generics, cases: e.cases, properties: mergedProperties(e.properties, into: e.name), methods: methods, conformances: e.conformances + extConformances(e.name), visibility: e.visibility, span: e.span)))
             case .classDecl(let c):
-                let methods = merged(c.methods, into: c.name)
+                let methods = OperatorFunction.namingCompoundOperators(merged(c.methods, into: c.name))
                 out.append(.classDecl(ClassDecl(name: c.name, generics: c.generics, fields: c.fields, properties: mergedProperties(c.properties, into: c.name), methods: methods, conformances: c.conformances + extConformances(c.name), visibility: c.visibility, span: c.span)))
-            case .actorDecl, .interfaceDecl, .funcDecl, .globalDecl:
+            case .interfaceDecl(let i):
+                out.append(.interfaceDecl(InterfaceDecl(name: i.name, refines: i.refines,
+                                                        methods: OperatorFunction.namingOperatorRequirements(i.methods),
+                                                        properties: i.properties, visibility: i.visibility, span: i.span,
+                                                        origin: i.origin)))
+            case .actorDecl, .funcDecl, .globalDecl:
                 out.append(decl)
             case .extensionDecl:
                 break   // folded into its target above, or reported invalid

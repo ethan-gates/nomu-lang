@@ -1,0 +1,63 @@
+// Generic code over `Comparable` (task 274): `std/math`'s `max` and `min` and an imported insertion sort, on each
+// scalar, on `String`, and on a type of this module; compiled once in debug, specialized in release.
+
+import std/math
+import pkg/sorting
+
+struct Money: Comparable {
+    let cents: Int
+
+    static fun ==(lhs: Money, rhs: Money) -> Bool {
+        return lhs.cents == rhs.cents
+    }
+
+    static fun <(lhs: Money, rhs: Money) -> Bool {
+        return lhs.cents < rhs.cents
+    }
+}
+
+fun showInts(xs: Array<Int>) {
+    var i = 0
+    while i < xs.count {
+        print(xs[i])
+        print(" ")
+        i += 1
+    }
+    print("\n")
+}
+
+fun main() {
+    print(max(3, 9))
+    print(" ")
+    print(min(3, 9))
+    print(" ")
+    print(max(2.5, -1.0))
+    print(max("kiwi", "fig"))
+    print(" ")
+    print(min(Money(cents: 5), Money(cents: 2)).cents)
+    print("\n")
+    let a: UInt8 = 200
+    let b: UInt8 = 17
+    print(min(a, b).int)
+    print("\n")
+
+    showInts(sorted([5, -2, 9, 0, 9, 3]))
+    let words = sorted(["pear", "apple", "fig", "banana"])
+    var i = 0
+    while i < words.count {
+        print(words[i])
+        print(" ")
+        i += 1
+    }
+    print("\n")
+    let prices = sorted([Money(cents: 300), Money(cents: 120), Money(cents: 250)])
+    print(prices[0].cents)
+    print(" ")
+    print(prices[2].cents)
+    print("\n")
+    let ds = sorted([3.5, -0.5, 2.0])
+    print(ds[0])
+    print(isSorted(ds))
+    print(isSorted([3, 1]))
+    print("\n")
+}

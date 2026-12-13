@@ -39,8 +39,9 @@ final class MethodTests: XCTestCase {
         has(out, "call m:Counter:get(")          // the call site, self prepended
     }
 
-    // A mutating struct method writes a self field; `self` is passed by address at the call site, and
-    // the self-field store into the (stack) slot carries no barrier.
+    // A mutating struct method writes a self field; `self` is passed by address at the call site, with the object
+    // holding it (the slot itself, for a local), and the self-field store is barriered on that object, which the
+    // egress skips for a store with no reference and for an object outside the heap.
     func testMutatingStructMethod() {
         let out = dump("""
         struct Point {
@@ -54,10 +55,13 @@ final class MethodTests: XCTestCase {
             return p.x
         }
         """)
-        has(out, "fun m:Point:bump(")
-        has(out, "call m:Point:bump(")
-        // The mutating method mutates its self slot with a plain store — no write barrier anywhere.
-        XCTAssertFalse(out.contains("writeBarrier"), "a struct self store must not barrier:\n\(out)")
+        has(out, "fun m:Point:bump(%0 : Point, %1 : RawPtr)")
+        has(out, "writeBarrier %1,")
+        // The local's slot is both the receiver's address and its object.
+        let call = out.split(separator: "\n").first { $0.contains("call m:Point:bump(") }.map(String.init) ?? ""
+        let args = call.drop { $0 != "(" }.dropFirst().prefix { $0 != ")" }.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        XCTAssertEqual(args.count, 2, "the call passes the address and the object:\n\(out)")
+        XCTAssertEqual(args.first, args.last, "a local is its own object:\n\(out)")
     }
 
     // An enum method that `switch`es over `self` and whose arms all return leaves no dead merge block.

@@ -17,14 +17,14 @@ fun main() {
     var bad = 0
     var i = 0
     while i < 3000 {
-        let t = three(heap("x"), heap("y"), heap("z"))
+        var t = three(heap("x"), heap("y"), heap("z"))
         if t.count != 3 || !t[2].eq(heap("z")) { bad = bad + 1 }
         let r = repeated(heap("r"), 9)
         if r.count != 9 || !r[8].eq(heap("r")) { bad = bad + 1 }
-        swapEnds(t)
+        t = swapEnds(t)
         if !t[0].eq(heap("z")) || !t[2].eq(heap("x")) { bad = bad + 1 }
-        let ns = three(1, 2, 3)
-        swapEnds(ns)
+        var ns = three(1, 2, 3)
+        ns = swapEnds(ns)
         if ns[0] != 3 || ns[1] != 2 { bad = bad + 1 }
         let ps = pairs(r)
         if ps.count != 4 || !ps[3].b.eq(heap("r")) { bad = bad + 1 }

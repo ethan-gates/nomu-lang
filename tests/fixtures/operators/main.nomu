@@ -1,0 +1,84 @@
+// Operators on user types call their operator functions: in this module and an imported one, on a struct, an enum, a
+// class and a generic struct, binary and prefix, with an untyped literal or a leading-dot case taking its type from
+// the other operand's functions, and the prelude's `String` comparisons. Compound assignment through an imported
+// type's binary operators, and through its own `+=`.
+
+import pkg/geom
+
+struct Money {
+    let cents: Int
+
+    static fun +(lhs: Money, rhs: Money) -> Money {
+        return Money(cents: lhs.cents + rhs.cents)
+    }
+
+    static fun <(lhs: Money, rhs: Money) -> Bool {
+        return lhs.cents < rhs.cents
+    }
+
+    static fun *(lhs: Money, rhs: Int) -> Money {
+        return Money(cents: lhs.cents * rhs)
+    }
+}
+
+fun show(v: Vec) {
+    print(v.x)
+    print(v.y)
+}
+
+fun say(b: Bool) {
+    print(b)
+    print("\n")
+}
+
+fun sayInt(n: Int) {
+    print(n)
+    print("\n")
+}
+
+fun main() {
+    let a = Vec(x: 1.0, y: 2.0)
+    let b = Vec(x: 3.0, y: 5.0)
+    show(a + b)                     // 4 7
+    show(b - a)                     // 2 3
+    show(-a)                        // -1 -2
+    show(a * 3.0)                   // 3 6
+    show(2.0 * b)                   // 6 10
+    show(a + b * 2.0)               // 7 12, precedence unchanged
+    show(a << 2)                    // 4 8, an Int literal for the Int parameter
+    show(Vec.scale(v: a, by: 0.5))
+    say(a == Vec(x: 1.0, y: 2.0))   // true
+    say(a < b)                      // true
+    if b < a {
+        print("wrong")
+    }
+
+    let one = Bit.one
+    say(~one == .zero)              // true, `.zero` takes its type from `Bit`'s `==`
+    say(.one == ~Bit.zero)          // true
+
+    let c = Counter(n: 40) + 2
+    sayInt(c.n)                     // 42
+
+    let p = Pair<Int>(a: 1, b: 2) + Pair<Int>(a: 3, b: 4)
+    sayInt(p.a)                     // 1
+    sayInt(p.b)                     // 4
+
+    let m = Money(cents: 250) + Money(cents: 100) * 3
+    sayInt(m.cents)                 // 550
+    say(Money(cents: 1) < m)        // true
+
+    say("apple" == "apple")         // true
+    say("apple" != "apple")         // false
+    say("apple" < "banana")         // true
+    say("b" >= "a")                 // true
+
+    var w = a
+    w += b                              // the rewrite through the imported `+`
+    w *= 2.0                            // and through `*(Vec, Double)`
+    show(w)                             // 8 14
+    var acc = Acc(sum: 1)
+    acc += 41                           // the imported type's own `+=`
+    sayInt(acc.sum)                     // 42
+    sayInt(1 + 2 * 3)               // 7, scalars as before
+}

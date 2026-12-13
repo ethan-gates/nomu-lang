@@ -82,13 +82,16 @@ enum NOIRGen {
             return NOIRStmt(kind: .fiberStart(call: c), span: span)
 
         case .assign(let lhs, let rhs, let span):
-            // Array subscript write `a[i] = x` — reference semantics (mutates the shared buffer, so a
-            // `let`-bound array is fine, like a class field). Lowered to a builtin call codegen handles.
+            // Array subscript write `a[i] = x`. An array is a value, so `a` must be a mutable place; the write
+            // lowers to a builtin call on that place, which stores the (possibly copied) buffer back into it.
             if case .index(let arr, let idxE, _) = lhs {
                 let a = checkExpr(&s, arr)
                 guard case .array(let elem) = a.type else {
                     if a.type != .error { s.diags.error("cannot subscript-assign a value of type '\(a.type)' — only 'Array<T>' supports '[ ] ='", at: span) }
                     return NOIRStmt(kind: .exprStmt(checkExpr(&s, rhs)), span: span)
+                }
+                if !isMutablePlace(s, a) {
+                    s.diags.error("cannot assign through a subscript of an immutable array — it must be a 'var', a 'var' field or an element of one", at: span)
                 }
                 let iIdx = checkExpr(&s, idxE, expected: .int)
                 if iIdx.type != .int && iIdx.type != .error {
@@ -142,7 +145,7 @@ enum NOIRGen {
                     // The setter mutates the value; on a value type it needs a mutable receiver.
                     if kind != .class_ {
                         s.methodCallSites.append(Sema.CallSite(callee: "\(tn).\(field).set",
-                                                        receiverMutable: isMutableReceiver(s, base), span: span))
+                                                        receiverMutable: isMutablePlace(s, b), span: span))
                     }
                     let call = NOIRExpr(type: .void, span: span,
                                       kind: .methodCall(receiver: b, method: "\(field).set", args: [value]))
@@ -158,7 +161,7 @@ enum NOIRGen {
                     let value = checkExpr(&s, rhs, expected: propType)
                     if s.kindOf(gbase) != .class_ {
                         s.methodCallSites.append(Sema.CallSite(callee: "\(gbase).\(field).set",
-                                                        receiverMutable: isMutableReceiver(s, base), span: span))
+                                                        receiverMutable: isMutablePlace(s, b), span: span))
                     }
                     let call = NOIRExpr(type: .void, span: span,
                                       kind: .methodCall(receiver: b, method: "\(field).set", args: [value]))
@@ -179,23 +182,8 @@ enum NOIRGen {
             checkAssignable(&s, value.type, to: target.type, role: "assign", at: span)
             return NOIRStmt(kind: .assign(target: target, value: value), span: span)
 
-        case .compoundAssign(let lhs, let rhs, let span):
-            if case .member(let base, let field, let mspan) = lhs {
-                let b = checkExpr(&s, base)
-                if case .named(let tn, _) = b.type, s.computedProps[tn]?[field] != nil {
-                    s.diags.error("compound assignment ('+=') to a computed property is not supported yet", at: span)
-                    return NOIRStmt(kind: .exprStmt(checkExpr(&s, rhs)), span: span)
-                }
-                let ftype = fieldType(&s, of: b.type, field: field, at: mspan)
-                let target = NOIRExpr(type: ftype, span: mspan, kind: .fieldAccess(base: b, field: field))
-                rejectLetFieldTarget(s, target)
-                // The `+=` operand takes the target's type as context, so a bare literal adopts it
-                // (`w += 1` on a UInt64 keeps the whole op UInt64) rather than defaulting to Int.
-                return NOIRStmt(kind: .compoundAssign(target: target, value: checkExpr(&s, rhs, expected: ftype)), span: span)
-            }
-            let target = checkExpr(&s, lhs)
-            rejectLetFieldTarget(s, target)
-            return NOIRStmt(kind: .compoundAssign(target: target, value: checkExpr(&s, rhs, expected: target.type)), span: span)
+        case .compoundAssign(let op, let lhs, let rhs, let span):
+            return CompoundAssignment.lower(&s, op, lhs, rhs, at: span)
 
         case .ret(let e, let span):
             // A `some I` return is not a coercion target — it yields the concrete value
@@ -335,7 +323,7 @@ enum NOIRGen {
             }
             let op = checkExpr(&s, arm.op)
             guard op.type != .error else { return block([]) }
-            guard case .methodCall(let recv, let method, let args) = op.kind,
+            guard case .methodCall(let recv, let method, let args, _) = op.kind,
                   case .generic(let base, let targs) = recv.type, base == channelName, targs.count == 1,
                   (method == "receive" && args.isEmpty) || (method == "send" && args.count == 1) else {
                 s.diags.error("a 'select' case is a channel's 'receive()' or 'send(_)', 'after(ms)' or 'readLine()'", at: arm.span)
@@ -430,7 +418,7 @@ enum NOIRGen {
         var crossing: [NOIRExpr] = []
         switch call.kind {
         case .call(_, let args, _):            crossing = args.map(\.value)
-        case .methodCall(let recv, _, let args): crossing = [recv] + args
+        case .methodCall(let recv, _, let args, _): crossing = [recv] + args
         case .staticCall(_, _, let args):      crossing = args
         default: break
         }
@@ -778,16 +766,13 @@ enum NOIRGen {
             return EnumConstruction.buildImplicitEnum(&s, name, [], expected: expected, at: span)
 
         case .binary(let op, let l, let r, let span):
-            // A value op (arithmetic / bitwise / shift) produces its operand type, so an expected
-            // type flows into both operands — `let b: UInt8 = 5 + 3` or `1 << 4` types its literals
-            // as UInt8. A comparison yields Bool, so its context does not describe the operands.
-            let operandExpected: Type? = TypeChecks.isComparisonOp(op) ? nil : expected
-            var lhs = checkExpr(&s, l, expected: operandExpected)
-            var rhs = checkExpr(&s, r, expected: operandExpected)
-            // A bare integer literal on one side of a UInt8 operation adopts the UInt8 type, so
-            // `b + 1`, `b << 2`, `b & 240` need no conversion (arithmetic still never converts a
-            // non-literal Int to UInt8).
-            (lhs, rhs) = TypeChecks.adoptUInt8Literal(op, lhs, rhs)
+            // `&&` and `||` are built in on Bool; every other operator is a call of an operator function when an
+            // operand is a user type, and the built-in rules on two scalars.
+            guard op == .and || op == .or else {
+                return OperatorCalls.checkBinary(&s, op, l, r, expected: expected, at: span)
+            }
+            let lhs = checkExpr(&s, l, expected: expected)
+            let rhs = checkExpr(&s, r, expected: expected)
             let type = TypeChecks.binaryResult(s, op, lhs, rhs, at: span)
             return NOIRExpr(type: type, span: span, kind: .binary(op, lhs, rhs))
 
@@ -960,9 +945,8 @@ enum NOIRGen {
             let ret = s.resolve(req.returnType, selfAs: selfT)
             return NOIRExpr(type: ret, span: span, kind: .staticCall(onType: selfT, method: name, args: irArgs))
         }
-        // Static method: `Type.method(args)` — a type-associated function with no receiver. For a
-        // non-generic user type (generic types reject members entirely, so no static free function is
-        // emitted for them); the call lowers to a direct call of `Type.method`. An imported type is
+        // Static method: `Type.method(args)` — a type-associated function with no receiver; the call
+        // lowers to a direct call of `Type.method`. An imported type is
         // written by its bare name here, so resolve it to its per-origin identity first (task 100.4.3.5.4)
         // — the call then targets `origin@Type.method`, the producer's static free-function symbol.
         if case .member(let base, let name, _) = callee,
@@ -970,20 +954,44 @@ enum NOIRGen {
            case let tn = s.importedTypeIdentity(rawTn, at: span),
            let k = s.kindOf(tn), let m = s.staticMethodDecl(tn, k, name) {
             // A generic type's static method: `Box<Int>.make(...)`. The signature substitutes the
-            // explicit type args, and they ride on the call so monomorphization specializes the
-            // static free function per instantiation (task 151). Inference of the args from the
-            // value arguments is not done yet — the args are required explicitly.
+            // type args, and they ride on the call so monomorphization specializes the static free
+            // function per instantiation (task 151). Without explicit args (`Box.make(v: 3)`) they are
+            // inferred as a generic function's are: from the value arguments, then the expected type.
             if let arity = s.genericArity(tn) {
-                guard let targs = explicit, targs.count == arity else {
-                    s.diags.error("static method '\(tn).\(name)' on a generic type needs explicit type arguments, e.g. '\(tn)<…>.\(name)(…)'", at: span)
+                guard let targs = explicit else {
+                    // The type's parameters and the method's own, all inferred.
+                    let gens = GenericInference.genericParamsOf(&s, tn) + m.generics
+                    let saved = s.genericScope, savedCheck = s.checksSharedArgs
+                    s.genericScope = Set(gens.map(\.name)); s.checksSharedArgs = false
+                    let sig = Sema.FnSig(params: m.params.map { s.resolve($0.type) }, ret: s.resolve(m.returnType), generics: gens)
+                    s.genericScope = saved; s.checksSharedArgs = savedCheck
+                    return GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)", sig, args,
+                                                            expected: expected, at: span)
+                }
+                guard targs.count == arity else {
+                    s.diags.error("generic type '\(rawTn)' expects \(arity) type argument(s), got \(targs.count)", at: span)
                     return NOIRExpr(type: .error, span: span, kind: .intLit(0))
                 }
                 let (paramTypes, ret) = GenericInference.genericMethodSig(&s, tn, targs, m)
+                if !m.generics.isEmpty {
+                    // The type's arguments written, the method's own inferred; the free function takes both.
+                    let sig = Sema.FnSig(params: paramTypes, ret: ret, generics: m.generics)
+                    let call = GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)", sig, args,
+                                                                expected: expected, at: span)
+                    guard case .call(let callee, let callArgs, let own) = call.kind else { return call }
+                    return NOIRExpr(type: call.type, span: span, kind: .call(callee: callee, args: callArgs, typeArgs: targs + own))
+                }
                 let irArgs = checkArgs(&s, args, expectedParams: paramTypes)
                 checkArgTypes(s, irArgs.map(\.value), against: paramTypes, at: span)
                 let calleeType = Type.function(params: paramTypes, ret: ret)
                 return NOIRExpr(type: ret, span: span,
                               kind: .call(callee: irVar("\(tn).\(name)", calleeType, span), args: irArgs, typeArgs: targs))
+            }
+            if !m.generics.isEmpty {
+                let (params, ret) = GenericInference.ownGenericSig(&s, m)
+                return GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)",
+                                                        Sema.FnSig(params: params, ret: ret, generics: m.generics), args,
+                                                        expected: expected, at: span)
             }
             let paramTypes = m.params.map { s.resolve($0.type) }
             let irArgs = checkArgs(&s, args, expectedParams: paramTypes)
@@ -1030,14 +1038,17 @@ enum NOIRGen {
         // Member call: base.member(args) — an actor send or an instance method.
         if case .member(let base, let name, _) = callee {
             let recv = checkExpr(&s, base)
-            // Array<T> builtin methods (M6 stdlib). `append(x)` grows the array; lowered to a builtin
-            // call codegen recognizes (element type from the receiver's `.array` type).
+            // Array<T> builtin methods (M6 stdlib). `append(x)` grows the array, so the receiver must be a mutable
+            // place; it lowers to a builtin call on that place (element type from the receiver's `.array` type).
             if case .array(let elem) = recv.type {
                 switch name {
                 case "append":
                     guard args.count == 1 else {
                         s.diags.error("Array.append expects 1 argument, got \(args.count)", at: span)
                         return NOIRExpr(type: .error, span: span, kind: .intLit(0))
+                    }
+                    if !isMutablePlace(s, recv) {
+                        s.diags.error("cannot append to an immutable array — it must be a 'var', a 'var' field or an element of one", at: span)
                     }
                     let ce = checkExpr(&s, args[0].value, expected: elem)
                     let value = coerce(&s, ce, to: elem)
@@ -1107,12 +1118,16 @@ enum NOIRGen {
                let gkind = s.kindOf(gbase),
                let method = s.methodDecl(gbase, gkind, name) {
                 let (paramTypes, ret) = GenericInference.genericMethodSig(&s, gbase, gargs, method)
-                let irArgs = args.map { checkExpr(&s, $0.value) }
-                checkArgTypes(s, irArgs, against: paramTypes, at: span)
                 if gkind != .class_ {
                     s.methodCallSites.append(Sema.CallSite(callee: "\(gbase).\(name)",
-                                                    receiverMutable: isMutableReceiver(s, base), span: span))
+                                                    receiverMutable: isMutablePlace(s, recv), span: span))
                 }
+                if !method.generics.isEmpty {
+                    return GenericInference.genericMethodCall(&s, recv, method, params: paramTypes, ret: ret, args,
+                                                              expected: expected, at: span)
+                }
+                let irArgs = args.map { checkExpr(&s, $0.value) }
+                checkArgTypes(s, irArgs, against: paramTypes, at: span)
                 return NOIRExpr(type: ret, span: span, kind: .methodCall(receiver: recv, method: name, args: irArgs))
             }
             // A default requirement an applied generic type inherits, synthesized on its template.
@@ -1139,14 +1154,19 @@ enum NOIRGen {
                 }
                 // Instance method on a struct/enum/class value.
                 if let method = s.methodDecl(typeName, kind, name) {
-                    let irArgs = args.map { checkExpr(&s, $0.value) }
-                    checkArgTypes(s, irArgs, against: method.params.map { s.resolve($0.type) }, at: span)
                     // Value types (struct/enum) get the mutating-receiver check; classes are
                     // reference types, so a mutating method is callable on any binding.
                     if kind != .class_ {
                         s.methodCallSites.append(Sema.CallSite(callee: "\(typeName).\(name)",
-                                                        receiverMutable: isMutableReceiver(s, base), span: span))
+                                                        receiverMutable: isMutablePlace(s, recv), span: span))
                     }
+                    if !method.generics.isEmpty {
+                        let (params, ret) = GenericInference.ownGenericSig(&s, method)
+                        return GenericInference.genericMethodCall(&s, recv, method, params: params, ret: ret, args,
+                                                                  expected: expected, at: span)
+                    }
+                    let irArgs = args.map { checkExpr(&s, $0.value) }
+                    checkArgTypes(s, irArgs, against: method.params.map { s.resolve($0.type) }, at: span)
                     return NOIRExpr(type: s.resolve(method.returnType), span: span,
                                   kind: .methodCall(receiver: recv, method: name, args: irArgs))
                 }
@@ -1375,15 +1395,29 @@ enum NOIRGen {
         NOIRExpr(type: type, span: span, kind: .varRef(name))
     }
 
-    // A mutable receiver for a mutating method call (M4.11, conservative first cut):
-    // a `var` local, or `self` (mutation through self makes the enclosing method
-    // mutating by inference, which keeps the check sound). Anything else — a `let`
-    // local, a parameter, a field access, a temporary — is immutable.
-    static func isMutableReceiver(_ s: borrowing Sema, _ base: Expr) -> Bool {
-        if case .ident(let name, _) = base {
-            return name == "self" || s.lookupMutable(name)
+    // Whether a mutation can write back into `e` (an array mutation, or a mutating method's receiver): a `var` local, a
+    // `var` field of `self` by its bare name, a `var` field of a class (through any binding) or of a mutable value, or
+    // an element of a mutable array. `self` counts: a value type's method that mutates through it is inferred
+    // mutating.
+    static func isMutablePlace(_ s: borrowing Sema, _ e: NOIRExpr) -> Bool {
+        switch e.kind {
+        case .varRef(let name):
+            return name == "self" || s.lookupMutablePlace(name)
+        case .fieldAccess(let base, let field):
+            let typeName: String
+            switch base.type {
+            case .named(let n, _), .generic(let n, _): typeName = n
+            default: return false
+            }
+            if let c = s.classes[typeName] { return c.fields.first { $0.name == field }?.isMutable ?? false }
+            if s.actors[typeName] != nil { return true }
+            guard let f = s.structs[typeName]?.fields.first(where: { $0.name == field }), f.isMutable else { return false }
+            return isMutablePlace(s, base)
+        case .index(let base, _):
+            return isMutablePlace(s, base)
+        default:
+            return false
         }
-        return false
     }
 
     // MARK: - Declarations
@@ -1396,6 +1430,7 @@ enum NOIRGen {
             methods += lowerAccessors(&s, sd.properties, selfType: .named(sd.name, .struct_), fields: fields)
             methods += InterfaceModel.lowerInheritedDefaults(&s, sd.name, selfType: .named(sd.name, .struct_), fields: fields)
             lowerStaticMethods(&s, sd.methods, typeName: sd.name)
+            InterfaceModel.lowerInheritedStaticDefaults(&s, sd.name, selfType: .named(sd.name, .struct_))
             return .structDecl(NOIRStruct(name: sd.name, fields: fields, methods: methods, span: sd.span))
         case .enumDecl(let e):
             let cases = e.cases.map { NOIREnumCase(name: $0.name, fields: $0.fields.map { lowerField(s, $0) }, span: $0.span) }
@@ -1403,6 +1438,7 @@ enum NOIRGen {
             methods += lowerAccessors(&s, e.properties, selfType: .named(e.name, .enum_), fields: [])
             methods += InterfaceModel.lowerInheritedDefaults(&s, e.name, selfType: .named(e.name, .enum_), fields: [])
             lowerStaticMethods(&s, e.methods, typeName: e.name)
+            InterfaceModel.lowerInheritedStaticDefaults(&s, e.name, selfType: .named(e.name, .enum_))
             return .enumDecl(NOIREnum(name: e.name, cases: cases, methods: methods, span: e.span))
         case .classDecl(let c):
             let fields = c.fields.map { lowerField(s, $0) }
@@ -1410,6 +1446,7 @@ enum NOIRGen {
             methods += lowerAccessors(&s, c.properties, selfType: .named(c.name, .class_), fields: fields)
             methods += InterfaceModel.lowerInheritedDefaults(&s, c.name, selfType: .named(c.name, .class_), fields: fields)
             lowerStaticMethods(&s, c.methods, typeName: c.name)
+            InterfaceModel.lowerInheritedStaticDefaults(&s, c.name, selfType: .named(c.name, .class_))
             return .classDecl(NOIRClass(name: c.name, fields: fields, methods: methods, span: c.span))
         case .actorDecl(let a):
             return .actorDecl(lowerActor(&s, a))
@@ -1607,6 +1644,7 @@ enum NOIRGen {
                         + lowerAccessors(&s, sd.properties, selfType: selfT, fields: fields)
                         + InterfaceModel.lowerInheritedDefaults(&s, sd.name, selfType: selfT, fields: fields)
             lowerStaticMethods(&s, sd.methods, typeName: sd.name, generics: irGenerics)
+            InterfaceModel.lowerInheritedStaticDefaults(&s, sd.name, selfType: selfT, generics: irGenerics)
             return .structDecl(NOIRStruct(name: sd.name, generics: irGenerics,
                                         fields: fields, methods: methods, span: sd.span))
         case .classDecl(let c):
@@ -1616,6 +1654,7 @@ enum NOIRGen {
                         + lowerAccessors(&s, c.properties, selfType: selfT, fields: fields)
                         + InterfaceModel.lowerInheritedDefaults(&s, c.name, selfType: selfT, fields: fields)
             lowerStaticMethods(&s, c.methods, typeName: c.name, generics: irGenerics)
+            InterfaceModel.lowerInheritedStaticDefaults(&s, c.name, selfType: selfT, generics: irGenerics)
             return .classDecl(NOIRClass(name: c.name, generics: irGenerics,
                                       fields: fields, methods: methods, span: c.span))
         case .enumDecl(let e):
@@ -1625,6 +1664,7 @@ enum NOIRGen {
                         + lowerAccessors(&s, e.properties, selfType: selfT, fields: [])
                         + InterfaceModel.lowerInheritedDefaults(&s, e.name, selfType: selfT, fields: [])
             lowerStaticMethods(&s, e.methods, typeName: e.name, generics: irGenerics)
+            InterfaceModel.lowerInheritedStaticDefaults(&s, e.name, selfType: selfT, generics: irGenerics)
             return .enumDecl(NOIREnum(name: e.name, generics: irGenerics, cases: cases, methods: methods, span: e.span))
         default: preconditionFailure("unreachable")
         }
@@ -1651,7 +1691,7 @@ enum NOIRGen {
                                 params: [NOIRParam], returnType: Type, _ block: Block) -> [NOIRStmt] {
         s.pushScope()
         if let selfType { s.declare("self", selfType) }
-        for f in fields { s.declare(f.name, f.type) }
+        for f in fields { s.declareField(f.name, f.type, isMutable: f.isMutable) }
         for p in params { s.declare(p.name, p.type) }
         let saved = s.currentReturnType; s.currentReturnType = returnType
         let body = lowerBlock(&s, block)
@@ -1669,23 +1709,49 @@ enum NOIRGen {
             }
         }()
         for m in methods where !m.isStatic {
+            let saved = (s.genericScope, s.genericBounds, s.sharedParams)
+            defer { (s.genericScope, s.genericBounds, s.sharedParams) = saved }
+            let own = enterMethodGenerics(&s, m)
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type), span: $0.span) }
             // A `some I` method return keys its opaque identity by "m:Type.method" — the same
             // key the call site uses when it resolves the method's return type (M5 A3).
             let ret = s.resolve(m.returnType, opaqueOwner: ownerType.map { "m:\($0).\(m.name)" })
             let body = withMethodScope(&s, selfType: selfType, fields: fields, params: params, returnType: ret, m.body)
-            out.append(NOIRFunc(name: m.name, params: params, returnType: ret, body: body, isMutating: false, span: m.span))
+            out.append(NOIRFunc(name: m.name, generics: own, params: params, returnType: ret, body: body, isMutating: false,
+                                span: m.span))
         }
         return out
+    }
+
+    // A method's own type parameters (`fun map<U>`), in scope after its type's for its signature and body, with their
+    // bounds. One named like a type parameter in scope already shadows it, an error (Swift 6's rule).
+    static func enterMethodGenerics(_ s: inout Sema, _ m: FuncDecl) -> [NOIRGenericParam] {
+        guard !m.generics.isEmpty else { return [] }
+        for g in m.generics where s.genericScope.contains(g.name) {
+            s.diags.error("type parameter '\(g.name)' of '\(m.name)' shadows its type's '\(g.name)'; give it another name", at: g.span)
+        }
+        validateBounds(s, m.generics)
+        s.genericScope.formUnion(m.generics.map(\.name))
+        for g in m.generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
+        s.sharedParams.formUnion(m.generics.filter(\.isShared).map(\.name))
+        return m.generics.map { NOIRGenericParam(name: $0.name, bounds: $0.bounds.map(\.name), isShared: $0.isShared) }
     }
 
     // Lower each `static fun` member as a free function named `Type.method` — no `self` and no
     // fields in scope, so a body that references `self` or a bare field name is an undefined-name
     // error. The qualified name is unspellable by users, so it never collides with a real free
-    // function; the call site `Type.method(...)` targets it as an ordinary direct call.
+    // function; the call site `Type.method(...)` targets it as an ordinary direct call. An operator function
+    // lowers under its own symbol (`Vec.$add`), one per overload.
     static func lowerStaticMethods(_ s: inout Sema, _ methods: [FuncDecl], typeName: String,
                                    generics: [NOIRGenericParam] = []) {
-        for m in methods where m.isStatic {
+        let operatorSymbols = OperatorFunction.symbols(typeName, methods)
+        for (m, operatorSymbol) in zip(methods, operatorSymbols) where m.isStatic {
+            // An operator function with type parameters of its own is reported where it is registered.
+            if OperatorFunction.isOperator(m.name), !m.generics.isEmpty { continue }
+            let saved = (s.genericScope, s.genericBounds, s.sharedParams)
+            defer { (s.genericScope, s.genericBounds, s.sharedParams) = saved }
+            // A static method's own type parameters follow its type's: the free function takes both.
+            let generics = generics + enterMethodGenerics(&s, m)
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type), span: $0.span) }
             let ret = s.resolve(m.returnType)
             let body = withMethodScope(&s, selfType: nil, fields: [], params: params, returnType: ret, m.body)
@@ -1695,12 +1761,26 @@ enum NOIRGen {
             // which Monomorphize gates on `.public`; mark it so (a generic type's members are the erasure
             // unit, as with its instance methods). A non-generic static method stays `.internal` — it is a
             // plain free function, linked by symbol, never erased.
-            s.pendingStaticFuncs.append(.funcDecl(NOIRFunc(name: "\(typeName).\(m.name)", generics: generics,
+            s.pendingStaticFuncs.append(.funcDecl(NOIRFunc(name: operatorSymbol ?? "\(typeName).\(m.name)", generics: generics,
                                                          params: params, returnType: ret, body: body,
                                                          isMutating: false,
                                                          visibility: generics.isEmpty ? .internal : .public,
                                                          span: m.span)))
         }
+    }
+
+    // A scalar's declaration (`Sema.scalarDecls`): its static functions, typed over the scalar, and the static defaults
+    // it inherits. It lays out nothing, and holds no instance methods or computed properties.
+    static func lowerScalarDecl(_ s: inout Sema, _ d: StructDecl, _ scalar: Type) {
+        if d.methods.contains(where: { !$0.isStatic }) || !d.properties.isEmpty {
+            s.diags.error("the declaration of scalar '\(d.name)' holds static functions only", at: d.span)
+        }
+        // Its one field is the machine value the scalar is.
+        if d.fields.count != 1 || s.resolve(d.fields[0].type) != scalar {
+            s.diags.error("the declaration of scalar '\(d.name)' holds one field, its machine type", at: d.span)
+        }
+        lowerStaticMethods(&s, d.methods, typeName: d.name)
+        InterfaceModel.lowerInheritedStaticDefaults(&s, d.name, selfType: scalar)
     }
 
     static func registerProps(_ s: inout Sema, _ typeName: String, _ props: [ComputedProperty], generics: [GenericParam] = []) {
@@ -1780,7 +1860,7 @@ enum NOIRGen {
                 s.diags.error("an actor 'on' handler cannot return a value — actor messages are fire-and-forget (a handler is a one-way message sink). To get a value from concurrent work, use a 'task' or a channel, not an actor", at: h.span)
             }
             s.pushScope()
-            for f in fields { s.declare(f.name, f.type) }   // handler body sees actor fields by name
+            for f in fields { s.declareField(f.name, f.type, isMutable: true) }   // handler body sees actor fields by name
             for p in params { s.declare(p.name, p.type) }
             let saved = s.currentReturnType; s.currentReturnType = ret
             let body = lowerBlock(&s, h.body)

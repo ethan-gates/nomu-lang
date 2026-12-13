@@ -1,0 +1,21 @@
+// A mutating call on an element writes the array's buffer in place while its code runs (task 276). Code in that
+// window that copies the array, here through the class holding it, would keep a buffer that is still changing, so the
+// copy traps on the buffer's exclusive bit.
+struct Cell {
+  var v: Int
+  fun poke(h: Holder) {
+    v = v + 1
+    let keep = h.cells
+    print(keep.count)
+  }
+}
+
+class Holder {
+  var cells: Array<Cell>
+}
+
+fun main() {
+  let h = Holder(cells: [Cell(v: 0), Cell(v: 1)])
+  h.cells[0].poke(h: h)
+  print("unreachable\n")
+}

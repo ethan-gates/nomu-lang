@@ -6,6 +6,8 @@ import support
 //
 // Rules:
 //   - primitives, `String` (immutable), and actor handles are always shareable;
+//   - an `Array` is shareable when its elements are: it crosses by sharing its buffer, which the crossing marks
+//     shared, so neither side mutates it in place (c-types.md §3.4);
 //   - a struct / enum is shareable iff every stored field is (across all enum cases);
 //   - a class is shareable only when **deeply immutable** — every field `let` and
 //     itself shareable (the case M3 conservatively rejected);
@@ -37,6 +39,8 @@ public struct Shareability {
             // `T` (the address is copied, the pointee is not). Safety of the pointee is the unsafe
             // surface's contract, not the share rule's (task 125).
             return true
+        case .array(let elem):
+            return isShareable(elem, visiting: visiting)
         case .named(let name, _):
             return named(name, args: [], visiting: visiting)
         case .generic(let base, let args):
@@ -59,7 +63,7 @@ public struct Shareability {
     }
 
     // Apply a type-parameter substitution (base params → concrete args) to a field
-    // type, recursing through nested generics / function types.
+    // type, recursing through nested generics, arrays and function types.
     private func substitute(_ t: Type, _ m: [String: Type]) -> Type {
         guard !m.isEmpty else { return t }
         switch t {
@@ -67,6 +71,8 @@ public struct Shareability {
             return m[p] ?? t
         case .generic(let base, let args):
             return .generic(base: base, args: args.map { substitute($0, m) })
+        case .array(let elem):
+            return .array(substitute(elem, m))
         case .function(let ps, let r):
             return .function(params: ps.map { substitute($0, m) }, ret: substitute(r, m))
         default:

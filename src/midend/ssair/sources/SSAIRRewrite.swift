@@ -23,6 +23,16 @@ public func remapOperands(_ kind: SSAInstKind, _ f: (SSAValue) -> SSAValue) -> S
         return .elementAddr(base: f(base), index: f(idx))
     case .arrayLen(let a):
         return .arrayLen(f(a))
+    case .copyValue(let v, let isMove):
+        return .copyValue(f(v), isMove: isMove)
+    case .lend(let v):
+        return .lend(f(v))
+    case .unlend(let v, let token):
+        return .unlend(f(v), token: f(token))
+    case .exclusive(let v):
+        return .exclusive(f(v))
+    case .endExclusive(let v, let current):
+        return .endExclusive(f(v), current: current.map(f))
     case .boundscheck(let idx, let len):
         return .boundscheck(index: f(idx), length: f(len))
     case .call(let c):

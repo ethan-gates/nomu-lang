@@ -139,15 +139,17 @@ extension LLVMGen {
     // the object pointer, like `bridgeThunkSelf`'s class path). The GC-trace of a non-POD value buffer — a
     // class reference, or managed fields inside a struct — is handled at the call site (the typed-root
     // registration, task 100.4.3.6). An actor conformer's requirements are sends, built before this is reached.
-    func bridgeErasedThunkSelf(_ valuePtr: LLVMValueRef, _ type: String, _ c: Callable) -> LLVMValueRef? {
+    func bridgeErasedThunkSelf(_ valuePtr: LLVMValueRef, _ type: String, _ c: Callable) -> [LLVMValueRef]? {
         if classMap[type] != nil {
-            return LLVMBuildLoad2(b, p1, valuePtr, "self")   // buffer holds the object reference at offset 0
+            return [LLVMBuildLoad2(b, p1, valuePtr, "self")]   // buffer holds the object reference at offset 0
         }
         if c.selfByPointer {
-            return valuePtr   // mutating value method: the impl takes an addrspace(0) pointer to the value
+            // A mutating value method: the buffer is a slot of the caller's (a value in a heap object is passed as
+            // a copy), so it is its own object (`mutatingSelfArguments`).
+            return mutatingSelfArguments(address: valuePtr, object: valuePtr)
         }
         guard let st = selfLLVMType(type) else { return nil }
-        return LLVMBuildLoad2(b, st, valuePtr, "self")   // value at offset 0
+        return [LLVMBuildLoad2(b, st, valuePtr, "self")]   // value at offset 0
     }
 
     // A uniform value-buffer-self thunk `ret(ptr self, params…)` for the erased path — the counterpart of
@@ -173,11 +175,18 @@ extension LLVMGen {
         let resultBuf = returnsBuffer ? markFrameAddress(LLVMGetParam(fn, 1)!) : nil
 
         if actorMap[type] != nil {
-            // An actor's buffer holds its reference; the requirement is its handler, so the call is a send.
+            // An actor's buffer holds its reference; the requirement is its handler, so the call is a send. The message
+            // keeps the arguments, a holder beside the caller's, so the thunk marks the arrays they hold (§3.4 of
+            // `c-types.md`: a callee copies a parameter it keeps).
             let actor = LLVMBuildLoad2(b, p1, LLVMGetParam(fn, 0)!, "actor")!
             let args: [LLVMValueRef] = m.selfParams.enumerated().map { i, pt in
                 let p = LLVMGetParam(fn, first + UInt32(i))!
                 return pt == .selfType ? LLVMBuildLoad2(b, p1, p, "arg")! : p
+            }
+            for (i, pt) in m.selfParams.enumerated() {
+                let t = withSelf(pt, type)
+                guard holdsArrays(t) else { continue }
+                if selfSlot(pt) == .buffer { markWitnessBody?(args[i], t) } else { markValueBody?(args[i], t) }
             }
             guard emitActorSend(type, m.name, actor, { args }, zeroSpan) != nil else { return nil }
             LLVMBuildRetVoid(b)
@@ -238,7 +247,7 @@ extension LLVMGen {
         declareMethod(type, m.name, requirement: (m.selfParams, m.selfRet))
         guard let c = callables["m:\(type):\(m.name)"] else { return nil }
         guard let selfArg = bridgeErasedThunkSelf(LLVMGetParam(fn, 0)!, type, c) else { return nil }
-        var callArgs: [LLVMValueRef?] = [selfArg]
+        var callArgs: [LLVMValueRef?] = selfArg
         for (i, pt) in m.selfParams.enumerated() {
             let p = LLVMGetParam(fn, first + UInt32(i))!
             guard selfSlot(pt) == .buffer else { callArgs.append(p); continue }
@@ -253,12 +262,13 @@ extension LLVMGen {
         return fn
     }
 
-    // The conformer's static method satisfying static requirement `m`, a free function `Type.method`. An imported
-    // conformer's is declared from the requirement, with `Self` as the conformer.
+    // The conformer's static method satisfying static requirement `m`, a free function `Type.method`, or the one
+    // `staticWitnesses` names. An imported conformer's is declared from the requirement, with `Self` as the conformer.
     func staticMethod(_ type: String, _ m: NOIRMethodReq) -> (LLVMValueRef, LLVMTypeRef)? {
         // A generic instance's is the specialization of the type's generic static method, `Box.make<Int>`.
         let base = String(type.prefix { $0 != "<" })
-        let name = monoTypeArgs[type] != nil ? "\(base).\(m.name)\(type.dropFirst(base.count))" : "\(type).\(m.name)"
+        let filler = { (owner: String) in self.staticWitnesses["\(owner).\(m.name)"] ?? "\(owner).\(m.name)" }
+        let name = monoTypeArgs[type] != nil ? "\(filler(base))\(type.dropFirst(base.count))" : filler(type)
         if funcMap[name] != nil {
             declareFree(name)
             guard let c = callables["f:\(name)"] else { return nil }
@@ -355,7 +365,13 @@ extension LLVMGen {
             default: return t
             }
         }
-        return named(t.replacingSelf(with: .named(type, namedKind(type))))
+        return named(t.replacingSelf(with: scalarTypes[type] ?? .named(type, namedKind(type))))
+    }
+
+    // The name a type takes as a conformer in a witness table: a named type's own, or a scalar's declaration.
+    func conformerName(_ t: Type) -> String? {
+        if case .named(let name, _) = t { return name }
+        return scalarConformers[t.specializationKey]
     }
 
     // The property counterpart of `methodThunkErased` — value-buffer self (offset 0). A stored-field-backed
@@ -418,7 +434,7 @@ extension LLVMGen {
         declareMethod(type, accessor, requirement: setter ? ([p.selfType], .void) : ([], p.selfType))
         guard let c = callables["m:\(type):\(accessor)"] else { return nil }
         guard let selfArg = bridgeErasedThunkSelf(valuePtr, type, c) else { return nil }
-        var callArgs: [LLVMValueRef?] = [selfArg]
+        var callArgs: [LLVMValueRef?] = selfArg
         if setter { guard let v = newValue() else { return nil }; callArgs.append(v) }
         guard let result = buildCall(c.fn, c.ty, callArgs) else { return nil }
         if setter { LLVMBuildRetVoid(b) } else { give(result) }
@@ -427,16 +443,15 @@ extension LLVMGen {
 
     // Bridge a thunk's `payload` pointer to the impl's `self`: a by-pointer (mutating/class) method
     // takes it directly; a by-value method loads the concrete value out of it.
-    func bridgeThunkSelf(_ payload: LLVMValueRef, _ type: String, _ c: Callable) -> LLVMValueRef? {
+    func bridgeThunkSelf(_ payload: LLVMValueRef, _ type: String, _ c: Callable) -> [LLVMValueRef]? {
         if c.selfByPointer {
             // A class/actor impl takes the managed object pointer directly. A struct/enum mutating impl
-            // takes an addrspace(0) pointer to a stack-ABI value, so cast the value slot (past the box
-            // header) down.
-            if classMap[type] != nil || actorMap[type] != nil { return payload }
-            return toUnmanaged(payloadValue(payload))
+            // takes the box and the value's offset in it, past the box header (`mutatingSelfArguments`).
+            if classMap[type] != nil || actorMap[type] != nil { return [payload] }
+            return [payload, LLVMConstInt(i64, 8, 0)]
         }
         guard let st = selfLLVMType(type) else { return nil }
-        return LLVMBuildLoad2(b, st, payloadValue(payload), "self")   // value payload: value is past the header
+        return [LLVMBuildLoad2(b, st, payloadValue(payload), "self")]   // value payload: value is past the header
     }
 
     // A uniform-signature thunk `ret(ptr self, params…)` wrapping the concrete impl: it bridges
@@ -456,8 +471,13 @@ extension LLVMGen {
         defer { endThunk(saved) }
 
         if actorMap[type] != nil {
-            // An actor's payload is its reference; the requirement is its handler, so the call is a send.
+            // An actor's payload is its reference; the requirement is its handler, so the call is a send. The message
+            // keeps the arguments, so the thunk marks the arrays they hold, as `methodThunkErased` does.
             let args = (0..<m.params.count).map { LLVMGetParam(fn, UInt32($0 + 1))! }
+            for (v, pt) in zip(args, m.params) {
+                let t = withSelf(pt, type)
+                if holdsArrays(t) { markValueBody?(v, t) }
+            }
             guard emitActorSend(type, m.name, LLVMGetParam(fn, 0)!, { args }, zeroSpan) != nil else { return nil }
             LLVMBuildRetVoid(b)
             return fn
@@ -493,7 +513,7 @@ extension LLVMGen {
         declareMethod(type, m.name, requirement: (m.params, m.ret))
         guard let c = callables["m:\(type):\(m.name)"] else { return nil }
         guard let selfArg = bridgeThunkSelf(LLVMGetParam(fn, 0)!, type, c) else { return nil }
-        var callArgs: [LLVMValueRef?] = [selfArg]
+        var callArgs: [LLVMValueRef?] = selfArg
         for i in 0..<m.params.count { callArgs.append(LLVMGetParam(fn, UInt32(i + 1))) }
         guard let result = buildCall(c.fn, c.ty, callArgs) else { return nil }
 
@@ -547,7 +567,7 @@ extension LLVMGen {
         declareMethod(type, accessor, requirement: setter ? ([p.type], .void) : ([], p.type))
         guard let c = callables["m:\(type):\(accessor)"] else { return nil }
         guard let selfArg = bridgeThunkSelf(payload, type, c) else { return nil }
-        var callArgs: [LLVMValueRef?] = [selfArg]
+        var callArgs: [LLVMValueRef?] = selfArg
         if setter { callArgs.append(LLVMGetParam(fn, 1)) }
         let result = buildCall(c.fn, c.ty, callArgs)
         if setter { LLVMBuildRetVoid(b) } else { LLVMBuildRet(b, result!) }
@@ -713,7 +733,9 @@ extension LLVMGen {
         // passed after the dictionary; a generic class is a reference and returns as one.
         let isClass = classMap[type] != nil
         let returnsBuffer = sig.ret.mentionsTypeParameter && !isClass
-        var params = [i8ptr] + (returnsBuffer ? [i8ptr] : []) + [isClass ? p1 : i8ptr]
+        // A mutating value method takes its receiver as an object and an offset (`mutatingSelfArguments`).
+        let selfParams = isClass ? [p1] : importedMethodTakesSelfPair(type, method) ? [p1, i64] : [i8ptr]
+        var params = [i8ptr] + (returnsBuffer ? [i8ptr] : []) + selfParams
         for p in sig.params.dropFirst() {
             if p.mentionsTypeParameter { params.append(isClass ? p1 : i8ptr); continue }
             guard let t = llvmType(p, zeroSpan) else { return nil }; params.append(t)
@@ -734,7 +756,17 @@ extension LLVMGen {
     func callImportedGeneric(_ type: String, _ method: String, self selfArg: LLVMValueRef, _ args: [LLVMValueRef?],
                              resultBuffer: LLVMValueRef? = nil) -> LLVMValueRef? {
         guard let m = importedGenericMethod(type, method) else { return nil }
-        return buildCall(m.fn, m.ty, [m.dict] + (resultBuffer.map { [$0] } ?? []) + [selfArg] + args)
+        // A thunk's receiver is a buffer of its own, so it is its own object.
+        let selfArgs: [LLVMValueRef?] = classMap[type] == nil && importedMethodTakesSelfPair(type, method)
+            ? mutatingSelfArguments(address: selfArg, object: selfArg) : [selfArg]
+        return buildCall(m.fn, m.ty, [m.dict] + (resultBuffer.map { [$0] } ?? []) + selfArgs + args)
+    }
+
+    // Whether a method of the imported generic type instance `type` is mutating, by its producer's carried set, which
+    // keys a generic type's methods by the bare type.
+    func importedMethodTakesSelfPair(_ type: String, _ method: String) -> Bool {
+        let base = String(type.prefix { $0 != "<" })
+        return externalMutatingMethods.contains("\(type).\(method)") || externalMutatingMethods.contains("\(base).\(method)")
     }
 
     // The same from a boxed thunk: a value conformer is copied out of the box into a frame buffer, registered as a

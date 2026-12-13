@@ -36,9 +36,9 @@ public func interfaceToDecls(_ iface: ModuleInterface) -> [TopDecl] {
     // and the call links to its symbol. Static methods (free-function-shaped) and generic methods (the
     // erased-method path) are skipped here — increment A is non-generic instance methods.
     func method(_ m: InterfaceFunc) -> FuncDecl? {
-        guard !m.isStatic, m.generics.isEmpty else { return nil }
+        guard !m.isStatic else { return nil }
         return FuncDecl(name: m.name,
-                        generics: [],
+                        generics: generics(m.generics),
                         params: m.params.map { Param(label: $0.label, name: $0.name, type: typeRef($0.type), span: zeroSpan) },
                         returnType: m.ret.map(typeRef), body: [], isStatic: false,
                         visibility: .public, span: zeroSpan)
@@ -50,9 +50,9 @@ public func interfaceToDecls(_ iface: ModuleInterface) -> [TopDecl] {
     // function. The consumer's Sema registers it (for `Type.method` resolution and its signature); the
     // body lives in the producer. Generic static methods (own type params) ride task 170.
     func staticMethod(_ m: InterfaceFunc) -> FuncDecl? {
-        guard m.isStatic, m.generics.isEmpty else { return nil }
+        guard m.isStatic else { return nil }
         return FuncDecl(name: m.name,
-                        generics: [],
+                        generics: generics(m.generics),
                         params: m.params.map { Param(label: $0.label, name: $0.name, type: typeRef($0.type), span: zeroSpan) },
                         returnType: m.ret.map(typeRef), body: [], isStatic: true,
                         visibility: .public, span: zeroSpan)
@@ -312,12 +312,13 @@ private func renderParams(_ ps: [Param]) -> [InterfaceParam] {
     ps.map { InterfaceParam(label: $0.label, name: $0.name, type: renderType($0.type)) }
 }
 // A public type exports all of its members (pinned policy, task 100.4.1). Methods are name-sorted for
-// determinism; a static method carries `isStatic`.
+// determinism; a static method carries `isStatic`. Methods of one name keep their declaration order, which
+// numbers a type's operator functions of one operator (`OperatorFunction.symbols`) the same in an importer.
 private func renderMethods(_ owner: String, _ ms: [FuncDecl], _ facts: FactStore) -> [InterfaceFunc] {
-    ms.map { InterfaceFunc(name: $0.name, generics: renderGenerics($0.generics), params: renderParams($0.params),
+    ms.enumerated().sorted { ($0.element.name, $0.offset) < ($1.element.name, $1.offset) }.map(\.element)
+      .map { InterfaceFunc(name: $0.name, generics: renderGenerics($0.generics), params: renderParams($0.params),
                            ret: $0.returnType.map(renderType), isStatic: $0.isStatic,
                            isMutating: facts.facts(for: SymbolID("\(owner).\($0.name)"))?.abi.mutating) }
-      .sorted { $0.name < $1.name }
 }
 private func renderProperties(_ owner: String, _ ps: [ComputedProperty], _ facts: FactStore) -> [InterfaceProperty] {
     ps.map {

@@ -1,0 +1,77 @@
+// Integer arithmetic's rules: `&+ &- &*` wrap; `/` and `%` truncate toward zero; `<<` and `>>` are smart shifts (a
+// count at or past the width gives 0, or the sign for a signed `>>`, and a negative count shifts the other way);
+// `&<<` and `&>>` mask the count to the width. The operands come through a call, so in debug they are computed at
+// run time; release folds them.
+
+fun pass(x: Int) -> Int {
+    return x
+}
+
+fun say(n: Int) {
+    print(n)
+    print("\n")
+}
+
+fun sayU(n: UInt64) {
+    print(n)
+    print("\n")
+}
+
+fun main() {
+    let max = pass(9223372036854775807)
+    let min = pass(0 - 9223372036854775807 - 1)
+    // Wrapping.
+    say(max &+ 1)                       // -9223372036854775808
+    say(min &- 1)                       // 9223372036854775807
+    say(max &* 2)                       // -2
+    say(0 &- min)                       // -9223372036854775808
+    let b: UInt8 = 255
+    print((b &+ 1).int)                 // 0
+    print("\n")
+    let z: UInt64 = 0
+    sayU(z &- 1)                        // 18446744073709551615
+    // Truncating division.
+    say(pass(-7) / 2)                   // -3
+    say(pass(-7) % 2)                   // -1
+    say(pass(7) % -2)                   // 1
+    // Smart shifts.
+    let one = pass(1)
+    say(one << 63)                      // -9223372036854775808
+    say(one << 64)                      // 0
+    say(one << 100)                     // 0
+    say(pass(256) << -4)                // 16
+    say(pass(-256) >> 4)                // -16
+    say(pass(-256) >> 64)               // -1
+    say(pass(256) >> 200)               // 0
+    say(pass(1) >> -3)                  // 8
+    say(pass(5) << min)                 // 0
+    let w: UInt64 = 1
+    sayU(w << 64)                       // 0
+    sayU(w << 63)                       // 9223372036854775808
+    sayU((w << 63) >> 63)               // 1
+    let c: UInt8 = 1
+    print((c << 8).int)                 // 0
+    print("\n")
+    // Masking shifts.
+    say(one &<< 65)                     // 2
+    say(pass(-256) &>> 68)              // -16
+    sayU(w &<< 64)                      // 1
+    // Compound forms.
+    var x = max
+    x &+= 2
+    say(x)                              // -9223372036854775807
+    x &*= 3
+    say(x)                              // -9223372036854775805 (wrapped)
+    x &-= x
+    say(x)                              // 0
+    var s = one
+    s <<= 70
+    say(s)                              // 0
+    s = one
+    s &<<= 70
+    say(s)                              // 64
+    s >>= -2
+    say(s)                              // 256
+    s &>>= 66
+    say(s)                              // 64
+}

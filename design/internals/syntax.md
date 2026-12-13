@@ -59,11 +59,36 @@ Surface decisions that belong to a subsystem live with that subsystem, so the sy
   `public import` (re-export), `test import` (white-box test access); path separator `/`,
   lowercase-identifier path components. — **Decided.**
 - **Operators** — the shipped set and its precedence:
-  - Arithmetic `+ - * / %`, comparison `== != < > <= >=`, bitwise `& | ^`, shift `<< >>`, prefix `- ! ~`.
+  - Arithmetic `+ - * / %`, wrapping `&+ &- &*`, comparison `== != < > <= >=`, bitwise `& | ^`, shift `<< >>`,
+    masking shift `&<< &>>`, prefix `- ! ~`; each arithmetic, wrapping, bitwise and shift operator has a compound
+    assignment (`+=`, `&<<=`). `&+ &- &*` sit with `+ - *`, `&<< &>>` with the shifts.
+  - **Integer overflow (Swift's rules):** `+ - *` trap when the result does not fit (signed on `Int`, unsigned on
+    `UInt8` and `UInt64`), and so does negating `Int.min`; `/` and `%` trap on a zero divisor and on `Int.min / -1`.
+    `&+ &- &*` wrap. `<<` and `>>` are smart shifts: a count at or past the width gives 0, or the sign fill for `>>`
+    on `Int`, and a negative count shifts the other way; `&<<` and `&>>` mask the count to the width. Unsigned
+    values have no prefix `-`. A trap prints `fatal error: arithmetic overflow` or `fatal error: division by zero`
+    and aborts. — **Decided.**
+  - **Compound assignment:** `a += b` is `a = a + b`, the target's base and index evaluated once; a type that
+    defines `+=` as an instance function (`fun +=(rhs: Vec)`) gets that instead, which changes the target in place.
+    `Array`'s `+=` appends. — **Decided.**
   - Precedence, loosest to tightest: comparison < `|` < `^` < `&` < shift < additive < multiplicative < prefix < postfix. Bitwise and shift bind **tighter** than comparison (Go-style), so `x & mask == 0` reads as `(x & mask) == 0`.
   - `&` is bitwise-and in expression position and interface composition (`any A & B`) in type position — the two parse contexts are separate. `<<`/`>>` are recombined from two adjacent `<`/`>` tokens in the parser, so nested generic closes (`Box<Box<Int>>`) are unaffected.
   - `- ! ~` desugar in Sema to binary forms (`0 - x`, `x == false`, `x ^ allOnes`), so no unary node reaches NOIR/SSAIR.
-  - Open: grouping parentheses `(a + b)` do not parse yet (`plans/tasks/114-grouping-parens.md`); operator overloading via interface conformance is deferred (`generics.md` §10).
+  - **Operator functions:** a type defines an operator as a `static fun` named by its token, in its body or an
+    extension: `static fun +(lhs: Vec, rhs: Vec) -> Vec`, prefix `static fun -(v: Vec) -> Vec`. The operators are
+    the arithmetic, comparison, bitwise and shift ones above, and prefix `- ! ~`; `&&` and `||` stay built in.
+    One takes one parameter for a prefix operator and two for the others, takes the enclosing type as one of
+    them, and returns `Bool` when it is a comparison; a type may define one operator for several parameter types.
+    There is no way to declare a new operator. An interface requires one the same way (`static fun <(lhs: Self, rhs:
+    Self) -> Bool`, `interfaces.md` §6.1). — **Decided.**
+  - **Resolution:** an operator with an operand of a user type is a call of one of these functions; on two scalars
+    it is the built-in operation; `&&` and `||` are built in on `Bool` only. The candidates are the functions of
+    the two operand types; the operands are typed first and the expected type picks nothing; an exact match on both
+    parameter types wins, and two matches are an error. An untyped number literal or a leading-dot case takes its
+    type from the other operand's candidates, preferring the literal's default type (`Int`, `Double`) when several
+    fit. Checking stays linear in the expression's size (`plans/tasks/274-operators-as-functions.md`, Q2). —
+    **Decided.**
+  - Open: grouping parentheses `(a + b)` do not parse yet (`plans/tasks/114-grouping-parens.md`).
 - **Identifiers and source text** — identifiers are ASCII, `[A-Za-z_][A-Za-z0-9_]*`. Comments and string
   literals take any UTF-8; a non-ASCII character anywhere else is a lexical error. Unicode identifiers would
   bring normalization, confusable-character policy and non-ASCII symbol mangling; ASCII names with

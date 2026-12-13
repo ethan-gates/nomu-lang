@@ -1,0 +1,143 @@
+// The copy lint (`lint.copies`): a warning at each array write that copies because a copy made earlier in
+// the same function marked its buffer. Each function below either copies (a warning names the write and the copy)
+// or writes in place (no warning).
+
+class Cache {
+  var items: Array<Int>
+}
+
+struct Batch {
+  let id: Int
+  var items: Array<Int>
+}
+
+// A parameter copied into a local, then written: the caller still holds it.
+fun fromParam(xs: Array<Int>) -> Int {
+  var mine = xs
+  mine.append(1)
+  return mine.count
+}
+
+// Read, modify, write back: the copy of the field copies on the append.
+fun readModifyWrite(c: Cache) {
+  var t = c.items
+  t.append(5)
+  c.items = t
+}
+
+// The original is used after the copy is written.
+fun keepBoth() -> Int {
+  var a = [1, 2, 3]
+  var b = a
+  b[0] = 9
+  return a[0] + b[0]
+}
+
+// Quiet: the original is dead at the copy, which moves.
+fun moved() -> Int {
+  var a = [1, 2, 3]
+  var b = a
+  b[0] = 9
+  return b[0]
+}
+
+// A copy inside the loop copies on every iteration.
+fun inLoop(xs: Array<Int>) -> Int {
+  var s = 0
+  var i = 0
+  while i < 3 {
+    var m = xs
+    m.append(i)
+    s = s + m.count
+    i = i + 1
+  }
+  return s
+}
+
+// A copy before the loop: the first append copies, the rest write the loop's own buffer.
+fun loopCarried(xs: Array<Int>) -> Int {
+  var m = xs
+  var i = 0
+  while i < 3 {
+    m.append(i)
+    i = i + 1
+  }
+  return m.count
+}
+
+// A struct parameter copied into a local struct.
+fun structParam(b: Batch) -> Int {
+  var b2 = b
+  b2.items.append(1)
+  return b2.items.count
+}
+
+// Quiet: the copy is replaced before the write.
+fun replaced() -> Int {
+  var a = [1]
+  var b = a
+  b = [2]
+  b.append(3)
+  return a.count + b.count
+}
+
+// Quiet: the struct's array is replaced before the write.
+fun fieldReplaced(b: Batch) -> Int {
+  var b2 = b
+  b2.items = [9]
+  b2.items.append(1)
+  return b2.items.count
+}
+
+// An enum payload.
+fun payload(o: Option<Array<Int>>) -> Int {
+  switch o {
+  case .some(let got):
+    var m = got
+    m[0] = 1
+    return m[0]
+  case .none:
+    return 0
+  }
+}
+
+// An element of a local array of arrays.
+fun element() -> Int {
+  var rows: Array<Array<Int>> = [[1], [2]]
+  var row = rows[0]
+  row.append(1)
+  return row.count + rows[0].count
+}
+
+// A capture keeps the array, and the function writes it after: the original copies.
+fun captured() -> Int {
+  var xs = [1, 2]
+  let f = { () -> Int in return xs.count }
+  xs.append(3)
+  return f() + xs.count
+}
+
+// A generic function, specialized twice: one warning for its one write.
+fun twice<T>(xs: Array<T>, x: T) -> Int {
+  var m = xs
+  m.append(x)
+  return m.count
+}
+
+// Quiet: a fresh array.
+fun fresh() -> Int {
+  var xs: Array<Int> = []
+  xs.append(1)
+  return xs.count
+}
+
+fun main() {
+  let c = Cache(items: [1])
+  readModifyWrite(c)
+  print(fromParam([1]) + c.items.count + keepBoth() + moved() + inLoop([1]) + loopCarried([1]))
+  print(" ")
+  print(structParam(Batch(id: 1, items: [1])) + replaced() + fieldReplaced(Batch(id: 2, items: [2])))
+  print(" ")
+  print(payload(.some([5])) + element() + captured() + twice([1], 2) + twice([true], false) + fresh())
+  print("\n")
+}

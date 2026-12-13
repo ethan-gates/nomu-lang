@@ -1,4 +1,5 @@
-// Program I/O: stdin line input with its poller thread, and the array bounds trap.
+// Program I/O: stdin line input with its poller thread, and the traps of the checks generated code makes: an
+// array subscript out of range, integer overflow, division by zero.
 // Part of the `runtime` module; see README.md.
 
 // An array subscript out of range: generated code checks every subscript and calls this on a failure. Prints
@@ -13,6 +14,19 @@ fun rtBoundsTrap(idx: Int, len: Int) {
   let ml: Int = msg.load(fromByteOffset: 8)
   let w = Runtime.writeFd(fd: 2, buf: md, count: ml)
   Runtime.fatal("")
+}
+
+// Integer overflow: `+ - *` whose result does not fit, `Int.min / -1`, `Int.min % -1`, and negating `Int.min`.
+// Generated code checks each operation and calls this on a failure; `&+ &- &*` wrap instead. Never returns. Its
+// calls are gc-leaf.
+fun rtOverflowTrap() {
+  Runtime.fatal("fatal error: arithmetic overflow")
+}
+
+// `/` or `%` by zero. Generated code checks each divisor and calls this on a zero. Never returns. Its calls are
+// gc-leaf.
+fun rtDivisionByZeroTrap() {
+  Runtime.fatal("fatal error: division by zero")
 }
 
 // ---- Line input and the stdin poller ----
@@ -382,15 +396,17 @@ fun rtOutAfter(last: Int) -> Bool {
   return head.isNull == false
 }
 
-// Write `n` bytes at `p` to stdout, whatever `write` takes at a time; stops at an error.
+// Write `n` bytes at `p` to stdout, whatever `write` takes at a time; stops at an error. Its arithmetic wraps: the
+// traps' fatal error flushes stdout through here, so a checked operation could call a trap from inside one (and
+// neither can overflow, `off` staying within `0...n`).
 fun rtOutWrite(p: RawPtr, n: Int) {
   var off = 0
   while off < n {
-    let w = Runtime.writeFd(fd: 1, buf: p.advanced(by: off), count: n - off)
+    let w = Runtime.writeFd(fd: 1, buf: p.advanced(by: off), count: n &- off)
     if w <= 0 {
       return
     }
-    off = off + w
+    off = off &+ w
   }
 }
 
@@ -509,7 +525,7 @@ fun rtOutDecimal(at: RawPtr, v: Int, unsigned: Bool) -> Int {
     // Above Int's range: the bits divided by 10 as the logical shift by one, divided by 5; the last digit is what
     // remains, in 0...9 once the product wraps.
     let q = ((v >> 1) & 9223372036854775807) / 5
-    let r = v - q * 10
+    let r = v &- q &* 10
     let n = rtOutSigned(at, q)
     at.store((48 + r).uint8, toByteOffset: n)
     return n + 1

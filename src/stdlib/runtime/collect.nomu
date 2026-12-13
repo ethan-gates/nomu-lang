@@ -4,7 +4,9 @@
 // ---- Forwarding word + copy primitive (task 150 · rung 3, increment 150.3.6) ----
 // The mechanism evacuation (150.3.7) is built on. The forwarding record is §10.8 (Decided): the new address
 // goes in the stale copy's payload word 0 (offset 8), and header bit 33 flags "forwarded". Header layout:
-// bits 0–31 type-id, bit 32 the verifier's mark, bit 33 forwarded, bits 34–35 the collector's mark (rtTryMarkBare), bit 36 the barrier's log bit (carrier.nomu). `rtObjTypeId` already strips all high bits, so
+// bits 0–31 type-id, bit 32 the verifier's mark, bit 33 forwarded, bits 34–35 the collector's mark (rtTryMarkBare), bit 36 the barrier's log bit (carrier.nomu), and on a buffer bits 37–39 the copy-on-write bits (shared, lent,
+// exclusive; generated code sets them, and a copy keeps them) and bit 40, which a minor sets on the copy of a shared
+// buffer it has reached once so far (rtMinorClaim). `rtObjTypeId` already strips all high bits, so
 // size/kind reads keep working on a marked or forwarded header. Overwriting payload word 0 is sound because
 // the object is copied first (size computed before the clobber) and the stale original is only ever read for
 // its forwarding pointer afterward. The payload-word-0 slot exists for every managed type — `rtCheckPayloadWord`
@@ -404,12 +406,24 @@ fun rtMajorTrace(sched: RawPtr, space: RawPtr, slotBuf: RawPtr, nslots: Int, unl
 let rtFwdBit = 8589934592                      // 2^33
 let rtMarkBits = 51539607552                   // bits 34–35
 
+// A minor restores a buffer's uniqueness (task 276; `c-types.md` §3.7). A copy shares a buffer and sets its shared
+// bit, and the mutator never clears it. A minor reaches every reference to a young buffer, so it counts the heap
+// slots holding one up to two: it copies a shared buffer reached through a heap slot with the shared bit clear and bit
+// 40 set, and a second reference to the copy sets the shared bit again (rtCowReachedAgain). A root counts as two: one
+// root slot can stand for several variables holding the same value, since the compiler keeps them in one place. So a
+// buffer one field or element holds, and no root, keeps its bit clear, and its next mutation writes in place. A copy
+// of anything else clears bit 40, so a stale one never counts.
+let rtCowSharedBit = 137438953472              // 2^37
+let rtCowOnceBit = 1099511627776               // 2^40
+let rtCowCountBits = 1236950581248             // 2^37 + 2^40: a buffer a major counts (rtMajorCountShared)
+
 // The survivor of `obj` for a minor. A young object (in a source block) is claimed and copied, or, when another
 // call claimed it, its copy is read once published; anything else (mature, off-heap, a copy made this minor)
 // comes back unchanged. The result is the survivor's address plus 1 when this call made the copy, so the caller
 // alone pushes it for scanning. The copy goes into worker `w`'s blocks: a survivor block one age older while the
 // source's age is below rtGcAges and survivors are within their cap (selfhosted-gc.md §11.8), else mature space.
-fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
+// `rooted` says the reference is a root, which counts as two for a buffer's uniqueness.
+fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr, rooted: Bool) -> RawPtr {
   let base: Int = space.load(fromByteOffset: 40)
   let nb: Int = space.load(fromByteOffset: 8)
   let a = obj.toInt()
@@ -459,6 +473,7 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
         if !young {
           hdr = hdr | rtLogBitMask
         }
+        hdr = rtCowFirstReach(hdr, rooted)
         dst.store(hdr, toByteOffset: 0)
         obj.store(dst, toByteOffset: 8)
         obj.atomicStore(clean + rtFwdBit, toByteOffset: 0)                // publish: forwarded, word 0 set
@@ -488,11 +503,65 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
       }
     } else if (h & rtMarkBits) != rtMarkBits {
       result = obj.load(fromByteOffset: 8)        // forwarded
+      rtCowReachedAgain(result)
       trying = false
     }
     // busy: another worker is copying it; read the header again
   }
   return result
+}
+
+// A second reference to an object this minor copied (rtMinorClaim): when the copy is a shared buffer reached once so
+// far (bit 40), it is held twice, so its shared bit comes back. A compare-and-swap, since another worker may set the
+// bit at the same time.
+fun rtCowReachedAgain(copy: RawPtr) {
+  var setting = true
+  while setting {
+    let h: Int = copy.atomicLoad(fromByteOffset: 0)
+    if (h & rtCowOnceBit) == 0 || (h & rtCowSharedBit) != 0 {
+      setting = false
+    } else {
+      let got: Int = copy.atomicCas(h, h | rtCowSharedBit, atByteOffset: 0)
+      setting = got != h
+    }
+  }
+}
+
+// The header `h` an object takes when a collection first reaches it: a shared buffer reached through a heap slot is
+// held by one so far, so its shared bit clears and bit 40 records the count; a root, or anything else, clears bit 40.
+fun rtCowFirstReach(h: Int, rooted: Bool) -> Int {
+  if (h & rtCowSharedBit) != 0 && !rooted {
+    return (h - rtCowSharedBit) | rtCowOnceBit
+  }
+  return h - (h & rtCowOnceBit)
+}
+
+// A reference to `obj`, a buffer in the heap carrying the shared bit or bit 40, for a major: marked as rtMajorSlot
+// marks an object in place (`lg` the log bit to set), its holders counted as a minor counts them (rtMinorClaim), with
+// a compare-and-swap, since two workers may reach it at once and a lost count would clear the bit of a buffer held
+// twice. Returns whether this call marked it. Only buffers carrying a bit take this path, so the trace's plain store
+// stays on every other object.
+fun rtMajorCountShared(obj: RawPtr, now: Int, lg: Int, rooted: Bool) -> Bool {
+  while true {
+    let h: Int = obj.atomicLoad(fromByteOffset: 0)
+    let m = rtMarkOf(h)
+    if m == now {
+      if (h & rtCowOnceBit) == 0 || (h & rtCowSharedBit) != 0 {
+        return false
+      }
+      let got: Int = obj.atomicCas(h, h | rtCowSharedBit, atByteOffset: 0)
+      if got == h {
+        return false
+      }
+    } else {
+      let marked = rtCowFirstReach(h - (h & lg) + (now - m) * rtMarkUnit + lg, rooted)
+      let got: Int = obj.atomicCas(h, marked, atByteOffset: 0)
+      if got == h {
+        return true
+      }
+    }
+  }
+  return false
 }
 
 // One managed slot at `at` for a parallel major (selfhosted-gc.md §11.9), on worker `w` with `count` entries on
@@ -503,8 +572,10 @@ fun rtMinorClaim(space: RawPtr, w: RawPtr, obj: RawPtr) -> RawPtr {
 // marked with a plain store, no compare-and-swap: no mutator runs and nothing else writes its header, so two
 // workers that race on it write the same word, and the race costs at most a second scan of the object, which
 // finds its children already claimed. (A compare-and-swap per object, and two calls per slot, made the trace
-// 2.5× slower on one worker.) An object in a defrag source goes to rtMajorClaimSource. Returns the new count.
-fun rtMajorSlot(space: RawPtr, w: RawPtr, at: RawPtr, count: Int, base: Int, end: Int, now: Int, log: Int) -> Int {
+// 2.5× slower on one worker.) A buffer in the heap carrying the shared bit or bit 40 is counted
+// (rtMajorCountShared), and an object in a defrag source goes to rtMajorClaimSource. `rooted` says the slot is a
+// root (rtMinorClaim). Returns the new count.
+fun rtMajorSlot(space: RawPtr, w: RawPtr, at: RawPtr, count: Int, base: Int, end: Int, now: Int, log: Int, rooted: Bool) -> Int {
   let word: RawPtr = at.load(fromByteOffset: 0)
   let tag = rtRefTag(word)
   let obj = word.advanced(by: 0 - tag)
@@ -515,7 +586,7 @@ fun rtMajorSlot(space: RawPtr, w: RawPtr, at: RawPtr, count: Int, base: Int, end
   var lg = 0
   if a >= base && a < end {
     if rtBlockState(space, (a - base) / 32768) == 3 {
-      let got = rtMajorClaimSource(space, w, obj, now, log)
+      let got = rtMajorClaimSource(space, w, obj, now, log, rooted)
       let won = got.toInt() & 1
       let new = got.advanced(by: 0 - won)
       if !new.eq(obj) {
@@ -528,6 +599,17 @@ fun rtMajorSlot(space: RawPtr, w: RawPtr, at: RawPtr, count: Int, base: Int, end
       return count + 1
     }
     lg = log
+    let ch: Int = obj.load(fromByteOffset: 0)
+    if (ch & rtCowCountBits) != 0 {
+      if !rtMajorCountShared(obj, now, lg, rooted) {
+        return count
+      }
+      if Runtime.gcRecordLevel() > 0 {
+        rtAgeLiveOn(space, w, obj, obj)
+      }
+      rtQueuePush(w.advanced(by: 32), count, obj)
+      return count + 1
+    }
   }
   let h: Int = obj.load(fromByteOffset: 0)
   let m = rtMarkOf(h)
@@ -545,22 +627,26 @@ fun rtMajorSlot(space: RawPtr, w: RawPtr, at: RawPtr, count: Int, base: Int, end
 // Claim `obj`, in a defrag source, for a parallel major: as rtMinorClaim claims a young object, busy, copied
 // and published forwarded, the copy carrying this cycle's mark and the log bit `log`. With no room for the copy
 // it is marked in place, its header back to unforwarded, and the sweep keeps its block by its line marks. The
-// result is the survivor's address plus 1 when this call claimed it.
-fun rtMajorClaimSource(space: RawPtr, w: RawPtr, obj: RawPtr, now: Int, log: Int) -> RawPtr {
+// result is the survivor's address plus 1 when this call claimed it. A shared buffer's holders are counted as a
+// minor counts them (rtMinorClaim).
+fun rtMajorClaimSource(space: RawPtr, w: RawPtr, obj: RawPtr, now: Int, log: Int, rooted: Bool) -> RawPtr {
   while true {
     let h: Int = obj.atomicLoad(fromByteOffset: 0)
     if (h & rtFwdBit) != 0 {
       if (h & rtMarkBits) != rtMarkBits {
-        return obj.load(fromByteOffset: 8)       // forwarded
+        let copy: RawPtr = obj.load(fromByteOffset: 8)   // forwarded
+        rtCowReachedAgain(copy)
+        return copy
       }
       // busy: another worker is copying it; read the header again
     } else if rtMarkOf(h) == now {
+      rtCowReachedAgain(obj)
       return obj                                 // marked in place, with no room for its copy
     } else {
       let clean = h - (h & rtMarkBits)
       let got: Int = obj.atomicCas(h, clean + rtFwdBit + rtMarkBits, atByteOffset: 0)
       if got == h {
-        let hdr = clean - (clean & rtLogBitMask) + now * rtMarkUnit + log
+        let hdr = rtCowFirstReach(clean - (clean & rtLogBitMask) + now * rtMarkUnit + log, rooted)
         let size = rtObjSize(obj)                // a buffer's cap is payload word 0: read before the clobber
         let dst = rtImmixAllocOn(space, w, size)   // a heap object is at most a block: never the large-object space
         if dst.isNull {
@@ -621,7 +707,7 @@ fun rtMajorScanObj(space: RawPtr, w: RawPtr, obj: RawPtr, count0: Int, base: Int
   if kind == 0 {
     // A fixed-layout object, the common case: rtMajorSlot's in-place path written out here, with the work stack's
     // base and capacity in locals, since a call per slot cost a third of the trace on one worker. A referent in a
-    // defrag source goes to rtMajorSlot.
+    // defrag source, or a buffer to count (rtMajorCountShared), goes to rtMajorSlot.
     let offs: RawPtr = w.load(fromByteOffset: 64)
     let blocks: RawPtr = space.load(fromByteOffset: 24)
     var qb: RawPtr = w.load(fromByteOffset: 32)
@@ -635,14 +721,15 @@ fun rtMajorScanObj(space: RawPtr, w: RawPtr, obj: RawPtr, count0: Int, base: Int
       if !rtNotObject(child) {
         let ca = child.toInt()
         var lg = 0
-        var source = false
+        var slow = false
         if ca >= base && ca < end {
           lg = log
           let st: UInt8 = blocks.load(fromByteOffset: (ca - base) / 32768)
-          source = st.int == 3
+          let ch: Int = child.load(fromByteOffset: 0)
+          slow = st.int == 3 || (ch & rtCowCountBits) != 0
         }
-        if source {
-          count = rtMajorSlot(space, w, at, count, base, end, now, log)
+        if slow {
+          count = rtMajorSlot(space, w, at, count, base, end, now, log, false)
           qb = w.load(fromByteOffset: 32)
           qcap = w.load(fromByteOffset: 40)
         } else {
@@ -671,7 +758,7 @@ fun rtMajorScanObj(space: RawPtr, w: RawPtr, obj: RawPtr, count0: Int, base: Int
     var hk = 0
     let nhdr = rtHeaderPtrCount(tid)        // header managed pointers (task 180)
     while hk < nhdr {
-      count = rtMajorSlot(space, w, obj.advanced(by: 16 + rtHeaderOffsetAt(tid, hk)), count, base, end, now, log)
+      count = rtMajorSlot(space, w, obj.advanced(by: 16 + rtHeaderOffsetAt(tid, hk)), count, base, end, now, log, false)
       hk = hk + 1
     }
     if rtSliceable(obj, ecap) {
@@ -701,7 +788,7 @@ fun rtMajorScanElems(space: RawPtr, w: RawPtr, obj: RawPtr, tid: Int, nptr: Int,
     var i = 0
     while i < en {
       let off = rtLiveOffsetAt(tid, elemPtr, i)
-      count = rtMajorSlot(space, w, obj.advanced(by: elemBase + off), count, base, end, now, log)
+      count = rtMajorSlot(space, w, obj.advanced(by: elemBase + off), count, base, end, now, log, false)
       i = i + 1
     }
     e = e + 1
@@ -832,8 +919,9 @@ fun rtInSurvivor(space: RawPtr, p: RawPtr) -> Bool {
 // rewrite the slot in place, and push a copy this call made onto worker `w`'s work stack (`count` entries).
 // Returns the updated count. A mature/off-heap referent is unchanged and not pushed — a minor GC never scans
 // the mature space. While `w` scans an old object (w+96), a slot left pointing at a survivor flags it (w+104),
-// so the object is carried to the next minor's remembered set (selfhosted-gc.md §11.8).
-fun rtMinorForward(space: RawPtr, w: RawPtr, fieldAddr: RawPtr, count: Int) -> Int {
+// so the object is carried to the next minor's remembered set (selfhosted-gc.md §11.8). `rooted` says the slot is a
+// root (rtMinorClaim).
+fun rtMinorForward(space: RawPtr, w: RawPtr, fieldAddr: RawPtr, count: Int, rooted: Bool) -> Int {
   let oldWord: RawPtr = fieldAddr.load(fromByteOffset: 0)
   let oldTag = rtRefTag(oldWord)
   let old = oldWord.advanced(by: 0 - oldTag)
@@ -841,7 +929,7 @@ fun rtMinorForward(space: RawPtr, w: RawPtr, fieldAddr: RawPtr, count: Int) -> I
   if oldNull {
     return count
   }
-  let got = rtMinorClaim(space, w, old)
+  let got = rtMinorClaim(space, w, old, rooted)
   let won = got.toInt() & 1
   let new = got.advanced(by: 0 - won)
   let moved = !new.eq(old)
@@ -957,7 +1045,7 @@ fun rtMinorScanObj(space: RawPtr, w: RawPtr, obj: RawPtr, count0: Int) -> Int {
     var i = 0
     while i < nptr {
       let off = Runtime.loadInt32(offs, at: i * 4)
-      count = rtMinorForward(space, w, obj.advanced(by: off), count)
+      count = rtMinorForward(space, w, obj.advanced(by: off), count, false)
       i = i + 1
     }
   } else {
@@ -965,7 +1053,7 @@ fun rtMinorScanObj(space: RawPtr, w: RawPtr, obj: RawPtr, count0: Int) -> Int {
     var hk = 0
     let nhdr = rtHeaderPtrCount(tid)        // header managed pointers (task 180)
     while hk < nhdr {
-      count = rtMinorForward(space, w, obj.advanced(by: 16 + rtHeaderOffsetAt(tid, hk)), count)
+      count = rtMinorForward(space, w, obj.advanced(by: 16 + rtHeaderOffsetAt(tid, hk)), count, false)
       hk = hk + 1
     }
     if rtSliceable(obj, ecap) {
@@ -995,7 +1083,7 @@ fun rtMinorScanElems(space: RawPtr, w: RawPtr, obj: RawPtr, tid: Int, nptr: Int,
     var i = 0
     while i < en {
       let off = rtLiveOffsetAt(tid, elemPtr, i)
-      count = rtMinorForward(space, w, obj.advanced(by: elemBase + off), count)
+      count = rtMinorForward(space, w, obj.advanced(by: elemBase + off), count, false)
       i = i + 1
     }
     e = e + 1
@@ -1369,9 +1457,9 @@ fun rtMinorWork(space: RawPtr, job: RawPtr, w: RawPtr, coord: Bool) {
       while s < end {
         let slot: RawPtr = slotBuf.load(fromByteOffset: s * 8)
         if mode == 0 {
-          count = rtMinorForward(space, w, slot, count)
+          count = rtMinorForward(space, w, slot, count, true)
         } else {
-          count = rtMajorSlot(space, w, slot, count, base, heapEnd, now, log)
+          count = rtMajorSlot(space, w, slot, count, base, heapEnd, now, log, true)
         }
         s = s + 1
       }

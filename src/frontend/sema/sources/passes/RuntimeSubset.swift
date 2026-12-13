@@ -65,7 +65,7 @@ private struct RuntimeSubsetPass {
         case .fiberStart(let v):
             diags.error("runtime-subset function '\(inFn)' may not start a 'fiber' — it allocates a task", at: s.span)
             walkExpr(v, inFn: inFn)
-        case .assign(let t, let v), .compoundAssign(let t, let v):
+        case .assign(let t, let v):
             walkExpr(t, inFn: inFn); walkExpr(v, inFn: inFn)
         case .ret(let e): if let e { walkExpr(e, inFn: inFn) }
         case .ifStmt(let c, let th, let el):
@@ -103,7 +103,7 @@ private struct RuntimeSubsetPass {
                 diags.error("runtime-subset function '\(inFn)' may not call '\(name)' — only other runtime-subset functions and the raw-memory primitives are allowed", at: e.span)
             }
             args.forEach { walkExpr($0.value, inFn: inFn) }
-        case .methodCall(let recv, _, let margs):
+        case .methodCall(let recv, _, let margs, _):
             walkExpr(recv, inFn: inFn); margs.forEach { walkExpr($0, inFn: inFn) }
         case .binary(_, let l, let r): walkExpr(l, inFn: inFn); walkExpr(r, inFn: inFn)
         case .fieldAccess(let base, _): walkExpr(base, inFn: inFn)

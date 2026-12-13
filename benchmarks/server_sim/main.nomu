@@ -14,7 +14,7 @@ fun spin(work: Int, seed: Int) -> Int {
     var x = seed
     var i = 0
     while i < work {
-        x = x * 6364136223846793005 + 1442695040888963407
+        x = x &* 6364136223846793005 &+ 1442695040888963407
         i += 1
     }
     return x
@@ -72,7 +72,7 @@ fun batch(st: RawPtr, first: Int, n: Int, released: Int, heavy: Bool) -> Int {
     }
     let r = task request(st: st, index: first, released: released, heavy: heavy)
     let rest = batch(st: st, first: first + 1, n: n - 1, released: released, heavy: heavy)
-    return rest + r.join()
+    return rest &+ r.join()
 }
 
 // Batches `k` and on, one a millisecond; each batch is a fiber of its own, joined after the later ones.
@@ -84,7 +84,7 @@ fun arrivals(st: RawPtr, k: Int, batches: Int, heavy: Bool) -> Int {
     let released = Time().now
     let b = task batch(st: st, first: k * 8, n: 8, released: released, heavy: heavy)
     let rest = arrivals(st: st, k: k + 1, batches: batches, heavy: heavy)
-    return rest + b.join()
+    return rest &+ b.join()
 }
 
 fun envHeavy() -> Int {

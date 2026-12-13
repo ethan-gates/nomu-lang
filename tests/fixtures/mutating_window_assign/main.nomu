@@ -1,0 +1,20 @@
+// A mutating call on an element writes the array's buffer in place while its code runs (task 276). Code in that
+// window that assigns the array's place, here a field of the class holding it, leaves the call writing a buffer the
+// place no longer holds: the call's end checks the place and traps.
+struct Cell {
+  var v: Int
+  fun poke(h: Holder) {
+    v = v + 1
+    h.cells = []
+  }
+}
+
+class Holder {
+  var cells: Array<Cell>
+}
+
+fun main() {
+  let h = Holder(cells: [Cell(v: 0), Cell(v: 1)])
+  h.cells[0].poke(h: h)
+  print("unreachable\n")
+}

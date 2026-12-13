@@ -880,7 +880,7 @@ fun rtStackListAppend(list: RawPtr, oldW: Int, newW: Int, buf: Int) {
 }
 
 fun rtStackSlot(a: Int, cap: Int) -> Int {
-  return ((a >> 4) * 7046029254386353131) & (cap - 1)
+  return ((a >> 4) &* 7046029254386353131) & (cap - 1)   // a multiplicative hash: it wraps
 }
 
 fun rtStackMapPut(map: RawPtr, cap: Int, key: Int, value: Int) {

@@ -28,6 +28,19 @@ public struct Sema {
     // named: the `runtime` package, and suite fixtures built with `test.runtime_prelude` or
     // `test.runtime_tier` (`internals/runtime-subset.md` §5).
     let runtimeTier: Bool
+    // Whether this module is in the language workspace, the only place the `Builtin` machine types may be named and a
+    // scalar declared (`scalarDecls`).
+    let builtinTier: Bool
+
+    // The scalars whose declarations the prelude holds (`struct Int: Comparable { let value: Builtin.Int64 … }`): such
+    // a struct is its scalar's declaration, whose static functions and conformances are the scalar's, and lays out
+    // nothing of its own, the scalar being the machine value. By the declaration's name here (`Int`, or an imported
+    // one's `origin@Int`).
+    static let scalarNames: [String: Type] = ["Int": .int, "UInt8": .uint8, "UInt64": .uint64, "Double": .double, "Bool": .bool]
+    static let builtinTypes: [String: Type] = ["Int64": .int, "UInt8": .uint8, "UInt64": .uint64, "Double": .double, "Bool": .bool]
+    var scalarDecls: [String: Type] = [:]
+    // The declaration of scalar `t`, when this module sees it.
+    func scalarDecl(_ t: Type) -> String? { scalarDecls.first { $0.value == t }?.key }
 
     // Global declarations, by name.
     var structs: [String: StructDecl] = [:]
@@ -39,6 +52,20 @@ public struct Sema {
     // `static fun` members lowered to free functions (named `Type.method`, no `self`), collected
     // during declaration lowering and appended to the module's decls after the main pass.
     var pendingStaticFuncs: [NOIRDecl] = []
+
+    // The operator functions each type declares (`static fun +(lhs: Vec, rhs: Vec) -> Vec`), by the type's name,
+    // in declaration order: the operator, the signature, and the free function it lowers to.
+    struct OperatorFunc { let op: String; let params: [Type]; let ret: Type; let symbol: String }
+    var operatorFuncs: [String: [OperatorFunc]] = [:]
+    // The compound assignment operator functions each type declares (`fun +=(rhs: Vec)`), by the type's name: the
+    // operator, the right operand's type, and the method's name (`$addAssign`, `OperatorFunction`).
+    struct CompoundFunc { let op: String; let param: Type; let method: String }
+    var compoundFuncs: [String: [CompoundFunc]] = [:]
+    // The defaults of static requirements a type inherits, by the type's name, each with the free function it lowers
+    // to (`Vec.$ne`); and the function filling a static requirement where it is not `Type.requirement`
+    // (`NOIRModule.staticWitnesses`).
+    var inheritedStaticDefaults: [String: [(req: InterfaceMethod, symbol: String)]] = [:]
+    var staticWitnesses: [String: String] = [:]
     var funcs:   [String: FnSig]      = [:]   // named functions + non-print builtins
 
     // Globals (module-private top-level `let`s), by name: the declarations, and each one's lowered form once
@@ -75,6 +102,7 @@ public struct Sema {
     var opaqueBindingCounter = 0
     var taskCounter = 0              // names each `task` site's `Task` binding (`$taskN`)
     var selectCounter = 0            // names each `select` site's temporaries (`$selN`)
+    var compoundCounter = 0          // names each compound assignment's temporaries (`$cN`)
 
     // M5 5.2.1: the generic type parameters (`T`, `U`) in scope while resolving a generic
     // decl's signatures — a bare name here resolves to `.typeParam`, not an unknown type.
@@ -85,6 +113,7 @@ public struct Sema {
     private struct Local {
         let type: Type
         let isMutable: Bool
+        var fieldIsMutable: Bool? = nil   // a bare name for a field of `self`: that field's mutability
     }
 
     // Declared return type of the body being lowered — the contextual type for a
@@ -155,11 +184,12 @@ public struct Sema {
                 moduleFuncs: [String: Set<String>] = [:],
                 moduleTypes: [String: Set<String>] = [:],
                 externalMutatingMethods: Set<String> = [],
-                gcRecordLevel: Int = 0, gcPlan: Int = 0, runtimeTier: Bool = false) {
+                gcRecordLevel: Int = 0, gcPlan: Int = 0, runtimeTier: Bool = false, builtinTier: Bool = false) {
         self.program = program
         self.gcRecordLevel = gcRecordLevel
         self.gcPlan = gcPlan
         self.runtimeTier = runtimeTier
+        self.builtinTier = builtinTier
         self.externalDecls = externalDecls
         self.subsetFuncs = subsetFuncs
         self.fileVisibleModules = fileVisibleModules
@@ -193,7 +223,12 @@ public struct Sema {
             // value witness (M5 5.2.3). Generic *functions* are witness-passed (5.2.2).
             checksSharedArgs = true
             defer { checksSharedArgs = false }
+            if case .structDecl(let d) = decl, let scalar = scalarDecls[d.name] {
+                NOIRGen.lowerScalarDecl(&self, d, scalar)
+                continue
+            }
             if isGenericType(decl) { decls.append(NOIRGen.lowerGenericDecl(&self, decl)); continue }
+            if case .funcDecl(let f) = decl, OperatorFunction.isOperator(f.name) { continue }
             decls.append(NOIRGen.lowerDecl(&self, decl))
         }
         // Imported (external) types are lowered for their layout — codegen needs the aggregate shape to
@@ -203,6 +238,7 @@ public struct Sema {
         // the producer, so they are stripped before lowering here — codegen must emit no definition for
         // them; a call links to the producer's symbol instead (task 100.4.3.5).
         for decl in externalDecls {
+            if case .structDecl(let d) = decl, scalarDecls[d.name] != nil { continue }   // a scalar lays out nothing
             switch decl {
             case .structDecl, .enumDecl, .classDecl:
                 let d = strippingMethodBodies(decl)
@@ -220,10 +256,12 @@ public struct Sema {
 
         // M4.11: infer method mutating-ness, validate `let`-field / `self` writes,
         // annotate the IR, then check that mutating value-type calls have a mutable receiver.
-        let module0 = NOIRModule(decls: decls, interfaces: InterfaceModel.buildIRInterfaces(self),
+        var module0 = NOIRModule(decls: decls, interfaces: InterfaceModel.buildIRInterfaces(self),
                                conformances: conformanceList, composites: compositeList,
                                opaqueUnderlyings: opaqueUnderlyings,
-                               externalMutatingMethods: externalMutatingMethods)
+                               externalMutatingMethods: externalMutatingMethods,
+                               staticWitnesses: staticWitnesses)
+        module0.scalarConformers = Dictionary(uniqueKeysWithValues: scalarDecls.map { ($0.value.specializationKey, $0.key) })
         let mutation = analyzeMutation(module0, into: diags)
         // A mutating value method needs a `var` receiver — whether its mutating-ness was inferred in this
         // module or imported across a boundary (task 100.4.3.5.2; the imported set is keyed the same
@@ -231,7 +269,7 @@ public struct Sema {
         for site in methodCallSites
             where (mutation.mutating.contains(site.callee) || externalMutatingMethods.contains(site.callee))
                   && !site.receiverMutable {
-            diags.error("cannot call mutating method on an immutable value — the receiver must be a 'var'", at: site.span)
+            diags.error("cannot call mutating method on an immutable value — the receiver must be a 'var', a 'var' field or an element of one", at: site.span)
         }
         checkRuntimeSubset(mutation.module, designated: subsetFuncs, into: diags)
         return SemaResult(module: mutation.module, diagnostics: diags, externalFuncNames: externalFuncNames,
@@ -269,6 +307,10 @@ public struct Sema {
         // order (task 100.1): a function signature may name a type declared later, or in another
         // file, so all type names must be known before any signature is resolved.
         for decl in program.decls {
+            if case .structDecl(let d) = decl, let scalar = Sema.scalarNames[d.name] {
+                if builtinTier { scalarDecls[d.name] = scalar }
+                else { diags.error("'\(d.name)' is a builtin type; a struct cannot take its name", at: d.span) }
+            }
             switch decl {
             case .structDecl(let s): structs[s.name] = s
             case .enumDecl(let e):   enums[e.name]   = e
@@ -283,6 +325,9 @@ public struct Sema {
         // Imported (external) type declarations register their names/layouts identically — a consumer
         // uses an imported type by value, so it needs the layout, not a symbol.
         for decl in externalDecls {
+            if case .structDecl(let d) = decl, let bare = ExternalName.decode(d.name)?.name, let scalar = Sema.scalarNames[bare] {
+                scalarDecls[d.name] = scalar
+            }
             switch decl {
             case .structDecl(let s): structs[s.name] = s
             case .enumDecl(let e):   enums[e.name]   = e
@@ -295,6 +340,10 @@ public struct Sema {
         // Phase 2 — resolve function signatures against the now-complete type table.
         for decl in program.decls {
             guard case .funcDecl(let f) = decl else { continue }
+            if OperatorFunction.isOperator(f.name) {
+                diags.error("operator function '\(f.name)' must be declared in a type or an extension of one", at: f.span)
+                continue
+            }
             let saved = genericScope; genericScope = Set(f.generics.map(\.name))
             funcs[f.name] = FnSig(params: f.params.map { resolve($0.type) },
                                   ret: resolve(f.returnType, opaqueOwner: "fn:\(f.name)"),
@@ -327,12 +376,14 @@ public struct Sema {
         // call-site lowering (100.4.3.5.3.3) routes to the erased symbol with the receiver's type-arg VWTs
         // instead of a (nonexistent) monomorphized specialization. Hidden type parameters are the owning
         // type's then the method's own; `self` is the leading value parameter, a `.generic` buffer.
-        func registerGenericMethods(_ typeName: String, _ typeGenerics: [GenericParam], _ methods: [FuncDecl]) {
-            guard !typeGenerics.isEmpty else { return }
-            for m in methods where !m.isStatic {
+        // A non-generic type's methods with type parameters of their own are compiled once there too, `self` concrete.
+        func registerGenericMethods(_ typeName: String, _ typeGenerics: [GenericParam], _ methods: [FuncDecl],
+                                    kind: NamedKind = .struct_) {
+            for m in methods where !m.isStatic && (!typeGenerics.isEmpty || !m.generics.isEmpty) {
                 let gens = typeGenerics + m.generics
                 let saved = genericScope; genericScope = Set(gens.map(\.name))
-                let selfType = Type.generic(base: typeName, args: typeGenerics.map { .typeParam($0.name) })
+                let selfType = typeGenerics.isEmpty ? Type.named(typeName, kind)
+                                                    : Type.generic(base: typeName, args: typeGenerics.map { .typeParam($0.name) })
                 let params = [selfType] + m.params.map { resolve($0.type) }
                 let ret = resolve(m.returnType, opaqueOwner: "fn:\(typeName).\(m.name)")
                 let sym = "m:\(typeName):\(m.name)"
@@ -368,8 +419,8 @@ public struct Sema {
         for decl in externalDecls {
             switch decl {
             case .structDecl(let s): registerGenericMethods(s.name, s.generics, s.methods); registerGenericAccessors(s.name, s.generics, s.properties)
-            case .classDecl(let c):  registerGenericMethods(c.name, c.generics, c.methods); registerGenericAccessors(c.name, c.generics, c.properties)
-            case .enumDecl(let e):   registerGenericMethods(e.name, e.generics, e.methods); registerGenericAccessors(e.name, e.generics, e.properties)
+            case .classDecl(let c):  registerGenericMethods(c.name, c.generics, c.methods, kind: .class_); registerGenericAccessors(c.name, c.generics, c.properties)
+            case .enumDecl(let e):   registerGenericMethods(e.name, e.generics, e.methods, kind: .enum_); registerGenericAccessors(e.name, e.generics, e.properties)
             default: break
             }
         }
@@ -382,19 +433,21 @@ public struct Sema {
         // `externalGenericSigs` so a `Type<Args>.method(…)` call routes through `emitErasedExternalCall`
         // with the instantiation's VWTs. (A static method with its *own* type params rides task 170.)
         func registerStaticMethods(_ typeName: String, _ typeGenerics: [GenericParam], _ methods: [FuncDecl]) {
-            for m in methods where m.isStatic && m.generics.isEmpty {
+            for m in methods where m.isStatic && !OperatorFunction.isOperator(m.name) {
                 let key = "\(typeName).\(m.name)"
+                // The type's parameters, then the method's own.
+                let gens = typeGenerics + m.generics
                 let saved = genericScope
-                if !typeGenerics.isEmpty { genericScope = Set(typeGenerics.map(\.name)) }
+                if !gens.isEmpty { genericScope = Set(gens.map(\.name)) }
                 let params = m.params.map { resolve($0.type) }
                 let ret = resolve(m.returnType)
                 genericScope = saved
-                funcs[key] = FnSig(params: params, ret: ret, generics: typeGenerics,
+                funcs[key] = FnSig(params: params, ret: ret, generics: gens,
                                    visibility: .public, declFile: m.span.file, isExternal: true)
                 externalFuncNames.insert(key)
-                if !typeGenerics.isEmpty {
+                if !gens.isEmpty {
                     externalGenericSigs[key] = ExternalGenericSig(
-                        generics: typeGenerics.map(\.name), bounds: typeGenerics.map { $0.bounds.map(\.name) },
+                        generics: gens.map(\.name), bounds: gens.map { $0.bounds.map(\.name) },
                         params: params, ret: ret)
                 }
             }
@@ -404,6 +457,23 @@ public struct Sema {
             case .structDecl(let s): registerStaticMethods(s.name, s.generics, s.methods)
             case .classDecl(let c):  registerStaticMethods(c.name, c.generics, c.methods)
             case .enumDecl(let e):   registerStaticMethods(e.name, e.generics, e.methods)
+            default: break
+            }
+        }
+        // Operator functions: the module's own are checked; an imported type's were checked where it is declared.
+        for decl in program.decls {
+            switch decl {
+            case .structDecl(let s): registerOperatorFuncs(s.name, s.generics, s.methods, checked: true)
+            case .enumDecl(let e):   registerOperatorFuncs(e.name, e.generics, e.methods, checked: true)
+            case .classDecl(let c):  registerOperatorFuncs(c.name, c.generics, c.methods, checked: true)
+            default: break
+            }
+        }
+        for decl in externalDecls {
+            switch decl {
+            case .structDecl(let s): registerOperatorFuncs(s.name, s.generics, s.methods, checked: false)
+            case .enumDecl(let e):   registerOperatorFuncs(e.name, e.generics, e.methods, checked: false)
+            case .classDecl(let c):  registerOperatorFuncs(c.name, c.generics, c.methods, checked: false)
             default: break
             }
         }
@@ -422,6 +492,106 @@ public struct Sema {
         funcs["sleep"]    = FnSig(params: [.int], ret: .int)
     }
 
+    // Record a type's operator functions. Checked, each must be `static` with no type parameters of its own, take
+    // one parameter for a prefix operator and two for the others, take the type itself as one of them, return
+    // `Bool` when it is a comparison, and differ from the type's others of the same operator in its parameter types.
+    // A compound assignment's is an instance function of one parameter instead, returning nothing.
+    private mutating func registerOperatorFuncs(_ typeName: String, _ typeGenerics: [GenericParam], _ methods: [FuncDecl],
+                                                checked: Bool) {
+        let symbols = OperatorFunction.symbols(typeName, methods)
+        let saved = genericScope; genericScope = Set(typeGenerics.map(\.name)); defer { genericScope = saved }
+        let shown = ExternalName.decode(typeName)?.name ?? typeName
+        for (m, symbol) in zip(methods, symbols) where OperatorFunction.isOperator(m.name) {
+            // A compound one still under its spelling did not take its method name: it is static, or takes the
+            // wrong number of parameters.
+            if OperatorFunction.isCompound(m.name) {
+                if !checked { continue }
+                if m.isStatic {
+                    diags.error("operator function '\(m.name)' must not be 'static': it assigns to its left operand, 'self'", at: m.span)
+                } else {
+                    diags.error("operator function '\(m.name)' takes one parameter, its right operand, not \(m.params.count)", at: m.span)
+                }
+                continue
+            }
+            if checked {
+                if !m.isStatic {
+                    diags.error("operator function '\(m.name)' must be 'static'", at: m.span)
+                    continue
+                }
+                if !m.generics.isEmpty {
+                    diags.error("operator function '\(m.name)' cannot have type parameters of its own", at: m.span)
+                    continue
+                }
+            }
+            guard let symbol else {
+                if checked {
+                    let takes = m.name == "-" ? "one parameter (negation) or two"
+                        : OperatorFunction.word(m.name, arity: 1) != nil ? "one parameter" : "two parameters"
+                    diags.error("operator function '\(m.name)' takes \(takes), not \(m.params.count)", at: m.span)
+                }
+                continue
+            }
+            let params = m.params.map { resolve($0.type) }
+            let ret = resolve(m.returnType)
+            if checked {
+                let ownsType = params.contains { p in
+                    switch p {
+                    case .named(let n, _), .generic(let n, _): return n == typeName
+                    default: return scalarDecls[typeName] == p   // a scalar's declaration: the scalar
+                    }
+                }
+                if !ownsType {
+                    diags.error("operator function '\(m.name)' declared on '\(shown)' must take '\(shown)' as a parameter", at: m.span)
+                    continue
+                }
+                if OperatorFunction.comparisons.contains(m.name), ret != .bool, ret != .error {
+                    diags.error("comparison operator function '\(m.name)' must return 'Bool', not '\(ret)'", at: m.span)
+                    continue
+                }
+                if operatorFuncs[typeName, default: []].contains(where: { $0.op == m.name && $0.params == params }) {
+                    let sig = params.map(\.description).joined(separator: ", ")
+                    diags.error("operator function '\(m.name)' with parameters (\(sig)) is already declared on '\(shown)'", at: m.span)
+                    continue
+                }
+            }
+            operatorFuncs[typeName, default: []].append(OperatorFunc(op: m.name, params: params, ret: ret, symbol: symbol))
+            // An imported type's operator function is defined where the type is, so a call links to that symbol, as a
+            // static method's does; on a generic type, through the compiled-once copy.
+            if !checked {
+                funcs[symbol] = FnSig(params: params, ret: ret, generics: typeGenerics, visibility: .public,
+                                      declFile: m.span.file, isExternal: true)
+                externalFuncNames.insert(symbol)
+                if !typeGenerics.isEmpty {
+                    externalGenericSigs[symbol] = ExternalGenericSig(
+                        generics: typeGenerics.map(\.name), bounds: typeGenerics.map { $0.bounds.map(\.name) },
+                        params: params, ret: ret)
+                }
+            }
+        }
+        // Compound operator functions, named by now (`$addAssign`): each returns nothing, has no type parameters of
+        // its own, and differs from the type's others of the same operator in its parameter's type.
+        for m in methods {
+            guard let op = OperatorFunction.compoundOperator(ofMethod: m.name) else { continue }
+            let param = resolve(m.params[0].type)
+            if checked {
+                if !m.generics.isEmpty {
+                    diags.error("operator function '\(op)' cannot have type parameters of its own", at: m.span)
+                    continue
+                }
+                let ret = resolve(m.returnType)
+                if ret != .void, ret != .error {
+                    diags.error("operator function '\(op)' returns nothing, not '\(ret)': it assigns to 'self'", at: m.span)
+                    continue
+                }
+                if compoundFuncs[typeName, default: []].contains(where: { $0.op == op && $0.param == param }) {
+                    diags.error("operator function '\(op)' with parameter '\(param)' is already declared on '\(shown)'", at: m.span)
+                    continue
+                }
+            }
+            compoundFuncs[typeName, default: []].append(CompoundFunc(op: op, param: param, method: m.name))
+        }
+    }
+
     // MARK: - Share analysis (M5 5.3.2)
 
     // Build the structural share-analysis predicate over every declared type. Field
@@ -429,7 +599,7 @@ public struct Sema {
     // `.typeParam("T")` for the conditional-conformance substitution to work.
     private mutating func buildShareChecker() {
         var table: [String: Shareability.Decl] = [:]
-        for (n, s) in structs {
+        for (n, s) in structs where scalarDecls[n] == nil {
             table[n] = Shareability.Decl(fields: resolveFields(s.fields, params: s.generics),
                                          isClass: false, params: s.generics.map(\.name))
         }
@@ -473,6 +643,20 @@ public struct Sema {
         guard let ref else { return .void }
         // Module-qualified type `util.Point` (task 100.2.3.2): resolve the qualifier + name to the type's
         // per-origin identity, then resolve that identity as the concrete type.
+        // `Builtin.Int64` and the other machine types under the prelude's scalars: the scalars themselves.
+        if ref.qualifier == "Builtin" {
+            guard builtinTier else {
+                // A written type resolves again wherever its declaration is read, so each is reported once.
+                let message = "'Builtin.\(ref.name)' is a machine type under a scalar; only the standard library names one"
+                if !diags.diagnostics.contains(where: { $0.message == message && $0.span == ref.span }) {
+                    diags.error(message, at: ref.span)
+                }
+                return .error
+            }
+            if let t = Sema.builtinTypes[ref.name] { return t }
+            diags.error("unknown builtin type 'Builtin.\(ref.name)'", at: ref.span)
+            return .error
+        }
         if let q = ref.qualifier {
             switch resolveExternal(ref.name, qualifier: q, kind: .type, at: ref.span) {
             case .notExternal: diags.error("'\(q)' is not an imported module in this file", at: ref.span); return .error
@@ -524,6 +708,8 @@ public struct Sema {
         case "RawPtr": return .rawPtr    // task 125 — untyped unmanaged address
         case "Void":   return .void
         default:
+            // A scalar's declaration, by the name an imported declaration gives it (`origin@Bool`), is the scalar.
+            if let scalar = scalarDecls[ref.name] { return scalar }
             // A bare name that resolves to an imported type → its per-origin identity, resolved
             // concretely (task 100.2.3.2). `notExternal` = same-module type or builtin — fall through.
             switch resolveExternal(ref.name, qualifier: nil, kind: .type, at: ref.span) {
@@ -692,8 +878,8 @@ public struct Sema {
         }
     }
 
-    // A heap (reference) type: a class/actor instance or an Array handle — a managed `p1` at runtime,
-    // so `addrOf` (task 150 rung 2) can take its raw address. Structs/enums are value types.
+    // A type held as a managed `p1` at runtime — a class/actor instance, or an Array (a pointer to its buffer) —
+    // so `addrOf` (task 150 rung 2) can take its raw address. Structs/enums are held inline.
     func isReferenceType(_ t: Type) -> Bool {
         switch t {
         case .named(_, .class_), .named(_, .actor_), .array: return true
@@ -999,9 +1185,22 @@ public struct Sema {
         return nil
     }
 
-    // Whether `name` is a mutable (`var`) local — used by the M4.11 caller check.
-    func lookupMutable(_ name: String) -> Bool {
-        for scope in scopes.reversed() { if let l = scope[name] { return l.isMutable } }
+    // Declare a field of `self`, seen in a body by its bare name. It reads as an immutable local; a write to it goes
+    // through the mutation analysis, which checks the field's own mutability.
+    mutating func declareField(_ name: String, _ type: Type, isMutable: Bool) {
+        scopes[scopes.count - 1][name] = Local(type: type, isMutable: false, fieldIsMutable: isMutable)
+    }
+
+    // Whether `name` is an immutable local: a `let` binding or a parameter, not a field of `self`.
+    func isImmutableLocal(_ name: String) -> Bool {
+        for scope in scopes.reversed() { if let l = scope[name] { return l.fieldIsMutable == nil && !l.isMutable } }
+        return false
+    }
+
+    // Whether `name` is a place a mutation can write through: a `var` local, or a `var` field of `self` by its bare
+    // name.
+    func lookupMutablePlace(_ name: String) -> Bool {
+        for scope in scopes.reversed() { if let l = scope[name] { return l.fieldIsMutable ?? l.isMutable } }
         return false
     }
 }

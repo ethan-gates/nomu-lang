@@ -64,7 +64,7 @@ fun rtBufElemStart(tid: Int) -> Int {
 fun rtObjHash(obj: RawPtr, tid: Int) -> Int {
   let prime = 1099511628211
   var h = tid + 1
-  h = h * prime
+  h = h &* prime
   let kind = rtTypeKind(tid)
   let nptr = rtLiveCount(tid, obj)
   if kind == 0 {
@@ -82,15 +82,15 @@ fun rtObjHash(obj: RawPtr, tid: Int) -> Int {
       }
       if !managed {
         let word: Int = obj.load(fromByteOffset: w)
-        h = h * prime
-        h = h + word
+        h = h &* prime
+        h = h &+ word
       }
       w = w + 8
     }
   } else {
     let ecap: Int = obj.load(fromByteOffset: 8)      // array buffer: { header, cap, elems… }
-    h = h * prime
-    h = h + ecap
+    h = h &* prime
+    h = h &+ ecap
     let stride = rtTypeStride(tid)
     let elemStart = rtBufElemStart(tid)
     let elemShaped = rtShapedCount(tid) > 0   // per-element live words (shaped elements)
@@ -116,8 +116,8 @@ fun rtObjHash(obj: RawPtr, tid: Int) -> Int {
         if !managed {
           let at = elemBase + w
           let word: Int = obj.load(fromByteOffset: at)
-          h = h * prime
-          h = h + word
+          h = h &* prime
+          h = h &+ word
         }
         w = w + 8
       }
@@ -144,7 +144,7 @@ fun rtTryMark(obj: RawPtr, counts: RawPtr, fp: RawPtr) -> Bool {
   counts.store(c + 1, toByteOffset: slot)
   let oh = rtObjHash(obj, tid)
   let f: Int = fp.load(fromByteOffset: 0)
-  fp.store(f + oh, toByteOffset: 0)
+  fp.store(f &+ oh, toByteOffset: 0)
   return true
 }
 

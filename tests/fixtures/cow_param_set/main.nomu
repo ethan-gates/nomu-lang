@@ -1,0 +1,10 @@
+// An array is a value, and a parameter is a `let`: a function cannot change its caller's array through it.
+fun zero(xs: Array<Int>) {
+  xs[0] = 0
+}
+
+fun main() {
+  var a = [1]
+  zero(a)
+  print(a[0])
+}

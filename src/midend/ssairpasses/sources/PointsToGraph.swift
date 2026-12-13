@@ -166,6 +166,7 @@ private func record(_ inst: SSAInst, into g: inout PointsToGraph, layout: [Strin
     case .makeClosure(_, let env, _):       if let e = env { g.addSink(e.id, .closureCapture) }
     case .makeStruct(_, let fields):        for e in fields { g.addSink(e.id, .aggregate) }
     case .makeEnum(_, _, let fields):       for e in fields { g.addSink(e.id, .aggregate) }
+    case .copyValue(let v, _):              g.addSink(v.id, .aggregate)
     case .actorSend(let recv, _, let args): g.addSink(recv.id, .actorSend); for a in args { g.addSink(a.id, .actorSend) }
     case .fiber(_, let env, _):          if let e = env { g.addSink(e.id, .fiberCapture) }
     case .call(let c):                      recordCallArgSinks(c, into: &g)

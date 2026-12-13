@@ -1,7 +1,7 @@
 # Method-level generics (a method's own type parameters)
 
-**Avenue:** Usability · **Type/Lifecycle:** `language-feature · needs-design` · **Size:** L ·
-**Status:** needs-design · **Source:** surfaced while building [100](100-modules.md) §100.4.3.5.3.4 —
+**Avenue:** Usability · **Type/Lifecycle:** `language-feature · in-progress` · **Size:** L ·
+**Status:** 170.1–170.5 built; 170.6 (generic interface requirements) open · **Source:** surfaced while building [100](100-modules.md) §100.4.3.5.3.4 —
 the cross-module erased path for generic-type methods assumed an in-module implementation of method-own
 type parameters that does not exist.
 
@@ -26,7 +26,28 @@ struct Logger {                       // the owner need not be generic
 from [151](151-generic-type-methods.md) (methods on a generic type that use only the **type's** params);
 method-level generics apply to methods on non-generic types too.
 
-## Current state (nothing works)
+## Built (170.1–170.5)
+
+- **Scope** (`NOIRGen.enterMethodGenerics`): a method's own type parameters join its type's for its signature and
+  body, with their bounds; one named like a parameter already in scope is an error ("type parameter 'T' of 'f'
+  shadows its type's 'T'"). A method's NOIR function carries them; a static method's free function carries the
+  type's, then its own.
+- **Calls** (`GenericInference.genericMethodCall`, `inferStaticCall`): the method's parameters are inferred as a
+  generic function's are; a static method of a generic type infers the type's and its own together, or takes the
+  type's written (`Box<Int>.both(t:u:)`) and infers its own. NOIR's `methodCall` carries the method's arguments
+  (`typeArgs`), as `call` does.
+- **Monomorphization**: a call names its specialization (`map<String>`), made in the receiver's type (an instance of
+  a generic type, or a plain type) from the method's template and joined to that type's methods; the template
+  stays out of concrete code. A non-generic type's generic methods are also compiled once, with recipes, for
+  other modules.
+- **Codegen and the boundary**: the `.nmi` carries generic methods and static methods; an importer registers each
+  compiled-once copy (`m:<origin@Type>:method`, `self` concrete for a non-generic type) and calls it with the type's
+  arguments, then the method's; release specializes a generic type's from its shipped template.
+- Tests: Sema tests (the call's type arguments, shadowing, an uninferrable call); the suite cases
+  `method-generics` and `method-generics-modules`, each in debug, release and `mono: edge` (a non-generic type and a
+  generic one, instance and static, bounded, mutating, nested calls, across modules).
+
+## Before this task (nothing worked)
 
 The parser accepts `fun pick<U>(…)`, but the method's own `<U>` is never put into scope, so even a body
 on a **non-generic** type fails at the frontend:
@@ -38,6 +59,20 @@ error: unknown type 'U'
 Nothing downstream (call-site inference of the method's args, monomorphization, codegen) handles a
 per-method type parameter. [151](151-generic-type-methods.md) lists this as an open tail ("Own generics
 on a member"); ownership of the whole feature moves here.
+
+## Decided
+
+Swift's rules, checked against Nomu's inference: a method's own parameters are inferred in the same single forward
+pass a generic function's are (arguments, then the expected type for one still unbound), so they add none of
+Swift's backtracking.
+
+- **No explicit type arguments on a method call** (`b.map<String>(f)`), as Swift rejects them and as Nomu's free
+  functions already do (`f<Int>(x)` is an error). A typed binding fixes what inference cannot. Allowing them would
+  be one change for functions and methods together, if ever.
+- **A method's parameter named like its type's is an error** (Swift 6's rule: "shadows a generic parameter").
+- **Static methods take their own parameters too** (`static fun of<U>(…)`).
+- **Interface requirements with their own parameters** (`fun map<U>(…)` in an interface) are Swift's too, built as
+  170.6: their witness slots take the method's type arguments, work beyond 170.1–170.5.
 
 ## Scope — this task owns the whole picture
 
@@ -76,6 +111,11 @@ its own and is where most of the work is):
   `InterfaceFunc.generics` field exists); `interfaceToDecls` reconstructs them; Sema registers the erased
   sig; the consumer call lowering threads both axes' VWTs through `emitErasedExternalCall`.
 - The 100.4.3.7 method-differential test leg (erased split-module output == mono) covers this once it lands.
+
+### 170.6 — Generic interface requirements
+- An interface requirement with its own type parameters (`fun map<U>(f: (Self) -> U) -> U`): a conformer's method
+  of the same parameters fills it; specialized, a direct call; compiled once, a witness slot that takes the
+  method's type arguments (their VWTs) after the receiver.
 
 ## Why it matters
 

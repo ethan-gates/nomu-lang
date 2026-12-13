@@ -21,7 +21,7 @@ public indirect enum Type: Equatable, Codable {
     case opaque(interfaces: [String], owner: String)  // `some I` / `some A & B` — one hidden concrete underlying (M5 A3). `owner` gives per-function/binding identity (Swift-style); the underlying is looked up in NOIRModule.opaqueUnderlyings. Unboxed, statically dispatched.
     case typeParam(String)                          // a generic type parameter `T` in scope (M5 5.2.1)
     case generic(base: String, args: [Type])        // an applied generic type `Box<Int>` (M5 5.2.1)
-    case array(Type)                                // `Array<T>` — a builtin variable-size reference type (M6 stdlib). Reference semantics (a managed handle); the element `T` is monomorphized like any other generic argument.
+    case array(Type)                                // `Array<T>` — a builtin variable-size collection (M6 stdlib). A copy-on-write value: one managed pointer to its buffer; the element `T` is monomorphized like any other generic argument.
     case rawPtr                                     // `RawPtr` — an untyped, byte-addressable unmanaged (addrspace 0) address (task 125). A value type holding one raw word; never a GC root.
     case ptr(Type)                                  // `Ptr<T>` — a typed unmanaged (addrspace 0) pointer to `T`; `T` gives the element stride + load/store type (task 125). A value type; never a GC root.
     case function(params: [Type], ret: Type)       // closures and named functions share this

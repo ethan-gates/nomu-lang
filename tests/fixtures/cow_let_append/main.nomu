@@ -1,0 +1,6 @@
+// An array is a value: a `let` array cannot change.
+fun main() {
+  let a: Array<Int> = [1]
+  a.append(2)
+  print(a.count)
+}

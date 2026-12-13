@@ -20,7 +20,7 @@ fun spin(work: Int, seed: Int) -> Int {
     var x = seed
     var i = 0
     while i < work {
-        x = x * 6364136223846793005 + 1442695040888963407
+        x = x &* 6364136223846793005 &+ 1442695040888963407
         i += 1
     }
     return x
@@ -43,7 +43,7 @@ fun churn(n: Int, seed: Int) -> Int {
     var head = Box(v: seed, next: .none)
     var i = 0
     while i < n {
-        head = Box(v: head.v + i, next: .some(head))
+        head = Box(v: head.v &+ i, next: .some(head))
         if i % 64 == 0 {
             head = Box(v: head.v, next: .none)
         }
@@ -57,10 +57,10 @@ fun bigArray(n: Int, seed: Int) -> Int {
     var xs: Array<Int> = []
     var i = 0
     while i < n {
-        xs.append(seed + i)
+        xs.append(seed &+ i)
         i += 1
     }
-    return xs[n / 2] + xs.count
+    return xs[n / 2] &+ xs.count
 }
 
 // Mode 4: recursion `n` deep, whose frames the stack must hold at once.
@@ -68,8 +68,8 @@ fun deep(n: Int, x: Int) -> Int {
     if n == 0 {
         return x
     }
-    let r = deep(n: n - 1, x: x * 3 + 1)
-    return r * 5 + n
+    let r = deep(n: n - 1, x: x &* 3 &+ 1)
+    return r &* 5 &+ n
 }
 
 fun deepFiber(n: Int, x: Int) -> Int {
@@ -132,20 +132,20 @@ fun busy(mode: Int, done: RawPtr, me: Int, depth: Int) -> Int {
     }
     while done.atomicLoad(fromByteOffset: 0) == 0 {
         if mode == 0 {
-            acc = acc + spin(work: 1000000, seed: acc)
+            acc = acc &+ spin(work: 1000000, seed: acc)
         } else if mode == 1 {
-            acc = acc + fib(n: 27)
+            acc = acc &+ fib(n: 27)
         } else if mode == 2 {
-            acc = acc + churn(n: 100000, seed: acc)
+            acc = acc &+ churn(n: 100000, seed: acc)
         } else if mode == 3 {
-            acc = acc + bigArray(n: 1000000, seed: acc)
+            acc = acc &+ bigArray(n: 1000000, seed: acc)
         } else if mode == 4 {
             let t = task deepFiber(n: depth, x: acc)
-            acc = acc + t.join()
+            acc = acc &+ t.join()
         } else if mode == 5 {
-            acc = acc + pingPong(a: a, b: b, n: 1000)
+            acc = acc &+ pingPong(a: a, b: b, n: 1000)
         } else {
-            acc = acc + printMany(n: 1000, seed: acc)
+            acc = acc &+ printMany(n: 1000, seed: acc)
         }
         rounds += 1
     }

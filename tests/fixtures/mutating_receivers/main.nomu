@@ -1,0 +1,186 @@
+// A mutating method can be called on a field or an element (task 276). It takes its receiver as the object holding it
+// and the offset inside it: the method rebuilds `self` from them, so a collection that moves the object during the
+// call moves `self` with it, and a reference stored through `self` takes the barrier on that object, which may be a
+// heap object (an array buffer, a class object, an `any` box) or the caller's slot. Each `grow` allocates on every
+// step and stores the new node through `self`; under collector stress each allocation collects, so the object
+// holding `self` moves and ages while the method runs.
+
+class Node {
+  let v: Int
+}
+
+interface Grower {
+  fun grow(k: Int)
+  fun total() -> Int
+}
+
+struct Chain: Grower {
+  var last: Node
+  var nodes: Array<Node>
+  var count: Int
+
+  fun grow(k: Int) {
+    var i = 0
+    while i < k {
+      last = Node(v: count)
+      nodes.append(last)
+      count = count + 1
+      i = i + 1
+    }
+  }
+
+  fun total() -> Int {
+    var s = last.v
+    var i = 0
+    while i < nodes.count {
+      s = s + nodes[i].v
+      i = i + 1
+    }
+    return s
+  }
+}
+
+fun fresh() -> Chain {
+  return Chain(last: Node(v: 0), nodes: [], count: 0)
+}
+
+// Through `any Grower`: `self` is inside the box's payload, a heap object.
+fun driveBoxed(g: any Grower) -> Int {
+  var round = 0
+  while round < 100 {
+    g.grow(k: 20)
+    round = round + 1
+  }
+  return g.total()
+}
+
+// A class holding the struct in a field, and an array of them.
+class Holder {
+  var chain: Chain
+  var chains: Array<Chain>
+  let tag: Int
+}
+
+// A struct whose mutating methods call mutating methods on its fields and elements: inferred mutating through them.
+struct Pair {
+  var a: Chain
+  var many: Array<Chain>
+
+  fun growBoth(k: Int) {
+    a.grow(k: k)
+    self.many[0].grow(k: k)
+    many[1].grow(k: k)
+  }
+}
+
+// A struct with a mutating method that reads an array holding the receiver. Writes through `self` must not show in
+// the argument, which holds the array as it was when the call began.
+struct Acc {
+  var items: Array<Int>
+  var sum: Int
+
+  fun absorb(other: Array<Acc>) {
+    sum = sum + 100
+    items.append(other[0].sum)
+    items.append(other[0].items.count)
+  }
+}
+
+// Code a mutating call on an element runs may read the array, and lend it to a call, through the class holding it: it
+// sees the element as the call has written it so far. After the call the array mutates as usual.
+struct Cell {
+  var v: Int
+
+  fun peek(h: CellHolder) -> Int {
+    v = v + 10
+    return h.cells[0].v + countOf(xs: h.cells)
+  }
+}
+
+class CellHolder {
+  var cells: Array<Cell>
+}
+
+fun countOf(xs: Array<Cell>) -> Int {
+  return xs.count
+}
+
+fun show(label: String, n: Int) {
+  print(label)
+  print(" ")
+  print(n)
+  print("\n")
+}
+
+fun pick(i: Int, label: String) -> Int {
+  print(label)
+  print("\n")
+  return i
+}
+
+fun main() {
+  // A local receiver: its slot is its own object.
+  var c = fresh()
+  var round = 0
+  while round < 100 {
+    c.grow(k: 20)
+    round = round + 1
+  }
+  show(label: "local", n: c.total())
+  show(label: "boxed", n: driveBoxed(g: fresh()))
+
+  // A class's struct field, and an element of a class's array field.
+  let h = Holder(chain: fresh(), chains: [fresh(), fresh()], tag: 7)
+  round = 0
+  while round < 100 {
+    h.chain.grow(k: 20)
+    h.chains[round % 2].grow(k: 10)
+    round = round + 1
+  }
+  show(label: "field", n: h.chain.total())
+  show(label: "element 0", n: h.chains[0].total())
+  show(label: "element 1", n: h.chains[1].total())
+
+  // An element of a local array, and a field of an element.
+  var cs = [fresh(), fresh(), fresh()]
+  var ps = [Pair(a: fresh(), many: [fresh(), fresh()])]
+  round = 0
+  while round < 60 {
+    cs[round % 3].grow(k: 10)
+    ps[0].a.grow(k: 1)
+    ps[0].many[round % 2].grow(k: 2)
+    round = round + 1
+  }
+  show(label: "local element", n: cs[0].total() + cs[1].total() + cs[2].total())
+  show(label: "nested field", n: ps[0].a.total())
+  show(label: "nested element", n: ps[0].many[0].total() + ps[0].many[1].total())
+
+  // Mutating calls inside a mutating method, on its fields and elements.
+  var p = Pair(a: fresh(), many: [fresh(), fresh()])
+  p.growBoth(k: 30)
+  ps[0].growBoth(k: 3)
+  show(label: "inferred", n: p.a.total() + p.many[0].total() + p.many[1].total())
+  show(label: "inferred element", n: ps[0].a.total() + ps[0].many[0].total() + ps[0].many[1].total())
+
+  // A copy taken before the call keeps its value: the call copies the marked buffer first.
+  let before = h.chains
+  h.chains[0].grow(k: 5)
+  show(label: "kept", n: before[0].total())
+  show(label: "changed", n: h.chains[0].total())
+
+  // An argument that reads the receiver's own array sees it as it was before the call.
+  var accs = [Acc(items: [], sum: 3), Acc(items: [], sum: 4)]
+  accs[0].absorb(other: accs)
+  show(label: "absorbed sum", n: accs[0].sum)
+  show(label: "absorbed seen sum", n: accs[0].items[0])
+  show(label: "absorbed seen count", n: accs[0].items[1])
+
+  let ch = CellHolder(cells: [Cell(v: 1), Cell(v: 2)])
+  show(label: "window read", n: ch.cells[0].peek(h: ch))
+  ch.cells.append(Cell(v: 3))
+  show(label: "after window", n: ch.cells.count + ch.cells[0].v)
+
+  // The receiver's index runs first, then the argument, then the call.
+  cs[pick(i: 1, label: "index")].grow(k: pick(i: 2, label: "argument"))
+  show(label: "ordered", n: cs[1].total())
+}

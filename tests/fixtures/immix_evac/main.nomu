@@ -47,9 +47,8 @@ fun main() {
   print(newRootA != oldRootA)          // 1 — the root moved (evacuation happened)
   print("\n")
 
-  // reach the moved Box: handle.bufptr (byte 16) → buffer element 0 (byte 16), both slots fixed up
-  let buf: RawPtr = newRoot.load(fromByteOffset: 16)
-  let box0: RawPtr = buf.load(fromByteOffset: 16)
+  // reach the moved Box: the array is its buffer, whose element 0 (byte 24) is a fixed-up slot
+  let box0: RawPtr = newRoot.load(fromByteOffset: 24)
   let newBox0A = box0.toInt()
   print(newBox0A != oldBox0A)          // 1 — the live Box moved too
   print("\n")

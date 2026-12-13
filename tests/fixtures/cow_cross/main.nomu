@@ -1,0 +1,226 @@
+// Arrays cross fibers by sharing their buffer (task 276). A crossing marks the buffer shared when the sender keeps
+// it, so a write on either side copies first and the other side's view holds still. Crossings: a channel send, a
+// `select` send case, a task's arguments and result (joined twice), a `fiber`'s arguments, an actor's messages and
+// construction, and a message through `any` (dispatched, and devirtualized where the box is built here). Each array
+// has room to grow, so a write after a missed mark lands in the buffer the other side holds. Each line prints a view
+// after the other side wrote its own.
+
+struct Batch {
+  let id: Int
+  var items: Array<Int>
+}
+
+struct Wrap<T> {
+  var xs: Array<T>
+}
+
+interface Sink {
+  fun put(xs: Array<Int>)
+  fun report(label: String, done: Channel<Int>)
+}
+
+actor Keeper: Sink {
+  var kept: Array<Int> = []
+  on put(xs: Array<Int>) {
+    kept = xs
+  }
+  on report(label: String, done: Channel<Int>) {
+    show(label, kept)
+    kept[0] = -1
+    done.send(0)
+  }
+}
+
+actor Holder {
+  var rows: Array<Array<Int>>
+  on report(done: Channel<Int>) {
+    show("actor-made", rows[0])
+    rows[0][0] = -1
+    done.send(0)
+  }
+}
+
+fun show(label: String, xs: Array<Int>) {
+  print(label)
+  var i = 0
+  while i < xs.count {
+    print(" ")
+    print(xs[i])
+    i = i + 1
+  }
+  print("\n")
+}
+
+// Three elements in a buffer with room for four.
+fun three(a: Int, b: Int, c: Int) -> Array<Int> {
+  var out: Array<Int> = []
+  out.append(a)
+  out.append(b)
+  out.append(c)
+  return out
+}
+
+fun total(xs: Array<Int>) -> Int {
+  var s = 0
+  var i = 0
+  while i < xs.count {
+    s = s + xs[i]
+    i = i + 1
+  }
+  return s
+}
+
+fun built(n: Int) -> Array<Int> {
+  return three(n, n + 1, n + 2)
+}
+
+// Waits for the go signal, then shows what it was passed, then writes its own view.
+fun later(label: String, xs: Array<Int>, go: Channel<Int>, done: Channel<Int>) {
+  switch go.receive() {
+  case .some(let g):
+  case .none:
+  }
+  show(label, xs)
+  var mine = xs
+  mine[1] = -1
+  done.send(0)
+}
+
+// A fiber's work on a shared outer array: write an inner one through its own copy.
+fun rowWork(rows: Array<Array<Int>>, k: Int) -> Int {
+  var r = rows
+  var i = 0
+  while i < 200 {
+    r[0].append(k)
+    r[1][0] = k
+    i = i + 1
+  }
+  return total(r[0]) + total(r[1]) + total(rows[0]) + total(rows[1])
+}
+
+fun feed(s: any Sink, xs: Array<Int>) {
+  s.put(xs: xs)
+}
+
+fun wait(done: Channel<Int>) {
+  switch done.receive() {
+  case .some(let v):
+  case .none:
+  }
+}
+
+fun main() {
+  let done = Channel<Int>.make(capacity: 1)
+
+  // A channel send the sender keeps.
+  let ch = Channel<Array<Int>>.make(capacity: 1)
+  var xs = three(1, 2, 3)
+  ch.send(xs)
+  xs[0] = 10
+  switch ch.receive() {
+  case .some(let got):
+    var mine = got
+    mine[1] = 20
+    show("channel", got)
+    show("channel-mine", mine)
+  case .none:
+  }
+  show("channel-sender", xs)
+
+  // A `select` send case.
+  var ys = three(4, 5, 6)
+  select {
+  case ch.send(ys):
+  }
+  ys[0] = 40
+  switch ch.receive() {
+  case .some(let got): show("select", got)
+  case .none:
+  }
+
+  // A struct and a generic struct holding arrays.
+  let bc = Channel<Batch>.make(capacity: 1)
+  var b = Batch(id: 7, items: three(7, 8, 9))
+  bc.send(b)
+  b.items[0] = 70
+  switch bc.receive() {
+  case .some(let got): show("batch", got.items)
+  case .none:
+  }
+  let wc = Channel<Wrap<Int>>.make(capacity: 1)
+  var w = Wrap<Int>(xs: three(1, 1, 1))
+  wc.send(w)
+  w.xs[2] = 0
+  switch wc.receive() {
+  case .some(let got): show("wrap", got.xs)
+  case .none:
+  }
+
+  // A task's result, joined twice: each join holds the stored value.
+  let t = task built(30)
+  let r1 = t.join()
+  let r2 = t.join()
+  var m1 = r1
+  m1[0] = 0
+  show("task-join", r2)
+  show("task-mine", m1)
+
+  // A task's and a fiber's arguments the sender keeps.
+  var zs = three(11, 12, 13)
+  let go = Channel<Int>.make(capacity: 1)
+  fiber later("fiber", zs, go, done)
+  zs[1] = 0
+  go.send(1)
+  wait(done)
+  let tt = task total(zs)
+  zs[2] = 0
+  show("task-arg", zs)
+  print(tt.join())
+  print("\n")
+
+  // Actor messages the sender keeps: one sent on the actor, one through `any` dispatched in `feed`, one through a box
+  // built here. One sender's messages run in order, so each report sees the write after the put.
+  let k = Keeper()
+  var ka = three(21, 22, 23)
+  k.put(xs: ka)
+  ka[0] = 0
+  k.report(label: "actor", done: done)
+  wait(done)
+  var kb = three(24, 25, 26)
+  feed(k, kb)
+  kb[1] = 0
+  k.report(label: "actor-any", done: done)
+  wait(done)
+  var kc = three(27, 28, 29)
+  let s: any Sink = k
+  s.put(xs: kc)
+  kc[2] = 0
+  s.report(label: "actor-box", done: done)
+  wait(done)
+  show("actor-sender", ka)
+  show("actor-sender", kb)
+  show("actor-sender", kc)
+
+  // An actor built from arrays the sender keeps, and an outer array shared by fibers that each write an inner one.
+  var rows: Array<Array<Int>> = []
+  rows.append(three(1, 2, 3))
+  rows.append(three(4, 5, 6))
+  let h = Holder(rows: rows)
+  rows[0][0] = 100
+  h.report(done: done)
+  wait(done)
+  show("actor-made-sender", rows[0])
+  let t1 = task rowWork(rows, 1)
+  let t2 = task rowWork(rows, 2)
+  let t3 = task rowWork(rows, 3)
+  rows[0][1] = 200
+  rows[1][1] = 500
+  print(t1.join())
+  print(" ")
+  print(t2.join())
+  print(" ")
+  print(t3.join())
+  print("\n")
+  show("rows0", rows[0])
+  show("rows1", rows[1])
+}

@@ -47,9 +47,8 @@ fun main() {
   // second collection: the fragmented blocks are selected as sources and their survivors compacted
   let r2 = rtImmixCollectDefrag(space, r1)
 
-  // reach the compacted survivor: handle.bufptr (byte 16) → buffer element 0 (byte 16), both slots fixed up
-  let buf: RawPtr = r2.load(fromByteOffset: 16)
-  let box0: RawPtr = buf.load(fromByteOffset: 16)
+  // reach the compacted survivor: the array is its buffer, whose element 0 (byte 24) is a fixed-up slot
+  let box0: RawPtr = r2.load(fromByteOffset: 24)
   let newBox0A = box0.toInt()
   print(newBox0A != oldBox0A)          // 1 — a survivor moved (defrag fired)
   print("\n")

@@ -112,6 +112,10 @@ final class LLVMGen {
     // (`any A & B`) get their struct type + instance in `compositeTypes`/`compositeGlobals`, keyed
     // `type::A&B`. Built lazily on first box/upcast/dispatch — the ABI both egresses must share.
     var interfaceDefs: [String: NOIRInterface] = [:]
+    var staticWitnesses: [String: String] = [:]   // `NOIRModule.staticWitnesses`: a static requirement's function by `Type.req`
+    // `NOIRModule.scalarConformers`, and back: a scalar's declaration names it as a conformer (`Int`, `origin@Int`).
+    var scalarConformers: [String: String] = [:]
+    var scalarTypes: [String: Type] = [:]
     var witnessSlotsCache: [String: [String]] = [:]
     var witnessTypes: [String: LLVMTypeRef] = [:]
     var witnessGlobals: [String: LLVMValueRef] = [:]
@@ -209,7 +213,13 @@ final class LLVMGen {
     var enumShapeIds: [String: UInt64] = [:]
     var anyBoxMapId: UInt64?                      // one shared map for every `any I` box (payload at byte 16)
     var leafShapeIds: [ShapeLeaf: UInt64] = [:]   // one shared kind-2 descriptor per shaped leaf (task 176.5)
-    var arrayHandleMapId: UInt64?                 // one shared type-id for every Array handle (bufptr at byte 16)
+    var emptyArrayBufferRef: LLVMValueRef?        // the static buffer every empty Array points at (`emptyArrayBuffer`)
+    // Builds a mark witness's body (`markWitness`): marks the buffers of the value of the given type at the address.
+    // Set by the egress, whose `markBuffers` it runs.
+    var markWitnessBody: ((_ addr: LLVMValueRef, _ t: Type) -> Void)?
+    // Marks the buffers of a value of the given type, where an actor's witness thunk puts an argument in a message.
+    // Set by the egress, whose `markBuffers` it runs.
+    var markValueBody: ((_ value: LLVMValueRef, _ t: Type) -> Void)?
     var mailboxTypeId: UInt64?                    // one shared type-id for every mailbox object
 
     // Debug info (8.3, DWARF Tier 0). `di` nil ⇒ debug work is skipped. `currentScope` is the active

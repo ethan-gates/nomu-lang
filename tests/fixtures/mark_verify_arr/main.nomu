@@ -1,8 +1,9 @@
 // Task 150 rung 2 (mark-verify), increment 4: array coverage — exercise the tracer's variable-size path.
-// Seeding from an Array<Box> handle, the tracer must follow the handle's bufptr to the buffer (a kind=1
-// array object), scan each of the buffer's element slots via the per-element pointer map, and mark every
-// live Box. Live set from the handle: 1 handle + 1 buffer + 3 Boxes = 5 objects. If the tracer skipped the
-// kind=1 buffer path, only {handle, buffer} would be marked (total 2) — so TOTAL 5 tests buffer scanning.
+// Seeding from an Array<Box>, which is its buffer (a kind=1 array object), the tracer must scan each of the
+// buffer's element slots via the per-element pointer map and mark every live Box. Live set: 1 buffer +
+// 3 Boxes = 4 objects. If the tracer skipped the kind=1 element scan, only the buffer would be marked
+// (total 1) — so TOTAL 4 tests buffer scanning. Type 0 is the empty array's buffer descriptor (`[]`), with
+// no live objects.
 class Box {
   var v: Int
 }

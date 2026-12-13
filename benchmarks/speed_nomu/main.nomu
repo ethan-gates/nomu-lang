@@ -13,8 +13,8 @@ fun fib_iter(n: Int) -> Int {
     var c = 1
     var p = 0
     while i <= n {
-        c = c + p
-        p = c - p
+        c = c &+ p
+        p = c &- p
         i = i + 1
     }
     return c

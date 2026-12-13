@@ -33,6 +33,9 @@ public enum CompilerSettings {
             Setting("opt.inline_alloc", .bool, default: .bool(true),
                     doc: "The inline TLAB bump fast path; off sends every allocation to the runtime call.",
                     targets: [.compile], granularity: .module),
+            Setting("lint.copies", .bool, default: .bool(false),
+                    doc: "Warn at each array write that copies because a copy made earlier in the same function shares its buffer.",
+                    targets: [.compile], granularity: .module),
             // Measurement only (task 243.1): each removes a cost of finding roots, unsoundly, to bound what a
             // different frame mechanism could save. A binary built with any of them is correct only while no
             // collection runs.

@@ -12,7 +12,7 @@ fun spin(work: Int, seed: Int) -> Int {
     var x = seed
     var i = 0
     while i < work {
-        x = x * 6364136223846793005 + 1442695040888963407
+        x = x &* 6364136223846793005 &+ 1442695040888963407
         i += 1
     }
     return x
@@ -29,7 +29,7 @@ fun busy(st: RawPtr, me: Int) -> Int {
             st.atomicFetchAdd(1, atByteOffset: 8)
             go = false
         } else {
-            acc = acc + spin(work: 10000, seed: acc)
+            acc = acc &+ spin(work: 10000, seed: acc)
         }
     }
     return acc
@@ -48,7 +48,7 @@ fun spawn(st: RawPtr, k: Int) -> Int {
     }
     let w = task busy(st: st, me: k)
     let rest = spawn(st: st, k: k - 1)
-    return rest + w.join()
+    return rest &+ w.join()
 }
 
 fun envCarriers() -> Int {

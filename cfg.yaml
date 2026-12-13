@@ -26,6 +26,7 @@ configs:
   measure_no_stack_checks: null
   measure_libc_direct: null
   measure_no_spare_bits: null
+  lint_copies: null
 opt:
   mono mono_all: all
   mono mono_none: none
@@ -45,6 +46,8 @@ gc gc_record_full:
   record: full
 gc gc_immix:
   plan: immix
+lint lint_copies:
+  copies: true
 # Measurement only (task 243.1): unsound while anything collects.
 measure measure_no_statepoints:
   no_statepoints: true

@@ -64,68 +64,180 @@ reuse.
 
 ## 3. Array&lt;T&gt; — **Decided (as built)**
 
-`Array<T>` is a **reference type**: a managed handle shared on assignment (`var b = a` aliases `a`;
-mutation is visible through every reference, like a class). Value semantics with copy-on-write is the
-intended end state ([276](../plans/tasks/276-copy-on-write-collections.md), after
-[123](../plans/tasks/123-move-semantics.md)'s no-go on moves), so reference semantics is the interim. — **Decided (2026-08; value-later Open).**
+`Array<T>` is a **value type** with copy-on-write ([276](../plans/tasks/276-copy-on-write-collections.md), after
+[123](../plans/tasks/123-move-semantics.md)'s no-go on moves): assignment shares the buffer, and a mutation copies a
+buffer that may be shared before it writes. A `let` array, a parameter and a `let` field are immutable; `append`
+and `a[i] = x` need a mutable place (a `var`, a `var` field, or an element of one).
 
 ### 3.1 Layout
 
-Two heap objects, both in the moving GC heap:
+An `Array` value is one managed pointer to its buffer, a `ManagedBuffer<Int, Element>` whose header field is the
+count: `{ i64 header, i64 cap, i64 count, elems… }`. Element `i` sits at byte `24 + i*stride`, in `T`'s natural
+representation (a reference element is one pointer; a value aggregate is stored inline). Each element type has its
+own buffer type-id (`arrayBufTypeId`). `cap` is the allocated element count.
 
-- **Handle** — fixed 24 bytes: `{ i64 header, i64 len, p1 bufptr }`. One shared type-id for every
-  `Array<T>` (the layout does not vary with `T`); its pointer map is `[16]` (the `bufptr` slot). `len`
-  is the live element count. `bufptr` is a managed pointer to the buffer (never null — an empty array
-  gets a zero-capacity buffer).
-- **Buffer** — variable size: `{ i64 header, i64 cap, elems… }`. Element `i` sits at byte
-  `16 + i*stride`, in `T`'s natural representation (a reference element is one pointer; a value
-  aggregate is stored inline). Per element type it has its own type-id. `cap` is the allocated element
-  count.
+The header word's bits 37–39 are the copy-on-write bits: shared, lent and exclusive (`collect.nomu` has the whole
+header layout). The heap verifier allows them only on a buffer.
 
-Elements between `len` and `cap` are always zero (rt_alloc zeroing; grow copies only the live prefix),
-so their managed offsets read null and the collector skips them.
+Every empty array points at one static buffer, `__nomu_empty_array` (`{ header, 0, 0 }`, one per module, folded at
+link), whose header carries the shared bit, so the first mutation copies it and the program never writes it. The
+collector treats it as an object outside the heap.
+
+Elements between `count` and `cap` are always zero (allocation zeroes; a copy or a grow copies only the live
+prefix), so their managed offsets read null and the collector skips them.
 
 ### 3.2 GC object model (the variable-size extension)
 
-The buffer is the first variable-size GC object. Its type-id is registered as **kind = array**
-(`nomu_gc_typemap_kind[id] == 1`) with an element **stride** (`nomu_gc_typemap_stride`) and an element
-**pointer map** (`nomu_gc_typemap`, the managed offsets *within one element*). The binding
-(`gcbinding/lib.rs`) branches on the kind:
-
-- **`get_current_size`** = `16 + cap*stride` (reads `cap` from the object; the whole allocation).
-- **`scan_object`** applies the per-element map at each of the `cap` element slots.
-- **`copy`** / relocation are size-driven, so they need no array-specific code (the 6.2.4 payoff).
-
-The handle is an ordinary fixed object (kind 0); tracing it follows `bufptr` to the buffer, which is
-then sized and scanned as above. Both objects relocate under evacuation; element references inside the
-buffer are updated. Validated: `tests/fixtures/arr_gc.nomu` + `tools/arr-gc.sh` (an `Array<Box>` built by
-`append` is byte-identical under NoGC and constant Immix evacuation).
+The buffer is a variable-size GC object: its type-id is registered as **kind = array** with an element
+**stride** and an element **pointer map** (the managed offsets *within one element*). The collector sizes it as
+`24 + cap*stride` (reading `cap` from the object), applies the per-element map at each of the `cap` element slots,
+and relocates it by size, with no array-specific copy code. A holder of an array (a local, a field, an element)
+holds the buffer pointer itself, so tracing reaches the buffer directly. Validated:
+`tests/fixtures/arr_gc.nomu` (an `Array<Box>` built by `append` is byte-identical under NoGC and constant Immix
+evacuation).
 
 ### 3.3 Operations (codegen-lowered)
 
 `[…]`, `a[i]`, `a.count`, `a[i] = x`, and `a.append(x)` desugar in Sema to dedicated IR (`arrayLit`,
-`index`) or builtin calls (`__array_count_int` / `__arraySet` / `__arrayAppend`), lowered in
-`Lowering.swift`:
+`index`) or builtin calls (`__array_count_int` / `__arraySet` / `__arrayAppend`). SSAIR generation lowers a
+mutation as a modify access on its place (`arrayPlace`, `structAddr(forModify:)` in `FunctionLowerer.swift`), and
+`EgressArrays.swift` emits the operations:
 
-- **Literal** allocates the handle + buffer and stores elements.
-- **Subscript read/write** emit an unsigned `idx >= len` bounds check; out-of-range calls
-  **`rt_bounds_trap`** (prints + `abort`, Swift-style; gc-leaf).
-- **`append`** grows in codegen (not C): the new-buffer allocation is a statepoint, so the rewrite pass
-  relocates the handle / old buffer / value across it and the current buffer is reloaded from the
-  relocated handle afterward. A C helper could not do this — a raw heap pointer cannot survive a moving
-  collection. Growth is 4→2×; the copy is a gc-leaf `memcpy` on relocated pointers.
+- **Literal** allocates the buffer (`cap = count = n`) and stores the elements; `[]` is the static empty buffer.
+- **Subscript read** emits an unsigned `idx >= count` bounds check; out of range calls **`rtBoundsTrap`** (prints and
+  aborts, Swift-style; gc-leaf).
+- **Mutation.** `__arraySet`, `__arrayAppend` and `__arrayUnique` take the buffer and return the one to store
+  back. A buffer whose header carries the shared or lent bit is first copied into a fresh unmarked buffer (exactly
+  its elements for a set; for an append, its capacity, grown when full); the exclusive bit traps (`rtExclusiveTrap`). `append`
+  grows 4, then 2×, when full. The allocation is a statepoint, so the old buffer is relocated across it, and the
+  copy is a gc-leaf `memcpy` on relocated pointers.
+- **Places.** A variable is rebound to the returned buffer; a field or an element is stored back through its
+  address, barriered when the address is inside a heap object. An element modify access (`xs[i].f = v`,
+  `xs[i].append(y)`) first makes the outer buffer unique and stores it back, then addresses the element in it.
+- **Statepoints.** Every array value is the start of its buffer, so the φs that carry arrays are marked
+  `is_base_value`, and the statepoint rewrite adds no second base φ (which a stack walk would report as a second
+  root).
 
-### 3.4 Open / Deferred
+### 3.4 Copies mark the buffer shared
 
-- **Value semantics** — the end goal: collections as copy-on-write values, one pointer to a buffer holding the
-  count, the capacity and the elements ([276](../plans/tasks/276-copy-on-write-collections.md)). — **Open.**
+A copy shares the buffer, so it sets the shared bit and the next mutation through either holder copies.
+- **Where.** SSAIR generation emits `copyValue` wherever a value holding an array, read from a holder (a variable,
+  a field, an element, a global), gains a second one: a binding, an assignment, a store into a field or an element,
+  a constructor or enum argument, an array literal element, a capture, an actor message, a return. An expression
+  that builds its value (a call, a literal, a construction) copies nothing. A parameter is borrowed: the callee
+  copies when it keeps it.
+- **Moves.** `MoveInference` turns a copy into a move when the function owns the operand and never uses it again
+  (`inference.md`, form 1), so `return out`, `obj.items = built` and a binding of a dead local mark nothing.
+- **Marking.** An array is marked inline: a relaxed load of the header and, when the bit is clear, a relaxed
+  atomic `or`, which traps first when the buffer carries the exclusive bit (§3.6). A struct is marked field by field, an enum by its active case's payload. A buffer-held `T` in a
+  compiled-once body calls its VWT's mark witness (`backend.md` §4).
+- **Copied buffers.** A buffer copied out of a marked one holds its elements twice, so the copy marks the buffers its
+  elements hold, in an inline loop.
+- **Crossing fibers.** An array is shareable when its elements are (`concurrency.md` §5), and crosses by sharing its
+  buffer. Each crossing is a holder the program does not see, so it copies like any other: fiber and task arguments
+  are bound and captured, an actor message's arguments and construction copy, a `select` send case binds its value,
+  and a channel send and a task's result copy their value (the builtins that keep one). A send to an actor through
+  `any` marks its arguments in the witness thunk, and devirtualization copies the arguments of the send it makes.
+  A fresh value moves, so a sender that keeps nothing marks nothing. An inner buffer reached through a shared outer
+  one is unmarked but readable from several fibers; a write to it first copies the outer buffer, which marks it, and
+  every bit is set and cleared by a relaxed atomic read-modify-write, so one fiber never erases another's bit.
+
+### 3.5 Arguments from reachable places are lent
+
+A parameter is borrowed, so a callee that reaches the place its argument came from could change the parameter by
+mutating there. An argument read from such a place (a field of a class or actor, a field or element below one, a
+field of a `self` held by pointer, or a field of the local struct a mutating call receives) is lent for the call:
+`lend` sets the buffer's lent bit unless it carries a copy-on-write bit already, and `unlend` after the call clears
+it, only where that lend set it. A mutation through the place then copies first. Unlike a mark, a lend ends, so
+`log(obj.items); obj.items.append(x)` in a loop copies only as the buffer grows. An array is lent whole and a
+struct field by field; an enum or a type parameter's value from such a place is copied (marked) instead. A local,
+a parameter and a field of any other local struct need no lend: closures capture by value, so no other code holds a
+local. A builtin (`__…`) runs no code of the program's and lends nothing.
+
+### 3.6 Mutating calls on fields and elements
+
+A mutating method can be called on any mutable place: a `var`, a `var` field (of a class through any binding, or of
+a mutable value), or an element of a mutable array (`obj.items[i].update(x)`, `h.inner.bump()`). Sema checks the
+receiver by the array mutations' rule (`isMutablePlace`), and the mutation analysis infers a method mutating when it
+makes such a call on a value reached from `self`.
+
+- **The receiver as an object and an offset.** The receiver may be an element inside a buffer or a struct inside a
+  class object, which a collection can move while the method runs. A mutating struct or enum method takes it as the
+  object holding it (a managed pointer) and its offset inside it (`mutatingSelfArguments` in `LLVMGenRuntime.swift`),
+  and rebuilds `self` on entry as a pointer derived from the object (`nomu.raw.interior`), which the statepoint
+  rewrite records with the object. A receiver in a slot is its own object at offset zero, made a managed pointer
+  through an identity the rewrite takes as a base, so the collector skips it and a stack move adjusts it; a receiver
+  in an `any` box is the box at the payload's offset. In SSAIR the method has a second parameter, its owner
+  (`selfOwner` in `FunctionLowerer.swift`), and a call passes the receiver's address and its owner (`addrOwner`).
+  Compiled-once methods take the same pair, after their leading parameters.
+- **Barriers through `self`.** A store of a reference through `self` takes the barrier on the owner. The owner may be
+  a slot with no header, so the barrier first tests that it lies in the Immix heap's reservation
+  (`storeFieldMaybeOutsideHeap`); a large or immortal object needs no barrier, as anywhere.
+- **Order.** The place's index expressions and the class references it passes through are evaluated first, in
+  source order, then the arguments, then the modify access (`lowerMutatingCall`). An argument read from the
+  receiver's place, or from the local it starts at, is lent (§3.5), so the access copies a buffer the argument holds
+  and the argument holds still.
+- **The window.** When other code can reach the place (§3.5's rule), the call writes the buffers on the receiver's
+  path in place while it runs code that may reach them. Each buffer the access made unique carries the exclusive bit
+  during the call (SSAIR's `exclusive` and `endExclusive`): marking it (§3.4) or mutating it (§3.3) traps
+  (`rtExclusiveTrap`), while reading and lending it see its current state. After the call the outermost buffer's
+  place must still hold that buffer, or the call traps: code in the window assigned the place. A path with no buffer
+  (a struct field of a class) has no window.
+
+### 3.7 The collector restores uniqueness
+
+The mutator never clears the shared bit, so a buffer stays marked after its second holder is gone, and its next
+mutation copies it. A collection counts the holders of each shared buffer it reaches and clears the mark on one that
+a single field or element holds, with no root, so the next mutation writes in place (`selfhosted-gc.md` §11.11).
+A root counts as two, since one root slot can stand for several variables; a buffer a local holds keeps its mark.
+The minor restores young buffers and the major old ones in the heap; a large buffer, and the static empty array,
+keep their marks.
+
+### 3.8 Finding copies
+
+Two tools name the copies a program makes, both off unless asked for
+([276](../plans/tasks/276-copy-on-write-collections.md), 276.8):
+
+- **The copy lint** (the compile setting `lint.copies`; `-c lint_copies` in the repository's configs) warns at each
+  array write that copies because a copy earlier in the same function marked its buffer. The warning names the
+  copy and what it read (a parameter, a field, an element, an enum payload, a value used later), says when the copy
+  happens on every iteration or the first time through a loop, and names the store back of a read-modify-write
+  through a field. It runs on SSAIR after inlining and move inference (`CopyLint`), so a copy that became a move is
+  not reported, and a copy inlined from another module is named by the call it came from. Between the copy and the
+  write a local of the function holds the buffer, which keeps the mark (§3.7), so each warning names a write that
+  copies whenever it writes the buffer the copy marked. A job writes its warnings beside its object, so a build
+  served from the cache prints them again.
+- **The copy report** (`NOMU_COPY_REPORT=1` at run time) counts every copy of a marked buffer. The copy path calls
+  `rtCopyNote` (`runtime/cow.nomu`) with the bytes copied; the runtime counts copies and bytes by the call's return
+  address and prints them when the program ends, as addresses with the image's build ID, as a crash report does.
+  `nomu run` and `nomu tool symbolize` name each site by function, file and line, and add up the sites of one
+  line. Off, the call returns at once; it sits on the copy path, which allocates anyway.
+
+Only the report sees a share made in another function (`cache.remember(xs); xs.append(1)`, where `remember`
+stores its parameter) or on another fiber; a struct local whose address a mutating call takes; and a write
+through a heap place after a copy of that place (`let old = c.items; use(old); c.items.append(x)`), which copies
+unless a collection cleared the mark in between. The lint reports a function's own copy of a parameter even
+where every caller inlines the function at its last use of the argument, so the copy is a move there and the
+report sees none.
+
+### 3.9 Open / Deferred
+
+- **The lint across calls:** a per-parameter summary of whether a function keeps its parameter (stores, captures,
+  sends or returns it), composed over the call graph as the escape summaries are and published in the `.nmi`, so
+  the lint reports a write after a call that keeps the array (with 276.9's callee summary). — **Deferred.**
+- **Moves through payloads and fields** (276.10): a payload read out of a value the function owns and never uses
+  again counts as borrowed, so a receiver that binds a received array and writes it copies it once per message. —
+  **Deferred** to the performance phase.
+- **Restoring large buffers** (§3.7): the major would need to tell a large object from an immortal one. —
+  **Deferred.**
+- **The compile-time conflict error** for code a window runs (276.5.4), with
+  [275](../plans/tasks/275-higher-order-functions.md)'s in-place mutations that take a closure. — **Deferred.**
+- **Eliding lends and windows** by a callee summary (the callee cannot reach the place, 276.9), and lending an
+  enum's or a `T`'s buffers in place of copying them. — **Deferred.**
 - **Whole-aggregate element by value.** Storing aggregate-with-reference elements is fine, but reading
   a whole such element out by value (`let p = a[i]` where `p` mixes values and refs) recreates the
   category-3 FCA case (§2) and needs the same D6 spill seam. Field-wise access and reference/scalar
   elements are unaffected. — **Deferred.**
-- **Generational write barrier.** `append` publishing a new buffer into the handle needs a write barrier
-  under GenImmix; Immix (non-generational) needs none. Fills the inert `__nomu_write_barrier` seam at
-  M6 6.3. — **Deferred.**
 
 ---
 

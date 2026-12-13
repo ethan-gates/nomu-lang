@@ -91,9 +91,12 @@ func signalNumber(_ name: String) -> Int32? {
      "SIGKILL": SIGKILL][name]
 }
 
+// `expect_error`: a negative case, whose compile must fail with that substring. `stderr_match`: counts over a
+// successful compile's stderr (its warnings), as a run's `stderr_match` counts over the run's.
 struct CompileSpec: Decodable {
     var expectError: String?
-    enum CodingKeys: String, CodingKey { case expectError = "expect_error" }
+    var stderrMatch: [StderrMatch]?
+    enum CodingKeys: String, CodingKey { case expectError = "expect_error", stderrMatch = "stderr_match" }
 }
 
 struct StderrMatch: Decodable {

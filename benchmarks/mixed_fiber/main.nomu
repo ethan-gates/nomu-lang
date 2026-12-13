@@ -13,7 +13,7 @@ fun spin(work: Int, seed: Int) -> Int {
     var x = seed
     var i = 0
     while i < work {
-        x = x * 6364136223846793005 + 1442695040888963407
+        x = x &* 6364136223846793005 &+ 1442695040888963407
         i += 1
     }
     return x
@@ -25,7 +25,7 @@ fun tree(depth: Int, seed: Int) -> Int {
     }
     let a = task tree(depth: depth - 1, seed: seed * 2)
     let b = task tree(depth: depth - 1, seed: seed * 2 + 1)
-    return a.join() + b.join()
+    return a.join() &+ b.join()
 }
 
 fun background() -> Int {

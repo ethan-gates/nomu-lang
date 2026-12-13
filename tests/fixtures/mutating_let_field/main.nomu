@@ -1,0 +1,17 @@
+// A mutating method needs a mutable place: a class's `let` field holding a struct cannot change.
+struct Count {
+  var n: Int
+  fun bump() {
+    n = n + 1
+  }
+}
+
+class Holder {
+  let count: Count
+}
+
+fun main() {
+  let h = Holder(count: Count(n: 0))
+  h.count.bump()
+  print(h.count.n)
+}

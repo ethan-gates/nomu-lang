@@ -1,0 +1,96 @@
+// An argument read from a place the callee can reach is lent for the call (task 276): its buffer carries the lent
+// bit, so a mutation through the place copies first and the parameter holds still; after the call the place mutates
+// in place again. Each line is the parameter's view, then the place's.
+class Box {
+  var items: Array<Int>
+}
+
+struct Pack {
+  var xs: Array<Int>
+  var n: Int
+}
+
+class Holder {
+  var p: Pack
+  var rows: Array<Array<Int>>
+}
+
+fun show(xs: Array<Int>) {
+  var i = 0
+  while i < xs.count {
+    print(xs[i])
+    print(" ")
+    i = i + 1
+  }
+  print("\n")
+}
+
+fun sneak(b: Box, xs: Array<Int>) -> Int {
+  b.items.append(100)
+  b.items[0] = 50
+  return xs.count * 10 + xs[0]
+}
+
+fun peek(h: Holder, p: Pack) -> Int {
+  h.p.xs.append(7)
+  h.rows[0].append(8)
+  return p.xs.count
+}
+
+fun rowPeek(h: Holder, row: Array<Int>) -> Int {
+  h.rows[0].append(9)
+  return row.count
+}
+
+class Log {
+  var lines: Array<Int>
+  var seen: Int
+  fun note(xs: Array<Int>) {
+    lines.append(xs.count)
+    seen = seen + xs.count
+  }
+  fun selfNote() {
+    self.note(lines)
+  }
+}
+
+fun main() {
+  // a class field passed to a callee that mutates it
+  let b = Box(items: [1, 2])
+  print(sneak(b, b.items))   // 21
+  print("\n")
+  show(b.items)              // 50 2 100
+
+  // a struct field of a class, lent field by field; an element of a class field's array
+  let h = Holder(p: Pack(xs: [1], n: 0), rows: [[1, 2]])
+  print(peek(h, h.p))        // 1
+  print("\n")
+  print(rowPeek(h, h.rows[0]))   // 3
+  print("\n")
+  show(h.p.xs)               // 1 7
+  show(h.rows[0])            // 1 2 8 9
+
+  // a field of `self` passed to a method of the same object, which appends to it
+  let log = Log(lines: [3], seen: 0)
+  log.selfNote()
+  log.selfNote()
+  show(log.lines)            // 3 1 2
+  print(log.seen)            // 3
+  print("\n")
+
+  // a loop that lends then appends: the buffer copies only as it grows
+  let loop = Box(items: [])
+  var i = 0
+  var total = 0
+  while i < 2000 {
+    total = total + sneakless(loop.items)
+    loop.items.append(i)
+    i = i + 1
+  }
+  print(total)               // 1999000
+  print("\n")
+}
+
+fun sneakless(xs: Array<Int>) -> Int {
+  return xs.count
+}

@@ -61,7 +61,7 @@ let tool = Command("nomu", summary: "The Nomu compiler and build driver.",
                                      required: false)]),
         Command("tool", summary: "infrequent tools",
             subcommands: [
-                Command("symbolize", summary: "name the frames of a crash report or fiber dump a program wrote",
+                Command("symbolize", summary: "name the frames of a crash report or fiber dump, or the sites of a copy report, a program wrote",
                     positionals: [Positional("binary", help: "the program that wrote the report"),
                                   Positional("report", help: "the report file (default: standard input)",
                                              required: false)]),

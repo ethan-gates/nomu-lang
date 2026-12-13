@@ -1,7 +1,7 @@
 # Methods (+ computed properties, static) on generic types
 
 **Avenue:** Usability · **Type/Lifecycle:** `language-feature · shipped (tails open)` · **Size:** M ·
-**Status:** shipped (slices 1+2; inference tail open) · **Source:** surfaced while scoping
+**Status:** shipped (slices 1+2; the inference tail done in 269.4) · **Source:** surfaced while scoping
 [for … in](117-loop-improvements.md) and real Array/String — the prerequisite the roadmap never filed as
 its own task.
 
@@ -28,8 +28,9 @@ Instance methods, computed properties, and `static fun` now work on generic **st
 
 ## Tails still open
 
-- **Type-arg inference for generic static methods.** `Box<Int>.make(v: 3)` works; `Box.make(v: 3)` errors
-  asking for explicit `<…>`. Inferring the args from the value arguments is not done.
+- **Type-arg inference for generic static methods.** **Done** in [269](269-generic-language-features.md).4:
+  `Box.make(v: 3)` infers `Box<Int>` from the arguments, and `let c: Channel<Int> = Channel.make(capacity: 1)` from
+  the expected type, as a generic function's arguments are inferred.
 - **Whole-aggregate value read (D6).** A method returning a whole value+reference-mixing aggregate by value
   (`get() -> T` where the concrete `T` mixes value and reference fields) inherits the pre-existing D6 spill
   limitation (`c-types.md` §3.4) — scalar / reference / pure-value `T` and field-wise access are fine.

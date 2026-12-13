@@ -14,5 +14,5 @@ swift_library(
 swift_test(
     name = "interface_tests",
     srcs = glob(["tests/*.swift"]),
-    deps = [":interface", "//src/facts", "//src/frontend/noir", "//src/support"],
+    deps = [":interface", "//src/facts", "//src/frontend/ast", "//src/frontend/noir", "//src/frontend/parse", "//src/support"],
 )

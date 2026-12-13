@@ -54,7 +54,8 @@ Inference is **bidirectional** — from argument types and from return/context. 
 - **Distinct types per instantiation.** `Box<Int>` and `Box<String>` are unrelated (invariance, §1). Equality includes the arguments.
 - **Uses:** construction, field read/write, and `match`/`switch` over a generic enum all work at concrete instantiations, and a generic function may **return** a generic type built over its own parameter (`fun wrap<T>(x: T) -> Box<T>`). A mutable generic field (`var value: T`) may be reassigned.
 - **A generic type may be taken as a parameter** (`fun f(o: Option<T>)` inside a generic `<T>`): the abstract body is specialized to concrete by monomorphization before codegen, so it is sound. (This was rejected before mono; it is now allowed — inference *through* such a parameter still has the limit in §3.)
-- **Deferred:** instance methods / computed properties **on** a generic type are rejected with a clean error (§10).
+- **Methods.** A generic type's instance methods, computed properties and static methods use its parameters (`plans/tasks/151-generic-type-methods.md`); a static method called without type arguments infers them, from its arguments and then the expected type (`Box.make(v: 3)`).
+- **A method's own type parameters** (`fun map<U>(f: (T) -> U) -> Box<U>`, `static fun of<U>(…)`), on a generic type or a non-generic one, are inferred at each call as a generic function's are; a call names no type arguments (as `f<Int>(x)` does not; Swift's rule), and a typed binding fixes what inference cannot. One named like its type's parameter is an error (Swift 6's). Each combination of the type's and the method's arguments is a specialization of its own (`map<String>`), made in the receiver's type; across a module boundary the method is compiled once in its module, `self` then the type's dictionary words then the method's (`plans/tasks/170-method-level-generics.md`). An interface requirement with its own parameters is 170.6.
 
 ---
 
@@ -75,7 +76,7 @@ Inference is **bidirectional** — from argument types and from return/context. 
 
 Shareability decides what may cross a task boundary (design: `concurrency.md` §5). It is **auto-derived structurally**, so most code needs no annotation.
 
-- **Structural rule.** Primitives and `String` (immutable) are shareable; a value type (`struct`/`enum`) is shareable iff every stored field is; a **class is shareable only when deeply immutable** — every field `let`, recursively, and itself shareable; an actor handle is shareable. — Decided (2026-07-28, incl. `String` shareable).
+- **Structural rule.** Primitives and `String` (immutable) are shareable; a value type (`struct`/`enum`) is shareable iff every stored field is; a **class is shareable only when deeply immutable** — every field `let`, recursively, and itself shareable; an actor handle is shareable; an `Array` is shareable when its elements are, crossing by sharing its copy-on-write buffer (`c-types.md` §3.4). — Decided (2026-07-28, incl. `String` shareable).
 - **Conditional conformance.** A generic instance is shareable iff its type arguments make it so: `Box<Int>` is shareable, `Box<SomeMutableClass>` is not — derived by substituting the arguments into the base's fields (the same structural check).
 - **The `<shared T>` bound** requires the type argument to be shareable; a violation at a call site is a clean error (`type 'X' is not shareable, but type parameter 'T' … is declared 'shared'`). Inside the body a `shared T` counts as shareable, so it may be forwarded across a task boundary. The bound is the primary `shared` surface; the closure/existential spellings are Deferred (§10).
 
@@ -98,10 +99,10 @@ Exhaustiveness is checked on the **generic enum definition**; instantiation adds
 
 Intentionally out; none of these locks anything that contradicts adding them later.
 
-- **Operators as interface requirements.** Generic code can't yet compare/hash/add an unknown `T` (`==`, `<`, `+` are built into the checker on `Int`/`Bool`, not interface requirements). Cost: no generic `max`/`min`/`sort`, no `Set`/`Dictionary`. Structural containers and higher-order functions over closures are unaffected. Guardrails when it lands: keep operator syntax reserved (so `a < b` becomes a desugared requirement call, not a surface change), and lower built-in conformances to primitive machine ops (`Int: Comparable` → a machine compare).
+- **Operators as interface requirements — built** (`plans/tasks/274-operators-as-functions.md`, 274.6): `Equatable` and `Comparable` in the prelude, operators on a bounded `T` dispatching through the bound (`interfaces.md` §6.1), the scalars conforming through their prelude declarations, a specialized scalar comparison lowered to the machine compare. `std/math`'s `max` and `min` are generic. Still deferred: `Hashable` (274.7, and with it `Set`/`Dictionary`), arithmetic interfaces (which wait for a way to turn a literal into a `T`).
 - **Associated types.** Out of the first cut, but the witness layout reserves a **type-witness slot** and the checker can model a projected type, so adding them is wiring not redesign (`interfaces.md` §8).
 - **Nested type-argument inference.** Pinning `T` *through* a container argument that doesn't determine it (a `.none`) — supply an annotation for now (§3).
-- **Instance methods / computed properties on a generic type** — rejected with a clean error.
+- **Interface requirements with their own type parameters** (`fun map<U>(…)` in an interface) — `plans/tasks/170-method-level-generics.md` 170.6.
 - **Parameter-position `some`** (`fun f(x: some I)`) — subsumed by `<T: I>`, which expresses the same thing.
 - **`shared` on closure/function types and existentials** (`shared (A) -> B`, `shared any I`) — no consumer under a single compilation unit; the real trigger is interface requirements forwarding closures, or modules. Tracked in `plans/tasks/132-shared-spellings.md`.
 - **Error-handling sugar** — `?` propagation and typed throws (`types.md` §4).

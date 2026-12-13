@@ -29,9 +29,20 @@ public struct NOIRModule {
     public var recipes: DictionaryRecipes? = nil
     public var dictionaries: [String: DictionaryInstance] = [:]
 
+    // The function filling a static requirement, keyed `Type.requirement`, where it is not `Type.requirement` itself:
+    // an operator function that is not its type's first of its operator (`Vec.$eq$1` for `Vec.$eq`). A static call
+    // through a bound, specialized or through a witness, calls the function named here.
+    public var staticWitnesses: [String: String] = [:]
+    // The declaration each scalar has here, by the scalar's key (`Int` → `Int` in the prelude, `origin@Int` in a
+    // module importing it): the conformer a witness table or a static call on the scalar names.
+    public var scalarConformers: [String: String] = [:]
+
     public init(decls: [NOIRDecl], interfaces: [NOIRInterface] = [], conformances: [NOIRConformance] = [],
                 composites: [NOIRComposite] = [], opaqueUnderlyings: [String: Type] = [:],
-                externalMutatingMethods: Set<String> = [], monoTypeArgs: [String: [Type]] = [:]) {
+                externalMutatingMethods: Set<String> = [], monoTypeArgs: [String: [Type]] = [:],
+                staticWitnesses: [String: String] = [:], scalarConformers: [String: String] = [:]) {
+        self.staticWitnesses = staticWitnesses
+        self.scalarConformers = scalarConformers
         self.decls = decls
         self.interfaces = interfaces
         self.conformances = conformances
@@ -291,7 +302,6 @@ public indirect enum StmtKind {
     case letBinding(name: String, isMutable: Bool, value: NOIRExpr)
     case fiberStart(call: NOIRExpr)
     case assign(target: NOIRExpr, value: NOIRExpr)
-    case compoundAssign(target: NOIRExpr, value: NOIRExpr)
     case ret(NOIRExpr?)
     case ifStmt(cond: NOIRExpr, then: [NOIRStmt], else: [NOIRStmt]?)
     case whileStmt(cond: NOIRExpr, body: [NOIRStmt])
@@ -352,7 +362,9 @@ public indirect enum ExprKind {
     case fieldAccess(base: NOIRExpr, field: String)
     case construct(typeName: String, args: [NOIRArg])     // struct / class / actor construction
     case enumInit(typeName: String, caseName: String, args: [NOIRArg])    // enum value construction (M4.10)
-    case methodCall(receiver: NOIRExpr, method: String, args: [NOIRExpr])   // actor sends (T3: type methods)
+    // actor sends (T3: type methods); `typeArgs` a generic method's own type arguments, until monomorphization names
+    // its specialization (`map<String>`)
+    case methodCall(receiver: NOIRExpr, method: String, args: [NOIRExpr], typeArgs: [Type] = [])
     case call(callee: NOIRExpr, args: [NOIRArg], typeArgs: [Type])   // function / builtin call; typeArgs non-empty for a generic call (M5 5.2.2)
     case staticCall(onType: Type, method: String, args: [NOIRExpr])   // `T.m(…)` static interface-requirement dispatch; mono resolves `onType` to a concrete conformer and lowers to a direct `call`
     case binary(BinOp, NOIRExpr, NOIRExpr)

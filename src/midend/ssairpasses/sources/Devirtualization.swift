@@ -39,37 +39,55 @@ public struct Devirtualize: SSAPass {
             }
             if boxDef.isEmpty { continue }
 
+            var nextId = maxValueId(module.functions[fi]) + 1
             for bi in module.functions[fi].blocks.indices {
-                for ii in module.functions[fi].blocks[bi].insts.indices {
-                    let inst = module.functions[fi].blocks[bi].insts[ii]
+                var out: [SSAInst] = []
+                for inst in module.functions[fi].blocks[bi].insts {
                     guard case .call(let c) = inst.kind,
                           case .witness(let recv, _, let method) = c.kind,
-                          let box = boxDef[recv.id] else { continue }
+                          let box = boxDef[recv.id] else { out.append(inst); continue }
                     // An actor satisfies a requirement with a handler, so the call is a send, as it is written on the
-                    // actor itself.
+                    // actor itself. The message keeps the arguments, a holder beside the caller's, so each one that may
+                    // hold an array is copied first; move inference makes the copy a move at the caller's last use,
+                    // and the egress marks nothing for a value that holds no array.
                     if box.isActor {
-                        module.functions[fi].blocks[bi].insts[ii] =
-                            SSAInst(result: nil, kind: .actorSend(receiver: box.payload, handler: method, args: c.args),
-                                    span: inst.span)
+                        var args: [SSAValue] = []
+                        for a in c.args {
+                            guard mayHoldArrays(a.type) else { args.append(a); continue }
+                            let copy = SSAValue(id: nextId, type: a.type); nextId += 1
+                            out.append(SSAInst(result: copy, kind: .copyValue(a, isMove: false), span: inst.span))
+                            args.append(copy)
+                        }
+                        out.append(SSAInst(result: nil, kind: .actorSend(receiver: box.payload, handler: method, args: args),
+                                           span: inst.span))
                         continue
                     }
                     // Mirrors `ModuleContext.methodSymbol` (ssairgen). Guarding on the target existing
                     // makes an absent/mismatched name a safe no-op rather than a bad call.
                     let target = "m:\(box.type):\(method)"
-                    guard let mutating = mutatingByName[target] else { continue }
+                    guard let mutating = mutatingByName[target] else { out.append(inst); continue }
                     // Self ABI: a reference-type self is always the object pointer (`v`); a non-mutating
                     // value self is the value (`v`). A mutating value method wants the receiver's
                     // *address* and would mutate storage separate from the box's copy — skip it.
-                    if !box.isRef && mutating { continue }
+                    if !box.isRef && mutating { out.append(inst); continue }
                     // A `Self` in the requirement is the existential at the call and the concrete type in the target,
                     // so the call stays a witness call there.
                     guard let sig = signatureByName[target], sig.params == c.args.map(\.type),
-                          sig.ret == (inst.result?.type ?? .void) else { continue }
+                          sig.ret == (inst.result?.type ?? .void) else { out.append(inst); continue }
                     let direct = SSACall(kind: .direct(target), args: [box.payload] + c.args, typeArgs: c.typeArgs)
-                    module.functions[fi].blocks[bi].insts[ii] =
-                        SSAInst(result: inst.result, kind: .call(direct), span: inst.span)
+                    out.append(SSAInst(result: inst.result, kind: .call(direct), span: inst.span))
                 }
+                module.functions[fi].blocks[bi].insts = out
             }
         }
+    }
+}
+
+// Whether a value of type `t` may hold an array buffer: an array, a struct or enum (by its fields), or a generic
+// value. A reference, a closure or an existential holds none.
+func mayHoldArrays(_ t: Type) -> Bool {
+    switch t {
+    case .array, .named(_, .struct_), .named(_, .enum_), .typeParam, .generic, .opaque: return true
+    default: return false
     }
 }

@@ -34,13 +34,12 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
 └── benchmark against Go and Swift, on GenImmix (when the language is complete)
     │   Language functionality first, in this order:
     ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3
-    ├── 276  copy-on-write collections — direction agreed after 123's no-go on ownership; 276.1 design  ◀ next
-    ├── 269  generic language features — a method's own type parameters, associated types, operators as
-    │   │    requirements (each needs design and agreement)
-    │   └── 274  operators as functions — 274.1 design partly agreed
-    │   275  higher-order function design — design done (275.1–275.6); implementation after 276 and 269.1
+    ├── 276  copy-on-write collections — 276.1 agreed, 276.2–276.8 built (value arrays, marking, moves, lending, mutating calls on elements and their window, the collector restoring uniqueness, arrays crossing fibers, the copy lint and the copy report); 276.9–276.10 in the performance phase
+    ├── 269  generic language features — done: a method's own type parameters (269.1), operators as requirements
+    │   │    (269.3), static type-argument inference (269.4); associated types moved to 118
+    │   └── 274  operators as functions — done (274.1–274.6), operators as requirements with it; `Hashable` moved to 124
     │   Then the performance work:
-    ├── 254  scheduler performance — the gaps 235 left: wake churn, the one-carrier cost, fan-in across carriers
+    ├── 254  scheduler performance — the gaps 235 left: wake churn, the one-carrier cost, fan-in across carriers  ◀ next
     │        254.4 (switch follow-ups from 250), 254.7 (small jobs spreading, from 237)
     ├── 268  compiled-once performance — a benchmark set first, then the dictionary, buffers and barriers
     ├── 182  cross-module inlining & inlinable stdlib                    (perf-accuracy)
@@ -62,8 +61,10 @@ tune against, and the libc-or-own choices in [259](tasks/259-libc-or-own-per-rou
 language as designed and tuning is not redone after features land. Functionality:
 [276](tasks/276-copy-on-write-collections.md) (copy-on-write collections) first, since it changes what assignment
 does for collections; [123](tasks/123-move-semantics.md) (move semantics) ended in a no-go on ownership annotations,
-which led to it. Then [274](tasks/274-operators-as-functions.md) and the rest of
-[269](tasks/269-generic-language-features.md)'s features as each is agreed. Performance: [254](tasks/254-scheduler-performance.md),
+which led to it. Then [274](tasks/274-operators-as-functions.md) and [269](tasks/269-generic-language-features.md) (both
+done). [118](tasks/118-associated-types.md) (associated types) waits for its first consumer,
+[117](tasks/117-loop-improvements.md).1's iteration protocol, and is designed with it; the benchmark programs use
+neither. Performance: [254](tasks/254-scheduler-performance.md),
 which tunes the paths preemption and 237 changed, then
 [268](tasks/268-compiled-once-performance.md) and
 [182](tasks/182-cross-module-inlining.md). All come before the benchmark against Go and Swift.
@@ -74,8 +75,10 @@ cases and legs in about a minute, and `tools/gcbench.py` compares collector vari
 hash, per-declaration keys on direct dependencies) is paused. [265](tasks/265-compiler-dev-loop.md).3, a
 checked-in A/B benchmark runner, would serve every measurement on this chain. Off this chain:
 [204](tasks/204-yaml-parser-upgrades.md) (YAML parser upgrades), [205](tasks/205-config-upgrades.md)
-(configuration upgrades), and 176.4 (the escape-promotion placement route) with
-[148](tasks/148-ssair-optimizer-tier.md) / [179](tasks/179-value-level-gc-classification.md).
+(configuration upgrades), 176.4 (the escape-promotion placement route) with
+[148](tasks/148-ssair-optimizer-tier.md) / [179](tasks/179-value-level-gc-classification.md), and
+[275](tasks/275-higher-order-functions.md)'s implementation (its design is done): higher-order functions add no
+test of the core hypothesis, so they wait until after the benchmark.
 
 **What the benchmark needs from the language.** The goal is a language complete enough to benchmark against
 Go and Swift, with results that reflect the language, compiler, scheduling and memory as designed, and not

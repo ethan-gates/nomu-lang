@@ -137,6 +137,12 @@ public struct FrameTable {
     // The slow path a failed check calls (`nomuStackSlow`).
     static let slowPath = "__nomu_stack_slow"
 
+    // A call through a value witness table to its mark witness (`LLVMGen.markWitness`) is recorded as a call to
+    // `markWitnessCallee`, which stands for every mark witness the program defines (named with `markWitnessPrefix`):
+    // the call reaches one of them, never any other function whose address is taken.
+    public static let markWitnessCallee = "vwt.mark"
+    public static let markWitnessPrefix = "vwt.mark."
+
     // The violations of the linked program's frame rules, empty when it holds them. With R the stack
     // reserve and L the largest checked frame (`LLVMGen.stackFrameLimit`):
     // - below a checked function, every chain of unchecked frames uses at most R, a checked callee
@@ -152,8 +158,10 @@ public struct FrameTable {
         var reported: Set<String> = []
         let targets = addressTaken.filter { defined.contains($0) && !entries.contains($0) }.sorted()
 
+        let markWitnesses = defined.filter { $0.hasPrefix(FrameTable.markWitnessPrefix) }.sorted()
         func callees(_ f: String) -> [String] {
             var out = Array(calls[f] ?? []).sorted()
+            if let at = out.firstIndex(of: FrameTable.markWitnessCallee) { out.remove(at: at); out += markWitnesses }
             if indirect.contains(f) { out += targets }
             return out
         }

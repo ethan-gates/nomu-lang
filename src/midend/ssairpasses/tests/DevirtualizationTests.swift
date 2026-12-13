@@ -91,4 +91,31 @@ final class DevirtualizationTests: XCTestCase {
         Devirtualize().run(&m)
         guard case .witness = callKind(m, 1) else { return XCTFail("a param receiver is not a local box") }
     }
+
+    // An actor conformer → a send. The message keeps its arguments, so one that may hold an array is copied first
+    // (move inference decides whether the copy marks); an `Int` passes as it is.
+    func testActorBoxSendCopiesArrayArguments() {
+        let actor = Type.named("A", .actor_), arr = Type.array(.int)
+        let payload = v(0, actor), box = v(1, .existential("X")), xs = v(2, arr), n = v(3, .int)
+        let caller = SSAFunction(name: "f", params: [xs, n], returnType: .void, blocks: [
+            SSABlock(id: 0, params: [], insts: [
+                SSAInst(result: payload, kind: .alloc(actor), span: sp),
+                SSAInst(result: box, kind: .box(value: payload, interfaces: ["I"], onStack: false), span: sp),
+                SSAInst(result: nil, kind: .call(SSACall(kind: .witness(receiver: box, interface: "I", method: "put"),
+                                                         args: [xs, n])), span: sp),
+            ], terminator: SSATerm(kind: .ret(nil), span: sp))
+        ], isMutating: false, span: sp)
+        var m = SSAModule(functions: [caller])
+        Devirtualize().run(&m)
+        let insts = m.functions[0].blocks[0].insts
+        XCTAssertEqual(insts.count, 4)
+        guard case .copyValue(let source, false) = insts[2].kind, let copy = insts[2].result,
+              case .actorSend(let recv, "put", let args) = insts[3].kind else {
+            return XCTFail("\(insts.map(\.kind))")
+        }
+        XCTAssertEqual(source, xs)
+        XCTAssertEqual(recv, payload)
+        XCTAssertEqual(args, [copy, n])
+        XCTAssertGreaterThan(copy.id, 3)
+    }
 }

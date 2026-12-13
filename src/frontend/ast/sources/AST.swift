@@ -381,6 +381,108 @@ public struct FuncDecl {
     }
 }
 
+// The operators a type may define as functions, `static fun +(lhs: Vec, rhs: Vec) -> Vec` (`syntax.md` §3,
+// Operators). A function's name is the operator's spelling; its symbol takes the operator's word instead, since
+// symbol keys read `<` and `>` as type arguments.
+public enum OperatorFunction {
+    static let binary: [String: String] = [
+        "+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem", "&": "and", "|": "or", "^": "xor",
+        "<<": "shl", ">>": "shr", "==": "eq", "!=": "ne", "<": "lt", ">": "gt", "<=": "le", ">=": "ge",
+        "&+": "wrapAdd", "&-": "wrapSub", "&*": "wrapMul", "&<<": "maskShl", "&>>": "maskShr",
+    ]
+    static let prefix: [String: String] = ["-": "neg", "!": "not", "~": "compl"]
+    // The compound assignments, which a type defines as instance functions (`fun +=(rhs: Vec)`) that change `self`,
+    // their left operand, in place.
+    static let compound: [String: String] = [
+        "+=": "addAssign", "-=": "subAssign", "*=": "mulAssign", "/=": "divAssign", "%=": "remAssign",
+        "&=": "andAssign", "|=": "orAssign", "^=": "xorAssign", "<<=": "shlAssign", ">>=": "shrAssign",
+        "&+=": "wrapAddAssign", "&-=": "wrapSubAssign", "&*=": "wrapMulAssign", "&<<=": "maskShlAssign",
+        "&>>=": "maskShrAssign",
+    ]
+
+    // The comparisons, whose functions return `Bool`.
+    public static let comparisons: Set<String> = ["==", "!=", "<", ">", "<=", ">="]
+
+    public static func isOperator(_ name: String) -> Bool {
+        binary[name] != nil || prefix[name] != nil || compound[name] != nil
+    }
+
+    public static func isCompound(_ name: String) -> Bool { compound[name] != nil }
+
+    // The word for `op` taking `arity` parameters: one for a prefix operator, two for the others. Nil when `op`
+    // takes no such count.
+    public static func word(_ op: String, arity: Int) -> String? {
+        switch arity {
+        case 1: return prefix[op]
+        case 2: return binary[op]
+        default: return nil
+        }
+    }
+
+    // The free function each of a type's methods lowers to when it is an operator function, in declaration order:
+    // `Vec.$add`, then `Vec.$add$1` for the next one of the same operator and arity. The `$` keeps them apart from
+    // any method a program can name. Nil for any other method, and for an operator function of the wrong arity.
+    // A module importing the type numbers them the same way, since its interface keeps their order.
+    public static func symbols(_ typeName: String, _ methods: [FuncDecl]) -> [String?] {
+        var seen: [String: Int] = [:]
+        return methods.map { m in
+            guard isOperator(m.name), let w = word(m.name, arity: m.params.count) else { return nil }
+            let n = seen[w, default: 0]
+            seen[w] = n + 1
+            return "\(typeName).$\(w)" + (n == 0 ? "" : "$\(n)")
+        }
+    }
+
+    // A type's methods with each compound operator function (an instance one of one parameter) renamed by its
+    // operator's word, `$addAssign`, then `$addAssign$1` for the next of the same operator. After the rename it is
+    // an ordinary method of that name, which nothing else a program declares can take; any other method keeps
+    // its name, a malformed compound one for its declaration's diagnostic.
+    public static func namingCompoundOperators(_ methods: [FuncDecl]) -> [FuncDecl] {
+        var seen: [String: Int] = [:]
+        return methods.map { m in
+            guard let w = compound[m.name], !m.isStatic, m.params.count == 1 else { return m }
+            let n = seen[w, default: 0]
+            seen[w] = n + 1
+            return FuncDecl(name: "$\(w)" + (n == 0 ? "" : "$\(n)"), generics: m.generics, params: m.params,
+                            returnType: m.returnType, body: m.body, isStatic: false, visibility: m.visibility, span: m.span)
+        }
+    }
+
+    // An interface's requirements with each static operator requirement of the right arity renamed by its operator's
+    // word, `$eq` for `static fun ==(lhs: Self, rhs: Self) -> Bool`: the name of its witness slot, which a conformer's
+    // operator function of that operator fills. Any other requirement keeps its name, a malformed operator one for
+    // its diagnostic.
+    public static func namingOperatorRequirements(_ methods: [InterfaceMethod]) -> [InterfaceMethod] {
+        methods.map { m in
+            guard m.isStatic, let w = word(m.name, arity: m.params.count) else { return m }
+            return InterfaceMethod(name: "$" + w, params: m.params, returnType: m.returnType, defaultBody: m.defaultBody,
+                                   isStatic: true, span: m.span)
+        }
+    }
+
+    // The operator a renamed requirement (`$eq`) or operator function's name (`Vec.$eq$1`) stands for: `==`.
+    public static func spelling(ofWord name: String) -> String? {
+        let last = name.split(separator: ".").last.map(String.init) ?? name
+        guard last.hasPrefix("$") else { return nil }
+        let word = last.dropFirst().split(separator: "$", maxSplits: 1).first.map(String.init) ?? ""
+        return binary.first { $0.value == word }?.key ?? prefix.first { $0.value == word }?.key
+            ?? compound.first { $0.value == word }?.key
+    }
+
+    // Whether `m`, a type's method, is an operator function for the requirement named `requirement` (`$eq`).
+    public static func fills(_ m: FuncDecl, requirement: String) -> Bool {
+        guard m.isStatic, let w = word(m.name, arity: m.params.count) else { return false }
+        return "$" + w == requirement
+    }
+
+    // The compound operator a renamed method is a function of: `+=` for `$addAssign` and `$addAssign$1`.
+    public static func compoundOperator(ofMethod name: String) -> String? {
+        guard name.hasPrefix("$") else { return nil }
+        let word = name.dropFirst().split(separator: "$", maxSplits: 1).first.map(String.init) ?? ""
+        return compound.first { $0.value == word }?.key
+    }
+}
+
 public struct Param {
     public let label: String
     public let name: String
@@ -401,7 +503,7 @@ public enum Stmt {
     case fiberStart(call: Expr, span: Span)                               // fiber f(x)
     case selectStmt(SelectStmt)
     case assign(lhs: Expr, rhs: Expr, span: Span)
-    case compoundAssign(lhs: Expr, rhs: Expr, span: Span)  // +=
+    case compoundAssign(BinOp, lhs: Expr, rhs: Expr, span: Span)  // `a += b`: the operator and its operands
     case ret(Expr?, span: Span)
     case ifStmt(IfStmt)
     case whileStmt(WhileStmt)
@@ -531,10 +633,42 @@ public struct Arg {
 }
 
 public enum BinOp: Equatable, Codable {
-    case add, sub, mul, div, mod
+    case add, sub, mul, div, mod   // on integers `+ - *` trap on overflow, `/ %` on a zero divisor and `min / -1`
+    case wrapAdd, wrapSub, wrapMul // `&+ &- &*`: two's-complement wrapping
     case eq, neq, lt, gt, lte, gte
-    case bitAnd, bitOr, bitXor, shl, shr
+    case bitAnd, bitOr, bitXor
+    case shl, shr                  // smart shifts: a count at or past the width gives 0 (or the sign), a negative one shifts back
+    case maskShl, maskShr          // `&<< &>>`: the count masked to the width
     case and, or   // logical && / || — short-circuit; lowered to branches in SSAIRgen
+
+    // The operator as a program writes it.
+    public var spelling: String {
+        switch self {
+        case .add: return "+"
+        case .sub: return "-"
+        case .mul: return "*"
+        case .div: return "/"
+        case .mod: return "%"
+        case .wrapAdd: return "&+"
+        case .wrapSub: return "&-"
+        case .wrapMul: return "&*"
+        case .eq: return "=="
+        case .neq: return "!="
+        case .lt: return "<"
+        case .gt: return ">"
+        case .lte: return "<="
+        case .gte: return ">="
+        case .bitAnd: return "&"
+        case .bitOr: return "|"
+        case .bitXor: return "^"
+        case .shl: return "<<"
+        case .shr: return ">>"
+        case .maskShl: return "&<<"
+        case .maskShr: return "&>>"
+        case .and: return "&&"
+        case .or: return "||"
+        }
+    }
 }
 
 // Prefix operators. `neg` (`-x`) and `not` (`!x`) and `bitNot` (`~x`). Lowered to binary

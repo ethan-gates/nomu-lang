@@ -58,7 +58,8 @@ the above perf-envelope commitment.
 
 ## Dependencies & triggers
 
-- **Depends on:** a stdlib iterator/sequence interface ([stdlib-core](120-stdlib-core.md)).
+- **Depends on:** a stdlib iterator/sequence interface ([stdlib-core](120-stdlib-core.md)), whose element type
+  is an associated type: [118](118-associated-types.md) is designed with 117.1.
 - **Feeds:** the BCE descope (`148-ssair-optimizer-tier.md` §148.4).
 
 **Re-measure:** once this lands, re-run the dense-layout benchmark against Go (`practice/gen/dense/run.py`, `practice/go/dense`; [196](196-dense-value-layout.md) 196.9) for the array scans, without a bounds check per element.

@@ -1176,3 +1176,31 @@ per popped object: binary-trees, the enum tree and Richards within noise. What r
 minors' copying of the boxes, all live, which `gc_immix` never copies. Young large objects (a minor freeing the
 large objects allocated since the last collection that it does not reach, as MMTk's nursery large-object space
 does) would stop the minor scanning dead growth buffers; not built.
+
+### 11.11 Counting a buffer's holders (Built)
+
+Copy-on-write collections ([276](../plans/tasks/276-copy-on-write-collections.md)) mark a buffer shared when a
+copy creates a second holder, and the mutator never clears the mark. A collection reaches every reference to the
+objects it moves or marks, so it counts the holders of each shared buffer up to two and clears the mark where it
+finds one (`c-types.md` §3.7). Header bit 40 carries the count during a collection.
+
+- **Heap slots count, roots count as two.** A field or element is one holder. A root slot can stand for several
+  variables, since the compiler keeps variables holding the same value in one place (`let y = x` is one value
+  in LLVM), so a root counts as two. A buffer held by one field or element and no root is restored; a buffer a
+  local holds keeps its mark. `rtMinorForward` and `rtMajorSlot` take `rooted`: true in the root loop, false in
+  every scan.
+- **The minor** (`rtMinorClaim`): the worker that copies a shared buffer reached through a heap slot gives the
+  copy a header with the shared bit clear and bit 40 set (`rtCowFirstReach`); every later reference reads the
+  forwarded copy and, finding bit 40 and no shared bit, sets the shared bit with a compare-and-swap
+  (`rtCowReachedAgain`). A root that copies keeps the shared bit. A copy of anything else clears bit 40, so a bit
+  left from an earlier collection never counts.
+- **The major** counts the same way. A buffer in the heap whose header carries the shared bit or bit 40 is marked
+  with a compare-and-swap (`rtMajorCountShared`), since the plain store's race between two workers would lose a
+  count and clear the mark of a buffer held twice; every other object keeps the plain store (§11.9), and the
+  scan's written-out path sends such a buffer to `rtMajorSlot`. A defrag source counts as the minor does.
+- **Outside the heap nothing is counted.** A large buffer and the static empty array keep their marks: the
+  minor never moves them, and the major cannot tell a large object from an immortal one without walking the
+  large-object list. The empty array must keep its mark, or a mutation would write it.
+
+Cost: no measurable change in instructions on binary-trees depth 20 (29.6–30.0 G across runs either way) or
+Richards (8.25 G both).

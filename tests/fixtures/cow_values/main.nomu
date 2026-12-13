@@ -1,0 +1,176 @@
+// Arrays are values with copy-on-write (task 276): a copy shares the buffer and marks it, and a mutation through
+// either holder copies a marked buffer first. Each line prints a holder after mutations through it and through a
+// copy of it; a holder that changed when another did is a missed mark.
+import pkg/lib
+
+struct Bag {
+  var items: Array<Int>
+  var tag: Int
+}
+
+class Holder {
+  var xs: Array<Int>
+}
+
+enum Slot {
+  case empty
+  case full(items: Array<Int>)
+}
+
+struct Shelf {
+  var slot: Slot
+  var name: String
+}
+
+fun show(xs: Array<Int>) {
+  var i = 0
+  while i < xs.count {
+    print(xs[i])
+    print(" ")
+    i = i + 1
+  }
+  print("\n")
+}
+
+fun grown(xs: Array<Int>) -> Array<Int> {
+  var ys = xs
+  ys.append(99)
+  return ys
+}
+
+fun same(xs: Array<Int>) -> Array<Int> {
+  return xs
+}
+
+fun build(n: Int) -> Array<Int> {
+  var out: Array<Int> = []
+  var i = 0
+  while i < n {
+    out.append(i)
+    i = i + 1
+  }
+  return out
+}
+
+fun itemsOf(s: Slot) -> Array<Int> {
+  switch s {
+  case .full(let items):
+    return items
+  case .empty:
+    return []
+  }
+}
+
+fun main() {
+  // a local copy, then a mutation through each
+  var a = [1, 2, 3]
+  var b = a
+  b[0] = 10
+  a.append(4)
+  show(a)            // 1 2 3 4
+  show(b)            // 10 2 3
+
+  // a parameter copied into a var, and a parameter returned
+  let c = [5, 6]
+  let d = grown(c)
+  var e = same(c)
+  e.append(7)
+  show(c)            // 5 6
+  show(d)            // 5 6 99
+  show(e)            // 5 6 7
+
+  // a struct copy
+  var s1 = Bag(items: [1], tag: 0)
+  var s2 = s1
+  s2.items.append(2)
+  s1.items[0] = 100
+  show(s1.items)     // 100
+  show(s2.items)     // 1 2
+
+  // a class field read into a local, and a local stored into a field
+  let h = Holder(xs: [7, 8])
+  var local = h.xs
+  local.append(9)
+  h.xs[0] = 70
+  show(h.xs)         // 70 8
+  show(local)        // 7 8 9
+  var f = [1]
+  h.xs = f
+  f.append(2)
+  h.xs.append(3)
+  show(f)            // 1 2
+  show(h.xs)         // 1 3
+
+  // arrays of arrays: a row read out, a whole grid copied
+  var grid = [[1, 2], [3]]
+  var row = grid[0]
+  row.append(5)
+  grid[0].append(6)
+  var g2 = grid
+  g2[1].append(4)
+  show(row)          // 1 2 5
+  show(grid[0])      // 1 2 6
+  show(grid[1])      // 3
+  show(g2[1])        // 3 4
+
+  // an enum payload bound in a match and returned from one
+  let slot = Slot.full(items: [1, 2])
+  var got = itemsOf(slot)
+  got.append(3)
+  show(itemsOf(slot))   // 1 2
+  show(got)             // 1 2 3
+
+  // a struct holding an enum holding an array, copied whole
+  var sh1 = Shelf(slot: Slot.full(items: [4]), name: "x")
+  let sh2 = sh1
+  var fromCopy = itemsOf(sh2.slot)
+  fromCopy.append(5)
+  sh1.slot = Slot.full(items: [6])
+  show(itemsOf(sh2.slot))   // 4
+  show(fromCopy)            // 4 5
+
+  // a closure captures a copy
+  var cap = [1]
+  let sizeOf = { () -> Int in
+    return cap.count
+  }
+  cap.append(2)
+  print(sizeOf())    // 1
+  print("\n")
+
+  // copies made in a loop, each mutated
+  var base = [0]
+  var i = 0
+  var total = 0
+  while i < 3 {
+    var t = base
+    t.append(i)
+    total = total + t.count
+    i = i + 1
+  }
+  show(base)         // 0
+  print(total)       // 6
+  print("\n")
+
+  // copies of `T` in compiled-once bodies
+  let src = [1, 2]
+  let two = twice(src)
+  var fromTwo = two.a
+  fromTwo.append(3)
+  show(src)          // 1 2
+  show(two.b)        // 1 2
+  show(fromTwo)      // 1 2 3
+  var ks = kept(src)
+  ks[0].append(9)
+  show(ks[0])        // 1 2 9
+  show(ks[1])        // 1 2
+  var first = firstOf(two)
+  first[0] = 50
+  show(two.a)        // 1 2
+  show(first)        // 50 2
+
+  // a build result moves into its holder and mutates in place
+  var big = build(5)
+  big.append(5)
+  show(big)          // 0 1 2 3 4 5
+}

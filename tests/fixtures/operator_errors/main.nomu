@@ -1,0 +1,80 @@
+// Each operator diagnostic the checker reports, all in one compile: declarations, resolution, compound assignment
+// and the integer operators. Each suite case `operator-error-*` looks for one of them.
+
+struct V {
+    let x: Int
+
+    static fun +(lhs: V, rhs: V) -> V {
+        return lhs
+    }
+
+    static fun ==(lhs: V, rhs: V) -> Bool {
+        return true
+    }
+
+    fun -(rhs: V) -> V {
+        return rhs
+    }
+
+    static fun *(v: V) -> V {
+        return v
+    }
+
+    static fun /(lhs: Int, rhs: Int) -> V {
+        return V(x: lhs / rhs)
+    }
+
+    static fun <(lhs: V, rhs: V) -> Int {
+        return 0
+    }
+
+    static fun %(lhs: V, rhs: Int) -> V {
+        return lhs
+    }
+
+    static fun %(lhs: V, rhs: Int) -> Int {
+        return rhs
+    }
+
+    static fun +=(lhs: V, rhs: V) {
+    }
+
+    fun -=(rhs: V) -> V {
+        return rhs
+    }
+}
+
+struct W {
+    static fun *(lhs: W, rhs: UInt8) -> W {
+        return lhs
+    }
+
+    static fun *(lhs: W, rhs: UInt64) -> W {
+        return lhs
+    }
+}
+
+fun &(lhs: V, rhs: V) -> V {
+    return lhs
+}
+
+interface Badly {
+    fun +(lhs: Self, rhs: Self) -> Self
+    static fun -(lhs: Int, rhs: Int) -> Int
+    static fun <(lhs: Self, rhs: Self) -> Int
+    fun +=(rhs: Self)
+}
+
+fun main() {
+    let a = V(x: 1)
+    let b = a != a
+    let c = a + 1
+    let d = -a
+    let w = W()
+    let e = w * 3
+    let k = 1
+    k += 1
+    let f = 1.5 &+ 2.0
+    let u: UInt8 = 3
+    let g = -u
+}

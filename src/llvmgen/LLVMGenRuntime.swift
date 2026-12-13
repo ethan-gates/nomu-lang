@@ -107,6 +107,64 @@ extension LLVMGen {
         return LLVMBuildCall2(b, ty, fn, &args, 2, name)!
     }
 
+    // A mutating struct or enum method's receiver, passed as the object holding `self` (a managed `p1`) and the
+    // offset of `self` inside it (`c-types.md` §3.6). `self` may sit inside a heap object a collection moves during
+    // the call; the method rebuilds it from the pair (`mutatingSelf`), so no address into the object crosses the
+    // call. `object` is a heap object, or for a slot or a global the address itself, which becomes a `p1` through an
+    // identity the statepoint rewrite treats as a base: the collector skips it and a stack move adjusts it. Both
+    // addresses are taken at the call, so the offset holds whether or not a collection moved the object before.
+    func mutatingSelfArguments(address: LLVMValueRef, object: LLVMValueRef) -> [LLVMValueRef] {
+        let managed = LLVMGetPointerAddressSpace(LLVMTypeOf(object)) == 1
+        let obj = managed ? object : adoptManaged(object)
+        if address == object { return [obj, LLVMConstInt(i64, 0, 0)] }
+        let off = LLVMBuildSub(b, managedAddress(address), managedAddress(object), "self.off")!
+        return [obj, off]
+    }
+
+    // A mutating value method's `self`, rebuilt on entry from the object and offset its caller passed
+    // (`mutatingSelfArguments`): a pointer derived from the object, which the statepoint rewrite records with it.
+    func mutatingSelf(object: LLVMValueRef, offset: LLVMValueRef) -> LLVMValueRef {
+        rawInterior(LLVMBuildPtrToInt(b, object, i64, "self.obj")!, offset, "self")
+    }
+
+    // Whether managed pointer `obj` is in the Immix heap's reservation: the barrier's test for an object that may be
+    // a stack slot or a global (a mutating method's receiver object), which has no header to read. Large and
+    // immortal objects fall outside and need no barrier, as for any object. The space and its range never change
+    // once the runtime's init has run.
+    func inImmixHeap(_ obj: LLVMValueRef) -> LLVMValueRef {
+        let space = loadRuntimeGlobal("rtSpace", i8ptr)
+        let blocks = LLVMBuildLoad2(b, i64, gepByte(space, LLVMConstInt(i64, 8, 0)), "heap.blocks")!
+        let lo = LLVMBuildLoad2(b, i64, gepByte(space, LLVMConstInt(i64, 40, 0)), "heap.lo")!
+        markInvariantLoad(blocks); markInvariantLoad(lo)
+        let rel = LLVMBuildSub(b, managedAddress(obj), lo, "heap.rel")!
+        let size = LLVMBuildMul(b, blocks, LLVMConstInt(i64, 32768, 0), "heap.size")!
+        return LLVMBuildICmp(b, LLVMIntULT, rel, size, "heap.in")!
+    }
+
+    // A store into storage held by `obj`, which may lie outside the heap (`inImmixHeap`): the plain store, then the
+    // barrier's remembering only for an object in the heap. An unmanaged `obj` is a slot or a global.
+    func storeFieldMaybeOutsideHeap(_ obj: LLVMValueRef, _ slot: LLVMValueRef, _ val: LLVMValueRef, type: Type?) {
+        LLVMBuildStore(b, val, slot)
+        guard LLVMGetPointerAddressSpace(LLVMTypeOf(obj)) == 1 else { return }
+        let kind = LLVMGetTypeKind(LLVMTypeOf(val))
+        guard LLVMTypeOf(val) == p1 || kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind else { return }
+        if let t = type, LLVMTypeOf(val) != p1, shapes.shape(t).isEmpty { return }
+        rememberIfInHeap(obj)
+    }
+
+    // The barrier's remembering of `obj` when it is in the heap (`inImmixHeap`).
+    func rememberIfInHeap(_ obj: LLVMValueRef) {
+        guard emitsWriteBarrier, let fn = currentFn else { return }
+        let rememberBB = LLVMAppendBasicBlockInContext(ctx, fn, "bar.inheap")!
+        let doneBB = LLVMAppendBasicBlockInContext(ctx, fn, "bar.outside")!
+        LLVMBuildCondBr(b, inImmixHeap(obj), rememberBB, doneBB)
+        LLVMPositionBuilderAtEnd(b, rememberBB)
+        let remember = nomuRememberBarrier()
+        _ = buildCall(remember.0, remember.1, [obj])
+        LLVMBuildBr(b, doneBB)
+        LLVMPositionBuilderAtEnd(b, doneBB)
+    }
+
     func addAlwaysInline(_ fn: LLVMValueRef) {
         let k = LLVMGetEnumAttributeKindForName("alwaysinline", "alwaysinline".utf8.count)
         LLVMAddAttributeAtIndex(fn, funcAttrIndex, LLVMCreateEnumAttribute(ctx, k, 0))
@@ -506,6 +564,8 @@ extension LLVMGen {
         // fiber's start and `main` would otherwise take the name of whatever precedes it.
         let entry = LLVMAddFunction(mod, "__nomu_main_entry", entryTy)!
         addNoInline(entry)
+        // The main fiber starts here, at the base of its stack, so no indirect call reaches it (`FrameTable.entries`).
+        runtimeEntries.insert("__nomu_main_entry")
         withStubBody(entry) {
             let call = buildCall(nomuMain, mainTy, [])!
             LLVMAddCallSiteAttribute(call, funcAttrIndex,
@@ -867,6 +927,15 @@ extension LLVMGen {
         }
         rememberFn = (fn, ty)
         return rememberFn!
+    }
+
+    // Mark φ `inst` as a base pointer for the statepoint rewrite (`is_base_value`, the marker the rewrite puts on the
+    // base φs it inserts). Valid only when every incoming value is the start of its object, as every `Array` value
+    // is. Without it the rewrite inserts a second φ as the base, and a stack walk reports the object twice.
+    func markBaseValue(_ inst: LLVMValueRef) {
+        let kind = "is_base_value"
+        LLVMSetMetadata(inst, LLVMGetMDKindIDInContext(ctx, kind, UInt32(kind.utf8.count)),
+                        LLVMMetadataAsValue(ctx, LLVMMDNodeInContext2(ctx, nil, 0)))
     }
 
     // `!prof` branch weights on the conditional branch `br`: `taken` for its first successor, `notTaken` for its

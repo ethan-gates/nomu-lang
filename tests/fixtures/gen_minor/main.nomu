@@ -20,13 +20,15 @@ class Holder {
   var item: Box
   var tag: Int
 }
-fun fill(xs: Array<Box>, from: Int, n: Int) {
+fun fill(xs: Array<Box>, from: Int, n: Int) -> Array<Box> {
+  var ys = xs
   var i = from
   let end = from + n
   while i < end {
-    xs[i % 100] = Box(v: i)   // real allocation; the old Box becomes garbage, the new one escapes into xs
+    ys[i % 100] = Box(v: i)   // real allocation; the old Box becomes garbage, the new one escapes into ys
     i = i + 1
   }
+  return ys
 }
 fun main() {
   let h = Holder(item: Box(v: 0), tag: 4242)
@@ -36,9 +38,9 @@ fun main() {
     xs.append(Box(v: 0))
     w = w + 1
   }
-  fill(xs, 0, 400000)       // early minor GCs promote `h` and the live window to the mature space
+  xs = fill(xs, 0, 400000)       // early minor GCs promote `h` and the live window to the mature space
   h.item = Box(v: 42)       // mature `h` now points at a fresh nursery Box — the barrier remembers `h`
-  fill(xs, 400000, 400000)  // more minor GCs: the young Box survives only if `h` was remembered
+  xs = fill(xs, 400000, 400000)  // more minor GCs: the young Box survives only if `h` was remembered
   var sum = 0
   var j = 0
   while j < 100 {

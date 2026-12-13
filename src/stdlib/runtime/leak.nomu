@@ -44,7 +44,7 @@ fun rtLeakSetFree(set: RawPtr) {
 }
 
 fun rtLeakSlot(a: Int, cap: Int) -> Int {
-  return ((a >> 4) * 7046029254386353131) & (cap - 1)
+  return ((a >> 4) &* 7046029254386353131) & (cap - 1)   // a multiplicative hash: it wraps
 }
 
 fun rtLeakSetHas(set: RawPtr, p: RawPtr) -> Bool {

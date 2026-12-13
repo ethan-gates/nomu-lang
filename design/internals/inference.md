@@ -284,13 +284,18 @@ where none exists, 276's header bits check at run time).
 counts, and LXR's counts leave out stack references and are applied in batches. The run-time check is a shared bit
 in the buffer header, set where a second holder is created, with a lent bit for arguments read from places other
 code can reach; the collector clears the shared bit on buffers it reaches once
-([276](../plans/tasks/276-copy-on-write-collections.md)). Static uniqueness elides the marking and the check.
+([276](../plans/tasks/276-copy-on-write-collections.md)). An exclusive bit guards an in-place mutation that runs
+unseen code; inference elides it when that code cannot reach the mutated place. Static uniqueness elides the
+marking and the check.
 
 Two forms, both riding the substrate:
 
 - **Form 1 — last-use / move.** When a value is passed or assigned and the source is dead after, the copy
   becomes a move. A liveness fact on the **liveness overlay already in the substrate**, so nearly free;
-  overlaps transfer/handoff. Build first — it pays off immediately, independent of the collection work.
+  overlaps transfer/handoff. **Built** for array-holding values (276.3): SSAIR generation emits `copyValue` where a
+  value read from a holder gains a second one, and `MoveInference` (`ssairpasses`) makes it a move when the
+  function owns the operand (built here, not a parameter or a load) and it is dead after
+  (`computeSlotLiveness`). A move marks nothing.
 - **Form 2 — buffer uniqueness for in-place mutation (the COW lever).** A value type's heap buffer is
   unique at a mutation point when it is unpublished (escape) **and** no second live reference was created
   (a duplication check on the points-to graph). Across calls it adds **one summary bit per parameter** —

@@ -1,5 +1,7 @@
 import XCTest
+import ast
 import facts
+import parse
 @testable import interface
 
 final class InterfaceRoundTripTests: XCTestCase {
@@ -96,5 +98,33 @@ final class InterfaceRoundTripTests: XCTestCase {
         let parsed = parseInterface(serialize(iface))
         XCTAssertEqual(parsed, iface)
         XCTAssertEqual(serialize(iface), serialize(iface))
+    }
+
+    // A type's operator functions of one operator keep their order through the interface, so an importer names
+    // each overload's function as the declaring module does.
+    func testOperatorFunctionOverloadsKeepTheirOrder() {
+        let source = """
+        public struct Vec {
+            static fun *(lhs: Vec, rhs: Int) -> Vec { return lhs }
+            static fun -(v: Vec) -> Vec { return v }
+            static fun *(lhs: Int, rhs: Vec) -> Vec { return rhs }
+            static fun *(lhs: Vec, rhs: Vec) -> Vec { return lhs }
+        }
+        """
+        var lexer = Lexer(source, file: "m/v.nomu")
+        var parser = Parser(lexer.tokenize())
+        let program = parser.parse()
+        guard case .structDecl(let declared) = program.decls[0] else { XCTFail(); return }
+        let iface = parseInterface(serialize(buildInterface(program, package: "p", modulePath: ["m"], ownFiles: ["m/v.nomu"])))!
+        guard case .structDecl(let imported) = interfaceToDecls(iface)[0] else { XCTFail(); return }
+        func operatorSymbols(_ ms: [FuncDecl]) -> [String: [String]] {
+            var bySignature: [String: [String]] = [:]
+            for (m, sym) in zip(ms, OperatorFunction.symbols("Vec", ms)) {
+                if let sym { bySignature[m.params.map(\.type.name).joined(separator: ","), default: []].append(sym) }
+            }
+            return bySignature
+        }
+        XCTAssertEqual(operatorSymbols(imported.methods), operatorSymbols(declared.methods))
+        XCTAssertEqual(operatorSymbols(declared.methods)["Int,Vec"], ["Vec.$mul$1"])
     }
 }

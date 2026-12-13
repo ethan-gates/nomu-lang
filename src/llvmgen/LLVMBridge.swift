@@ -74,9 +74,9 @@ public func emitObject(_ ssa: SSAModule, from noirModule: NOIRModule, to path: S
                        homeModule: [String] = [], dependencyModules: [[String]] = [], isRuntimePackage: Bool = false,
                        facts: FactStore = FactStore(),
                        optimizer: OptimizerSettings = OptimizerSettings(), gcRecordLevel: Int = 0,
-                       gcPlan: Int = 0) -> String? {
+                       gcPlan: Int = 0, lint: SSAPass? = nil) -> String? {
     var largeFrames: [String: Int] = [:]
-    for _ in 0..<3 {
+    for attempt in 0..<3 {
         var oversized: [String: Int] = [:]
         let err = emitObjectAttempt(ssa, from: noirModule, to: path, optimize: optimize, onStage: onStage,
                                     emitLLVMTo: emitLLVMTo, stopAfterEgress: stopAfterEgress,
@@ -85,7 +85,8 @@ public func emitObject(_ ssa: SSAModule, from noirModule: NOIRModule, to path: S
                                     emitTypeMaps: emitTypeMaps, homeModule: homeModule,
                                     dependencyModules: dependencyModules, isRuntimePackage: isRuntimePackage,
                                     facts: facts, optimizer: optimizer, gcRecordLevel: gcRecordLevel,
-                                    gcPlan: gcPlan, largeFrames: largeFrames, oversized: &oversized)
+                                    gcPlan: gcPlan, lint: attempt == 0 ? lint : nil, largeFrames: largeFrames,
+                                    oversized: &oversized)
         if oversized.isEmpty { return err }
         let before = largeFrames
         for (f, size) in oversized { largeFrames[f] = max(largeFrames[f] ?? 0, (size + 256 + 15) / 16 * 16) }
@@ -107,7 +108,8 @@ private func emitObjectAttempt(_ ssa: SSAModule, from noirModule: NOIRModule, to
                        homeModule: [String] = [], dependencyModules: [[String]] = [], isRuntimePackage: Bool = false,
                        facts: FactStore = FactStore(),
                        optimizer: OptimizerSettings = OptimizerSettings(), gcRecordLevel: Int = 0,
-                       gcPlan: Int = 0, largeFrames: [String: Int], oversized: inout [String: Int]) -> String? {
+                       gcPlan: Int = 0, lint: SSAPass?, largeFrames: [String: Int],
+                       oversized: inout [String: Int]) -> String? {
     // Register the host target + asm printer; both are required to emit objects. These return
     // nonzero when LLVM was configured without a native target (won't happen for our host build).
     guard LLVMInitializeNativeTarget() == 0 else { return "LLVM: no native target configured" }
@@ -130,6 +132,12 @@ private func emitObjectAttempt(_ ssa: SSAModule, from noirModule: NOIRModule, to
     var passes: [SSAPass] = []
     if optimizer.devirt { passes.append(Devirtualize()) }
     if optimizer.inline { passes.append(Inline()) }
+    // A copy whose source is owned and dead after it is a move (task 276): it marks no buffer. After inlining, which
+    // exposes a callee's copies to the caller's last uses. Always on: without it every copy marks.
+    passes.append(MoveInference())
+    // A lint reads the copies the program makes, so it follows move inference; it changes nothing. It runs on the
+    // first attempt only, so a recompile for large frames reports nothing twice.
+    if let lint { passes.append(lint) }
     // Escape provider A/B (tasks 166.3/166.4): `graph` swaps the legacy `escapingValues` for the
     // points-to-graph-backed `graphEscaping`. Its faithful query reproduces `escapingValues` exactly (an
     // unchanged-output differential oracle over the suite); `graphPrecise` uses the graph's
@@ -486,8 +494,15 @@ private func isAddressTaken(_ f: LLVMValueRef) -> Bool {
     return false
 }
 
+// The metadata kind that tags a call through a value witness table to its mark witness (`LLVMGen.markWitnessCallKind`).
+private func markWitnessKind(_ f: LLVMValueRef) -> UInt32 {
+    let ctx = LLVMGetModuleContext(LLVMGetGlobalParent(f))
+    return LLVMGetMDKindIDInContext(ctx, LLVMGen.markWitnessCallKind, UInt32(LLVMGen.markWitnessCallKind.utf8.count))
+}
+
 // The functions `f` calls by name, a statepoint's wrapped target in place of the statepoint intrinsic, and
-// whether it calls through a pointer (inline assembly is no call).
+// whether it calls through a pointer (inline assembly is no call). A tagged call to a mark witness is recorded as a
+// call to `FrameTable.markWitnessCallee`.
 private func directCallees(_ f: LLVMValueRef) -> (direct: Set<String>, indirect: Bool) {
     var out: Set<String> = []
     var indirect = false
@@ -504,6 +519,8 @@ private func directCallees(_ f: LLVMValueRef) -> (direct: Set<String>, indirect:
                 if LLVMIsAFunction(callee) != nil {
                     let name = String(cString: LLVMGetValueName(callee))
                     if !name.hasPrefix("llvm.") { out.insert(name) }
+                } else if LLVMGetMetadata(i, markWitnessKind(f)) != nil {
+                    out.insert(FrameTable.markWitnessCallee)   // reaches a mark witness only
                 } else if LLVMIsAInlineAsm(callee) == nil {
                     indirect = true
                 }

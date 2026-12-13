@@ -198,6 +198,12 @@ public func build(targets: [[String]], options: EmitOptions = EmitOptions(),
             job.debugPaths = DebugPaths.paths(j.files, workspace: j.module.workspace, workspaceRoot: wsRoot)
         }
         job.settings = configuration?.jobSettings(j.module) ?? [:]
+        // A job that lints writes its warnings beside its object, so a build served from the cache prints them too.
+        let warningsName = JobSettings(job.settings).bool("lint.copies") ? j.stem + ".warnings" : nil
+        if let warningsName {
+            job.outputs = CompileJob.Outputs(object: outputs.object, interface: outputs.interface, bir: outputs.bir,
+                                             debugStem: outputs.debugStem, warnings: j.outputDir + "/" + warningsName)
+        }
         // The building workspace's modules take the build's options; another workspace's modules, and the
         // language workspace's, compile with the defaults.
         var jobOptions = EmitOptions()
@@ -211,8 +217,14 @@ public func build(targets: [[String]], options: EmitOptions = EmitOptions(),
         record.update(j.module.description, key: jobKey, details: details, explain: options.explain)
 
         // The files a job writes, by name within its output directory.
-        let outputNames = j.product == .library ? [j.stem + ".o", j.stem + ".frames", j.stem + ".nmi", j.stem + ".bir"]
-            : [j.stem + ".o", j.stem + ".frames"]
+        let outputNames = (j.product == .library ? [j.stem + ".o", j.stem + ".frames", j.stem + ".nmi", j.stem + ".bir"]
+            : [j.stem + ".o", j.stem + ".frames"]) + (warningsName.map { [$0] } ?? [])
+        // The job's warnings, once its outputs are in place.
+        func printWarnings() {
+            guard let warningsName, let text = try? String(contentsOfFile: j.outputDir + "/" + warningsName, encoding: .utf8),
+                  !text.isEmpty else { return }
+            fputs(text, stderr)
+        }
         guard makeDirectory(j.outputDir) else { return result }
         if options.emitJobs, let data = JobFile(job: job, options: jobOptions).encoded() {
             try? data.write(to: URL(fileURLWithPath: j.outputDir + "/" + j.stem + ".job.json"))
@@ -233,6 +245,7 @@ public func build(targets: [[String]], options: EmitOptions = EmitOptions(),
             }
             profile.finish(track, .cached)
             track.cost = store.cost(jobKey.key)
+            printWarnings()
             objects.append(j.object)
             result.cached.append(j.module.description)
             continue
@@ -248,7 +261,8 @@ public func build(targets: [[String]], options: EmitOptions = EmitOptions(),
             guard makeDirectory(scratch) else { return result }
             compiled.outputs = CompileJob.Outputs(object: scratch + "/" + j.stem + ".o",
                                                   interface: scratch + "/" + j.stem + ".nmi",
-                                                  bir: scratch + "/" + j.stem + ".bir", debugStem: outputs.debugStem)
+                                                  bir: scratch + "/" + j.stem + ".bir", debugStem: outputs.debugStem,
+                                                  warnings: warningsName.map { scratch + "/" + $0 })
         }
         guard compile(compiled, options: jobOptions, timings: jobTimings) else {
             profile.finish(track, .failed); profile.report(); return result
@@ -284,6 +298,7 @@ public func build(targets: [[String]], options: EmitOptions = EmitOptions(),
             }
         }
         profile.finish(track, .compiled)
+        printWarnings()
         objects.append(j.object)
         result.compiled.append(j.module.description)
     }

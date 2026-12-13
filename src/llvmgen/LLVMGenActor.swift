@@ -78,6 +78,9 @@ extension LLVMGen {
         let mt = messageType(actorName, h)!
         let (fn, _) = emitFunction("nomu_onthunk_\(actorName)_\(h.name)", ret: voidTy, params: [i8ptr])
         LLVMSetLinkage(fn, LLVMInternalLinkage)   // referenced only from this object's sends
+        // Only the drain calls it, itself an entry at the base of a mailbox fiber's stack, so no indirect call in
+        // checked code reaches it either (`FrameTable.entries`).
+        runtimeEntries.insert("nomu_onthunk_\(actorName)_\(h.name)")
         actorThunks[key] = fn
         withStubBody(fn) {
             let msg = LLVMGetParam(fn, 0)!

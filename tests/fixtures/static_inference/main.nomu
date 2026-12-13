@@ -1,0 +1,44 @@
+// A generic type's static methods infer the type's arguments as a generic function does (task 269): from the value
+// arguments, or else from the expected type. On a type of this module, an imported one, and the prelude's `Channel`.
+
+import pkg/stacks
+
+struct Box<T> {
+    let value: T
+
+    static fun make(v: T) -> Box<T> {
+        return Box<T>(value: v)
+    }
+}
+
+struct Counter<T> {
+    let n: Int
+
+    static fun start() -> Counter<T> {
+        return Counter<T>(n: 1)
+    }
+}
+
+fun main() {
+    let b = Box.make(v: 41)
+    print(b.value + 1)
+    print("\n")
+    let s = Box.make(v: "inferred")
+    print(s.value)
+    print("\n")
+    let c: Counter<String> = Counter.start()
+    print(c.n)
+    print("\n")
+    let t = Two.of(a: 2.5, b: 4.0)
+    print(t.second)
+    let u = Two.same(x: "x")
+    print(u.first)
+    print("\n")
+    let ch: Channel<Int> = Channel.make(capacity: 1)
+    ch.send(7)
+    switch ch.receive() {
+    case .some(let v): print(v)
+    case .none: print("none")
+    }
+    print("\n")
+}

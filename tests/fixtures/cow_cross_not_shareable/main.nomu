@@ -1,0 +1,13 @@
+// An array is shareable only when its elements are: an array of a mutable class would share its objects.
+class Box {
+    var v: Int
+}
+
+fun count(xs: Array<Box>) -> Int {
+    return xs.count
+}
+
+fun main() {
+    let xs = [Box(v: 1)]
+    fiber count(xs)
+}

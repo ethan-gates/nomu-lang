@@ -1,0 +1,91 @@
+// The collector restores uniqueness (task 276): a copy marks a buffer shared and the mutator never clears the mark,
+// but a minor collection counts the fields and elements holding each young buffer and clears the mark on one that a
+// single field or element holds, with no root (a root slot may stand for several variables). Each round puts a fresh
+// buffer in an object's field, shares it with a copy that dies at once, allocates (under collector stress, a minor),
+// then writes the field: with the mark cleared the write happens in place, and with it kept the write copies the
+// buffer first. Then buffers still held twice across a collection, by locals, by objects and by an outer array, keep
+// the mark: a write through one holder leaves the other as it was, also for 2,000 pairs a parallel trace may reach at
+// once.
+
+class Token {
+  let v: Int
+}
+
+fun touch(xs: Array<Int>) -> Int {
+  let k = xs
+  return k.count
+}
+
+fun churn(i: Int) -> Token {
+  return Token(v: i)
+}
+
+class Box {
+  var items: Array<Int>
+}
+
+fun main() {
+  var total = 0
+  var round = 0
+  let b = Box(items: [])
+  while round < 2000 {
+    b.items = [1, 2, 3, 4, 5, 6, 7, 8]
+    total = total + touch(xs: b.items)
+    total = total + churn(i: round).v
+    b.items[0] = round
+    total = total + b.items[0]
+    round = round + 1
+  }
+  print(total)
+  print("\n")
+
+  var x = [10, 20, 30]
+  let y = x
+  total = churn(i: 1).v
+  x[0] = 99
+  print(y[0])
+  print(" ")
+  print(x[0])
+  print("\n")
+
+  let p = Box(items: [1, 2])
+  let q = Box(items: p.items)
+  total = churn(i: 2).v
+  p.items[0] = 5
+  print(q.items[0])
+  print(" ")
+  print(p.items[0])
+  print("\n")
+
+  var outer = [[1, 2], [3, 4]]
+  let inner = outer[0]
+  total = churn(i: 3).v
+  outer[0][0] = 9
+  print(inner[0])
+  print(" ")
+  print(outer[0][0])
+  print("\n")
+
+  // Many buffers each held by two objects, which a parallel trace may reach at once: every one keeps its mark.
+  var ps: Array<Box> = []
+  var qs: Array<Box> = []
+  var i = 0
+  while i < 2000 {
+    let p = Box(items: [i, i])
+    ps.append(p)
+    qs.append(Box(items: p.items))
+    i = i + 1
+  }
+  total = churn(i: 4).v
+  var kept = 0
+  i = 0
+  while i < 2000 {
+    ps[i].items[0] = 0 - 1
+    if qs[i].items[0] == i {
+      kept = kept + 1
+    }
+    i = i + 1
+  }
+  print(kept)
+  print("\n")
+}

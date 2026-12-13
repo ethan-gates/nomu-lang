@@ -23,7 +23,7 @@ final class FunctionLowerer {
     private var curId = 0
     private var nextBlock = 0
     private var nextValue = 0
-    private var scCounter = 0   // unique synthetic-variable ids for short-circuit && / || results
+    private var scCounter = 0   // unique synthetic-variable ids: short-circuit && / || results, a mutating call's place
 
     // SSA construction state (Braun): current value per variable per block, sealed blocks, CFG preds.
     private var currentDef: [Int: [String: SSAValue]] = [:]
@@ -48,6 +48,12 @@ final class FunctionLowerer {
     // (a slot for a value receiver, a scalar pointer for a class receiver).
     private struct SelfCtx { let typeName: String; let kind: NamedKind; let fields: [NOIRField] }
     private var currentSelf: SelfCtx?
+    // Whether other code can reach `self`'s storage while a call runs: a class or actor, a value receiver held by
+    // pointer (a mutating method's, or a compiled-once body's buffer). Arguments read from its fields are lent.
+    private var selfReachable = false
+    // A mutating struct or enum method's second parameter: the object holding `self` (a heap object, or `self`'s own
+    // stack slot or global), whose offset the caller passed with it. Stores through `self` take their barrier on it.
+    private var selfOwner: SSAValue? = nil
     // The enclosing function's type parameters + bounds (empty unless it is an erased public generic,
     // task 100.4.3.3): used to resolve a requirement call on a `.typeParam` receiver to the bound that
     // declares the method, so it lowers to a witness dispatch.
@@ -98,15 +104,29 @@ final class FunctionLowerer {
             // GEPs by the VWT-derived offset *past the object header*.
             if kind == .class_ { write("self", entry, selfParam) }
             else { slots["self"] = selfParam }
+            selfReachable = true
             var params = [selfParam]
+            // A mutating value receiver comes with the object holding it, as a concrete one does (below).
+            if kind != .class_ && f.isMutating {
+                let owner = newValue(.rawPtr)
+                selfOwner = owner
+                params.append(owner)
+            }
             params += bindParams(f)
             return finishFunction(f, params: params, name: ModuleContext.methodSymbol(typeName, f.name),
                                   generics: ownerGenerics + f.generics)
         }
 
+        // A non-generic type's method with type parameters of its own is its compiled-once copy: those parameters
+        // are the function's, its other parameters concrete.
+        if !f.generics.isEmpty {
+            currentGenerics = f.generics
+            erasedOwner = ModuleContext.methodSymbol(typeName, f.name)
+        }
         let selfType = Type.named(typeName, kind)
         let selfParam = newValue(selfType)
         let byPointer = kind == .class_ || kind == .actor_ || f.isMutating
+        selfReachable = byPointer
         if kind == .struct_ || kind == .enum_ {
             if byPointer {
                 slots["self"] = selfParam                 // the param already is the slot address
@@ -120,6 +140,13 @@ final class FunctionLowerer {
         }
 
         var params = [selfParam]
+        // A receiver held by pointer may sit inside a heap object a collection moves during the call, so it comes
+        // with that object (`c-types.md` §3.6): the egress rebuilds `self` as a pointer derived from it.
+        if byPointer && (kind == .struct_ || kind == .enum_) {
+            let owner = newValue(.rawPtr)
+            selfOwner = owner
+            params.append(owner)
+        }
         params += bindParams(f)
         return finishFunction(f, params: params, name: ModuleContext.methodSymbol(typeName, f.name))
     }
@@ -233,30 +260,15 @@ final class FunctionLowerer {
         lastSpan = stmt.span
         switch stmt.kind {
         case .letBinding(let name, _, let value):
-            if let v = lowerExpr(value) { bind(name, v, stmt.span) }
+            if let v = lowerExpr(value) { bind(name, v, stmt.span, copies: readsPlace(value)) }
 
         case .assign(let target, let value):
             lowerAssign(target: target, value: value, span: stmt.span)
 
-        case .compoundAssign(let target, let value):
-            // Nomu's only compound assignment is `+=` (Int or Double), on a scalar local or self field.
-            guard case .varRef(let name) = target.kind else {
-                fail("unsupported compound-assignment target", stmt.span); return
-            }
-            guard let cur = readVar(name, stmt.span, fieldType: value.type), let v = lowerExpr(value) else { return }
-            let sum = emit(.binary(.add, cur, v), value.type, stmt.span)
-            if varType[name] != nil {
-                write(name, curId, sum)
-            } else if let idx = selfFieldIndex(name) {
-                writeSelfField(idx, sum, stmt.span)
-            } else {
-                fail("unknown compound-assignment target '\(name)'", stmt.span)
-            }
-
         case .ret(let e):
             var rv: SSAValue?
             if let e = e {
-                guard let v = lowerExpr(e) else { return }
+                guard let v = lowerCopied(e) else { return }
                 rv = v
             }
             terminate(.ret(rv), stmt.span)
@@ -331,14 +343,15 @@ final class FunctionLowerer {
                 out.append(NOIRArg(label: a.label, value: v))
             }
             eager = NOIRExpr(type: call.type, span: call.span, kind: .call(callee: callee, args: out, typeArgs: typeArgs))
-        case .methodCall(let receiver, let method, let args):
+        case .methodCall(let receiver, let method, let args, let typeArgs):
             guard let r = hoist(receiver) else { return nil }
             var out: [NOIRExpr] = []
             for a in args {
                 guard let v = hoist(a) else { return nil }
                 out.append(v)
             }
-            eager = NOIRExpr(type: call.type, span: call.span, kind: .methodCall(receiver: r, method: method, args: out))
+            eager = NOIRExpr(type: call.type, span: call.span,
+                             kind: .methodCall(receiver: r, method: method, args: out, typeArgs: typeArgs))
         case .staticCall(let onType, let method, let args):
             var out: [NOIRExpr] = []
             for a in args {
@@ -493,11 +506,10 @@ final class FunctionLowerer {
             if case .typeParam(let tp) = onType,
                let gp = currentGenerics.first(where: { $0.name == tp }),
                let bound = gp.bounds.first(where: { ctx.interfaceDeclares($0, method) }) {
-                var argVals: [SSAValue] = []
-                for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(v) }
+                var argVals: [SSAValue] = [], lends: [Lend] = []
+                for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(lendArg(a, v, &lends)) }
                 let call = SSACall(kind: .staticWitness(typeParam: tp, interface: bound, method: method), args: argVals)
-                if e.type == .void { emitVoid(.call(call), e.span); return nil }
-                return emit(.call(call), e.type, e.span)
+                return emitCall(call, e.type, lends, e.span)
             }
             fail("static requirement '\(onType).\(method)' was not resolved by monomorphization", e.span)
             return nil
@@ -517,14 +529,14 @@ final class FunctionLowerer {
         case .arrayLit(let elements):
             guard case .array(let elem) = e.type else { fail("array literal is not of array type", e.span); return nil }
             var vals: [SSAValue] = []
-            for el in elements { guard let v = lowerExpr(el) else { return nil }; vals.append(v) }
+            for el in elements { guard let v = lowerCopied(el) else { return nil }; vals.append(v) }
             return emit(.arrayLit(elements: vals, elem: elem), e.type, e.span)
 
-        case .methodCall(let receiver, let method, let args):
-            return lowerMethodCall(receiver: receiver, method: method, args: args, type: e.type, span: e.span)
+        case .methodCall(let receiver, let method, let args, let typeArgs):
+            return lowerMethodCall(receiver: receiver, method: method, args: args, typeArgs: typeArgs, type: e.type, span: e.span)
 
         case .box(let value, let interfaces):
-            guard let v = lowerExpr(value) else { return nil }
+            guard let v = lowerCopied(value) else { return nil }
             return emit(.box(value: v, interfaces: interfaces, onStack: false), e.type, e.span)
 
         case .closure(let params, let body):
@@ -610,9 +622,10 @@ final class FunctionLowerer {
 
     private func storeCaptures(_ env: SSAValue, _ caps: [(name: String, value: SSAValue)], from base: Int, _ span: Span) {
         for (i, cap) in caps.enumerated() {
+            let v = copied(cap.value, span)
             let addr = emit(.fieldAddr(base: env, fieldIndex: base + i), cap.value.type, span)
-            emitVoid(.writeBarrier(object: env, value: cap.value), span)   // egress gates on the value being managed
-            emitVoid(.store(addr: addr, value: cap.value), span)
+            emitVoid(.writeBarrier(object: env, value: v), span)   // egress gates on the value being managed
+            emitVoid(.store(addr: addr, value: v), span)
         }
     }
 
@@ -649,7 +662,10 @@ final class FunctionLowerer {
     //  • `some I` → static dispatch on the hidden concrete underlying (unboxed);
     //  • actor → a fire-and-forget `actorSend`;
     //  • struct/enum/class → a `.direct` call to the method symbol with `self` prepended.
-    private func lowerMethodCall(receiver: NOIRExpr, method: String, args: [NOIRExpr], type: Type, span: Span) -> SSAValue? {
+    // `typeArgs`: a generic method's own type arguments, left on a call of an imported type's method, which calls
+    // its compiled-once copy.
+    private func lowerMethodCall(receiver: NOIRExpr, method: String, args: [NOIRExpr], typeArgs methodArgs: [Type] = [],
+                                 type: Type, span: Span) -> SSAValue? {
         // Dynamic dispatch through a boxed existential.
         if case .existential(let iface) = receiver.type {
             return lowerWitnessCall(receiver: receiver, interface: iface, method: method, args: args, type: type, span: span)
@@ -674,7 +690,7 @@ final class FunctionLowerer {
         if case .named(_, .actor_) = recvType {
             guard let recv = lowerExpr(receiver) else { return nil }
             var argVals: [SSAValue] = []
-            for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(v) }
+            for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(readsPlace(a) ? copied(v, a.span) : v) }
             emitVoid(.actorSend(receiver: recv, handler: method, args: argVals), span)
             return nil
         }
@@ -682,12 +698,16 @@ final class FunctionLowerer {
         // A residual generic in an erased body: the method's erased body, called with this frame's witnesses
         // for the receiver's type arguments. A class receiver is the object; a value receiver its buffer.
         if case .generic(let base, let typeArgs) = recvType {
+            if !isGenericClass(recvType) && ctx.methodIsMutating(base, method) {
+                return lowerMutatingCall(receiver: receiver, symbol: ModuleContext.methodSymbol(base, method), args: args,
+                                         typeArgs: typeArgs + methodArgs, type: type, span: span)
+            }
             guard let selfV = lowerExpr(receiver) else { return nil }
-            var argVals = [selfV]
-            for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(v) }
-            let call = SSACall(kind: .direct(ModuleContext.methodSymbol(base, method)), args: argVals, typeArgs: typeArgs)
-            if type == .void { emitVoid(.call(call), span); return nil }
-            return emit(.call(call), type, span)
+            var argVals = [selfV], lends: [Lend] = []
+            for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(lendArg(a, v, &lends)) }
+            let call = SSACall(kind: .direct(ModuleContext.methodSymbol(base, method)), args: argVals,
+                               typeArgs: typeArgs + methodArgs)
+            return emitCall(call, type, lends, span)
         }
 
         guard case .named(let typeName, let kind) = recvType,
@@ -696,23 +716,113 @@ final class FunctionLowerer {
             return nil
         }
         let isMutating = ctx.methodIsMutating(typeName, method)
-        // `self` argument: a class is the object pointer; a mutating value receiver passes its address;
-        // a read-only value receiver passes its value.
-        let selfArg: SSAValue?
-        if kind == .class_ {
-            selfArg = lowerExpr(receiver)
-        } else if isMutating {
-            selfArg = structAddr(receiver) ?? spill(receiver)
-        } else {
-            selfArg = lowerExpr(receiver)
+        let symbol = ModuleContext.methodSymbol(typeName, method)
+        if kind != .class_ && isMutating {
+            return lowerMutatingCall(receiver: receiver, symbol: symbol, args: args, typeArgs: methodArgs, type: type, span: span)
         }
-        guard let selfV = selfArg else { return nil }
+        // `self` argument: a class is the object pointer; a read-only value receiver passes its value. A by-value
+        // receiver read from a reachable place is lent like an argument.
+        var lends: [Lend] = []
+        var argVals: [SSAValue] = []
+        guard let selfV = lowerExpr(receiver) else { return nil }
+        argVals.append(kind == .class_ ? selfV : lendArg(receiver, selfV, &lends))
+        for a in args {
+            guard let v = lowerArg(a) else { return nil }
+            argVals.append(lendArg(a, v, &lends))
+        }
+        return emitCall(SSACall(kind: .direct(symbol), args: argVals, typeArgs: methodArgs), type, lends, span)
+    }
 
-        var argVals = [selfV]
-        for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(v) }
-        let call = SSACall(kind: .direct(ModuleContext.methodSymbol(typeName, method)), args: argVals)
-        if type == .void { emitVoid(.call(call), span); return nil }
-        return emit(.call(call), type, span)
+    // A call of a mutating struct or enum method: a modify access on the receiver's place (`c-types.md` §3.6). The
+    // place's own operands are evaluated first, in source order, then the arguments, then the access begins, so an
+    // argument's code runs before the place is addressed. An argument read from the receiver's place, or from below
+    // it, is lent: the access then copies a buffer it holds, and the argument holds still. The method receives the
+    // receiver's address and the object holding it: a heap object, or for a slot (a local, a spilled temporary) the
+    // address itself.
+    //
+    // When other code can reach the place (`readsReachablePlace`), the call is a window on each buffer the access
+    // made unique, which the call writes in place: each carries the exclusive bit during the call, and after it the
+    // outermost buffer's place must still hold that buffer.
+    private func lowerMutatingCall(receiver: NOIRExpr, symbol: String, args: [NOIRExpr], typeArgs: [Type] = [],
+                                   type: Type, span: Span) -> SSAValue? {
+        guard let place = stabilizedPlace(receiver) else { return nil }
+        let receiverRoot = rootName(receiver)
+        var lends: [Lend] = []
+        var rest: [SSAValue] = []
+        for a in args {
+            guard let v = lowerArg(a) else { return nil }
+            rest.append(lendArg(a, v, &lends, receiverRoot: receiverRoot))
+        }
+        let selfArgs: [SSAValue]
+        let windowed = readsReachablePlace(receiver, receiverRoot: nil)
+        if windowed { modifyPath = [] }
+        let addressed = structAddr(place, forModify: true)
+        let path = modifyPath ?? []
+        modifyPath = nil
+        if let addr = addressed {
+            selfArgs = [addr, addrOwner ?? addr]
+        } else if heldByBuffer(place.type) {
+            // A compiled-once body's local value is a buffer of its own: its address.
+            guard let buf = lowerExpr(place) else { return nil }
+            selfArgs = [buf, buf]
+        } else {
+            guard let slot = spill(place) else { return nil }
+            selfArgs = [slot, slot]
+        }
+        for step in path { emitVoid(.exclusive(step.buffer), span) }
+        let call = SSACall(kind: .direct(symbol), args: selfArgs + rest, typeArgs: typeArgs)
+        return emitCall(call, type, lends, span) { [self] in
+            for (k, step) in path.enumerated().reversed() {
+                let current = k == 0 ? step.place.map { emit(.load($0), step.buffer.type, span) } : nil
+                emitVoid(.endExclusive(step.buffer, current: current), span)
+            }
+        }
+    }
+
+    // `e`, a mutating call's receiver, with its operands evaluated now: each index, and each class or actor reference
+    // the place is reached through other than a local (`a.b` in `a.b.inner`), bound to a variable of this lowering's
+    // own; an rvalue is held in a temporary. The modify access later reads the place through these.
+    private func stabilizedPlace(_ e: NOIRExpr) -> NOIRExpr? {
+        switch e.kind {
+        case .varRef, .globalRef:
+            return e
+        case .index(let base, let idx):
+            guard let b = stabilizedPlace(base), let i = lowerExpr(idx) else { return nil }
+            return NOIRExpr(type: e.type, span: e.span, kind: .index(base: b, idx: placeOperand(i, idx)))
+        case .fieldAccess(let base, let field):
+            let b: NOIRExpr
+            if isReferenceBase(base.type) {
+                if case .varRef = base.kind { return e }
+                guard let v = lowerExpr(base) else { return nil }
+                b = placeOperand(v, base)
+            } else {
+                guard let s = stabilizedPlace(base) else { return nil }
+                b = s
+            }
+            return NOIRExpr(type: e.type, span: e.span, kind: .fieldAccess(base: b, field: field))
+        default:
+            guard let v = lowerExpr(e) else { return nil }
+            if isAggregate(e.type) {
+                let slot = entryStackAlloc(e.type)
+                emitVoid(.store(addr: slot, value: v), e.span)
+                return placeOperand(slot, e, slot: true)
+            }
+            return placeOperand(v, e)
+        }
+    }
+
+    // A variable of this lowering's own holding `v`, as an expression typed like `like`; with `slot`, `v` is a slot.
+    private func placeOperand(_ v: SSAValue, _ like: NOIRExpr, slot: Bool = false) -> NOIRExpr {
+        let name = "$place\(scCounter)"; scCounter += 1
+        if slot { slots[name] = v } else { varType[name] = v.type; write(name, curId, v) }
+        return NOIRExpr(type: like.type, span: like.span, kind: .varRef(name))
+    }
+
+    private func isReferenceBase(_ t: Type) -> Bool {
+        switch t {
+        case .named(_, .class_), .named(_, .actor_): return true
+        default: return isGenericClass(t)
+        }
     }
 
     // Materialize a value aggregate into a fresh slot and return its address (for a mutating call on
@@ -774,6 +884,28 @@ final class FunctionLowerer {
         }
     }
 
+    // A second holder of `v`'s array buffers begins here: a binding, a store into a field or element, a capture or a
+    // return. The copy is explicit (`copyValue`), so move inference can find the source's last use, and otherwise
+    // the egress marks the buffers shared.
+    private func copied(_ v: SSAValue, _ span: Span) -> SSAValue {
+        guard ctx.holdsArrays(v.type) else { return v }
+        return emit(.copyValue(v, isMove: false), v.type, span)
+    }
+
+    // `e` lowered as a copy into a new holder (`copied`). Only a read of a place (a variable, a field, an element, a
+    // global) copies: any other expression's value is just built, with no other holder.
+    private func lowerCopied(_ e: NOIRExpr) -> SSAValue? {
+        guard let v = lowerExpr(e) else { return nil }
+        return readsPlace(e) ? copied(v, e.span) : v
+    }
+
+    private func readsPlace(_ e: NOIRExpr) -> Bool {
+        switch e.kind {
+        case .varRef, .fieldAccess, .index, .globalRef: return true
+        default: return false
+        }
+    }
+
     // A generic class is a reference: in an erased body it is the managed object pointer, like `self`.
     // An argument. A buffer-held value read out of a field or an element is an address into that object, which a
     // callee cannot hold across a stop: it passes a copy, a buffer of its own.
@@ -803,12 +935,15 @@ final class FunctionLowerer {
     }
 
     private var addrOwner: SSAValue? = nil      // `structAddr`'s result: the heap object its address is inside
+    // While a mutating call's receiver is addressed: the buffers `structAddr` makes unique on the way, outermost first,
+    // each with its place's address (nil for a variable), for the call's window.
+    private var modifyPath: [(buffer: SSAValue, place: SSAValue?)]? = nil
 
     private func selfFieldWrite(_ name: String, _ idx: Int, _ value: NOIRExpr, _ span: Span) {
         guard let base = selfBase() else { fail("no self for '\(name)'", span); return }
         let addr = emit(.fieldAddr(base: base, fieldIndex: idx), value.type, span)
-        guard let v = lowerExpr(value) else { return }
-        if isReferenceSelf { emitVoid(.writeBarrier(object: base, value: v), span) }
+        guard let v = lowerCopied(value) else { return }
+        if let owner = selfStoreOwner(base) { emitVoid(.writeBarrier(object: owner, value: v), span) }
         emitVoid(.store(addr: addr, value: v), span)
     }
 
@@ -816,12 +951,18 @@ final class FunctionLowerer {
     private func writeSelfField(_ idx: Int, _ v: SSAValue, _ span: Span) {
         guard let base = selfBase() else { fail("no self", span); return }
         let addr = emit(.fieldAddr(base: base, fieldIndex: idx), v.type, span)
-        if isReferenceSelf { emitVoid(.writeBarrier(object: base, value: v), span) }
+        if let owner = selfStoreOwner(base) { emitVoid(.writeBarrier(object: owner, value: v), span) }
         emitVoid(.store(addr: addr, value: v), span)
     }
 
     private var isReferenceSelf: Bool {
         currentSelf.map { $0.kind == .class_ || $0.kind == .actor_ } ?? false
+    }
+
+    // The object a store into `self`'s storage is barriered on: a class or actor `self`, or the object holding a
+    // mutating value method's `self`. None for a value `self` held by value (a slot of this frame).
+    private func selfStoreOwner(_ base: SSAValue) -> SSAValue? {
+        isReferenceSelf ? base : selfOwner
     }
 
     // A stored-field read. A struct base is a value → `extractField`; a class/actor base is a managed
@@ -875,7 +1016,7 @@ final class FunctionLowerer {
         if case .generic(let base, _) = type, let fields = ctx.fields(base, .class_) {
             let obj = emit(.alloc(type), type, span)
             for (idx, f) in fields.enumerated() {
-                guard let arg = args.first(where: { $0.label == f.name }), let v = lowerExpr(arg.value) else {
+                guard let arg = args.first(where: { $0.label == f.name }), let v = lowerCopied(arg.value) else {
                     fail("missing field '\(f.name)' constructing '\(base)'", span); return nil
                 }
                 let addr = emit(.fieldAddr(base: obj, fieldIndex: idx), f.type, span)
@@ -890,7 +1031,7 @@ final class FunctionLowerer {
             }
             var vals: [SSAValue] = []
             for f in fields {
-                guard let arg = args.first(where: { $0.label == f.name }), let v = lowerExpr(arg.value) else {
+                guard let arg = args.first(where: { $0.label == f.name }), let v = lowerCopied(arg.value) else {
                     fail("missing field '\(f.name)' constructing '\(base)'", span); return nil
                 }
                 vals.append(v)
@@ -904,8 +1045,8 @@ final class FunctionLowerer {
             let obj = emit(.alloc(type), type, span)
             for (idx, f) in fields.enumerated() {
                 let v: SSAValue?
-                if let initE = f.initializer { v = lowerExpr(initE) }                       // declared initializer
-                else if let arg = args.first(where: { $0.label == f.name }) { v = lowerExpr(arg.value) }
+                if let initE = f.initializer { v = lowerCopied(initE) }                     // declared initializer
+                else if let arg = args.first(where: { $0.label == f.name }) { v = lowerCopied(arg.value) }
                 else { fail("missing field '\(f.name)' constructing actor '\(typeName)'", span); return nil }
                 guard let fv = v else { return nil }
                 let addr = emit(.fieldAddr(base: obj, fieldIndex: idx), f.type, span)
@@ -921,7 +1062,7 @@ final class FunctionLowerer {
             guard let arg = args.first(where: { $0.label == f.name }) else {
                 fail("missing field '\(f.name)' constructing '\(typeName)'", span); return nil
             }
-            return lowerExpr(arg.value)
+            return lowerCopied(arg.value)
         }
         if kind == .struct_ {
             var vals: [SSAValue] = []
@@ -949,7 +1090,7 @@ final class FunctionLowerer {
             guard let arg = args.first(where: { $0.label == f.name }) else {
                 fail("missing payload field '\(f.name)' for '\(typeName).\(caseName)'", span); return nil
             }
-            guard let v = lowerExpr(arg.value) else { return nil }
+            guard let v = lowerCopied(arg.value) else { return nil }
             vals.append(v)
         }
         return emit(.makeEnum(type, caseIndex: caseIdx, fields: vals), type, span)
@@ -959,6 +1100,10 @@ final class FunctionLowerer {
     // closure/function-typed local, param, self field, or field access — is `.indirect`. A void-typed
     // call produces no value.
     private func lowerCall(callee: NOIRExpr, args: [NOIRArg], typeArgs: [Type], type: Type, span: Span) -> SSAValue? {
+        if case .varRef(let name) = callee.kind, name == "__arrayAppend" || name == "__arraySet", !isLocalName(name) {
+            lowerArrayMutation(name, args, span: span)
+            return nil
+        }
         let kind: SSACallKind
         if case .varRef(let name) = callee.kind, !isLocalName(name) {
             kind = .direct(name)                                   // a global function / builtin
@@ -966,15 +1111,22 @@ final class FunctionLowerer {
             guard let fn = lowerExpr(callee) else { return nil }   // a function value
             kind = .indirect(fn)
         }
-        var argVals: [SSAValue] = []
+        // A builtin (`__…`) runs no code of the program's, so its arguments need no lend. A send keeps its value in
+        // the channel for another fiber, a holder beside the caller's, so it copies the value (`copied`).
+        var isBuiltin = false, keeps = false
+        if case .direct(let name) = kind { isBuiltin = name.hasPrefix("__"); keeps = Self.keepingBuiltins.contains(name) }
+        var argVals: [SSAValue] = [], lends: [Lend] = []
         for a in args {
             guard let v = lowerArg(a.value) else { return nil }
-            argVals.append(v)
+            if keeps { argVals.append(readsPlace(a.value) ? copied(v, a.value.span) : v); continue }
+            argVals.append(isBuiltin ? v : lendArg(a.value, v, &lends))
         }
         let call = SSACall(kind: kind, args: argVals, typeArgs: typeArgs)
-        if type == .void { emitVoid(.call(call), span); return nil }
-        return emit(.call(call), type, span)
+        return emitCall(call, type, lends, span)
     }
+
+    // The builtins that keep their value argument: a channel's send, a task's result, a `select`'s send case.
+    private static let keepingBuiltins: Set<String> = ["__channelSend", "__channelFulfill", "__selectSend"]
 
     // Whether a bare name refers to something in scope (a local, a slot, or a self field) rather than a
     // global function / builtin — i.e. whether a call on it is indirect.
@@ -985,11 +1137,122 @@ final class FunctionLowerer {
     private func lowerWitnessCall(receiver: NOIRExpr, interface: String, method: String,
                                   args: [NOIRExpr], type: Type, span: Span) -> SSAValue? {
         guard let box = lowerExpr(receiver) else { return nil }
-        var argVals: [SSAValue] = []            // `self` is the box (carried in the `.witness` kind), not an arg
-        for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(v) }
+        var argVals: [SSAValue] = [], lends: [Lend] = []   // `self` is the box (carried in the `.witness` kind), not an arg
+        for a in args { guard let v = lowerArg(a) else { return nil }; argVals.append(lendArg(a, v, &lends)) }
         let call = SSACall(kind: .witness(receiver: box, interface: interface, method: method), args: argVals)
-        if type == .void { emitVoid(.call(call), span); return nil }
-        return emit(.call(call), type, span)
+        return emitCall(call, type, lends, span)
+    }
+
+    // MARK: Lending
+
+    // A call's arguments read from a place other code can reach while it runs (`readsReachablePlace`) are lent: each
+    // array buffer they hold carries the lent bit for the call, unless it carries a copy-on-write bit already, so a
+    // mutation through the place copies it first and the callee's parameter holds still. The lends end in reverse
+    // after the call (`emitCall`), each cleared only by the lend that set it. An array is lent whole and a struct
+    // field by field; any other value holding arrays (an enum, a type parameter's value) is copied instead, which
+    // marks its buffers shared.
+    private typealias Lend = (buffer: SSAValue, token: SSAValue)
+
+    private func lendArg(_ e: NOIRExpr, _ v: SSAValue, _ lends: inout [Lend], receiverRoot: String? = nil) -> SSAValue {
+        guard ctx.holdsArrays(v.type), readsReachablePlace(e, receiverRoot: receiverRoot) else { return v }
+        guard isLendable(v.type) else { return copied(v, e.span) }
+        lendBuffers(v, &lends, e.span)
+        return v
+    }
+
+    // An array, or a struct whose array-holding fields are all lendable.
+    private func isLendable(_ t: Type) -> Bool {
+        switch t {
+        case .array: return true
+        case .named(let n, .struct_):
+            return (ctx.structFields[n] ?? []).allSatisfy { !ctx.holdsArrays($0.type) || isLendable($0.type) }
+        default: return false
+        }
+    }
+
+    private func lendBuffers(_ v: SSAValue, _ lends: inout [Lend], _ span: Span) {
+        switch v.type {
+        case .array:
+            lends.append((v, emit(.lend(v), .bool, span)))
+        case .named(let n, .struct_):
+            for (i, f) in (ctx.structFields[n] ?? []).enumerated() where ctx.holdsArrays(f.type) {
+                lendBuffers(emit(.extractField(base: v, fieldIndex: i), f.type, span), &lends, span)
+            }
+        default:
+            break
+        }
+    }
+
+    // Emit `call`, its result typed `type` (none when void), then `after`, then end `lends`.
+    private func emitCall(_ call: SSACall, _ type: Type, _ lends: [Lend], _ span: Span,
+                          after: () -> Void = {}) -> SSAValue? {
+        let result: SSAValue?
+        if type == .void { emitVoid(.call(call), span); result = nil } else { result = emit(.call(call), type, span) }
+        after()
+        for l in lends.reversed() { emitVoid(.unlend(l.buffer, token: l.token), span) }
+        return result
+    }
+
+    // Whether `e` reads a place other code can reach while a call runs: a field of a class or actor, a field or element
+    // below one, a field of `self` when `self` is reachable (`selfReachable`), or the local a mutating call's receiver
+    // is reached from (`receiverRoot`), or a field or element of it. Any other local, a parameter and a global are out
+    // of reach: closures capture by value, so no other code holds a local.
+    private func readsReachablePlace(_ e: NOIRExpr, receiverRoot: String?) -> Bool {
+        switch e.kind {
+        case .varRef(let name):
+            if name == "self" { return selfReachable }
+            if varType[name] != nil || slots[name] != nil { return name == receiverRoot }
+            return selfFieldIndex(name) != nil && selfReachable
+        case .fieldAccess(let base, _):
+            switch base.type {
+            case .named(_, .class_), .named(_, .actor_): return true
+            default: break
+            }
+            return isGenericClass(base.type) || readsReachablePlace(base, receiverRoot: receiverRoot)
+        case .index(let base, _):
+            return readsReachablePlace(base, receiverRoot: receiverRoot)
+        default:
+            return false
+        }
+    }
+
+    // The variable a place expression starts from (`s` in `s.a[i].b`), or nil.
+    private func rootName(_ e: NOIRExpr) -> String? {
+        switch e.kind {
+        case .varRef(let name): return name
+        case .fieldAccess(let base, _), .index(let base, _): return rootName(base)
+        default: return nil
+        }
+    }
+
+    // `__arrayAppend(place, x)` / `__arraySet(place, i, x)`: a modify access on the array at `place` (a variable, a
+    // field or an element). It reads the place's buffer, mutates it, and stores back the buffer the mutation
+    // returns, which is a fresh one when the old buffer was full or marked.
+    private func lowerArrayMutation(_ builtin: String, _ args: [NOIRArg], span: Span) {
+        guard let place = args.first?.value, let p = arrayPlace(place) else { return }
+        var argVals = [p.current]
+        for a in args.dropFirst() {
+            guard let v = lowerArg(a.value) else { return }
+            argVals.append(readsPlace(a.value) ? copied(v, a.value.span) : v)
+        }
+        p.store(emit(.call(SSACall(kind: .direct(builtin), args: argVals)), place.type, span))
+    }
+
+    // An array place: its current buffer, and how to store a buffer back into it. A variable is read and rebound;
+    // a field or an element is reached through its address, and a store into a heap object is barriered.
+    private func arrayPlace(_ e: NOIRExpr) -> (current: SSAValue, store: (SSAValue) -> Void, address: SSAValue?)? {
+        if case .varRef(let name) = e.kind, slots[name] == nil, varType[name] != nil {
+            return (read(name, curId), { [self] v in write(name, curId, v) }, nil)
+        }
+        guard let addr = structAddr(e, forModify: true) else {
+            fail("an array mutation needs a variable, a field or an element to store the array back into", e.span)
+            return nil
+        }
+        let owner = addrOwner, span = e.span
+        return (emit(.load(addr), e.type, span), { [self] v in
+            if let owner { emitVoid(.writeBarrier(object: owner, value: v), span) }
+            emitVoid(.store(addr: addr, value: v), span)
+        }, addr)
     }
 
     // `a[i]` → an explicit bounds check against the array's length, then an element load. The check is
@@ -1020,10 +1283,13 @@ final class FunctionLowerer {
 
     // Bind a name to a freshly-produced value. An aggregate goes into a new stack slot (store the
     // value in); a scalar (or reference) is tracked by SSA construction.
-    private func bind(_ name: String, _ source: SSAValue, _ span: Span) {
+    private func bind(_ name: String, _ source: SSAValue, _ span: Span, copies: Bool = true) {
         // A buffer-held value is a pointer that may be into a field: a binding owns a copy, so a later write
-        // to the field leaves it alone. A value just built has no other owner.
-        let value = heldByBuffer(source.type) && !isFresh(source) ? emit(.load(source), source.type, span) : source
+        // to the field leaves it alone. A value just built has no other owner. A binding of a value read from
+        // another holder (`copies`) is a second holder of its array buffers (`copied`).
+        let fresh = isFresh(source)
+        let held = copies ? copied(source, span) : source
+        let value = heldByBuffer(held.type) && !fresh ? emit(.load(held), held.type, span) : held
         // A fresh binding replaces any earlier one of the SAME NAME by kind. Locals are name-keyed here
         // (no lexical-scope stack yet), so a name reused across sibling scopes as a different kind —
         // aggregate `let w = Wrap(...)` in one block, scalar `var w = 0` in another — would otherwise keep
@@ -1045,10 +1311,10 @@ final class FunctionLowerer {
         switch target.kind {
         case .varRef(let name):
             if let slot = slots[name] {
-                guard let v = lowerExpr(value) else { return }
+                guard let v = lowerCopied(value) else { return }
                 emitVoid(.store(addr: slot, value: v), span)   // whole-aggregate reassignment
             } else if varType[name] != nil {
-                guard let v = lowerExpr(value) else { return }
+                guard let v = lowerCopied(value) else { return }
                 if heldByBuffer(v.type) {
                     // The variable owns its buffer, so the bytes are copied in. An enum takes a new registered
                     // copy: its roots follow the case it had when registered.
@@ -1073,12 +1339,12 @@ final class FunctionLowerer {
                 let isClass = isGenericClass(base.type)
                 addrOwner = nil
                 guard let idx = ctx.fieldIndex(baseName, isClass ? .class_ : .struct_, field),
-                      let baseV = isClass ? lowerExpr(base) : (structAddr(base) ?? lowerExpr(base)) else {
+                      let baseV = isClass ? lowerExpr(base) : (structAddr(base, forModify: true) ?? lowerExpr(base)) else {
                     fail("field assignment '\(field)' on generic '\(baseName)'", span); return
                 }
                 let owner = isClass ? baseV : addrOwner
                 let addr = emit(.fieldAddr(base: baseV, fieldIndex: idx), value.type, span)
-                guard let v = lowerExpr(value) else { return }
+                guard let v = lowerCopied(value) else { return }
                 if let owner { emitVoid(.writeBarrier(object: owner, value: v), span) }
                 emitVoid(.store(addr: addr, value: v), span)
                 return
@@ -1088,19 +1354,19 @@ final class FunctionLowerer {
                 fail("field assignment on a non-aggregate '\(field)'", span); return
             }
             if kind == .struct_ {
-                guard let baseAddr = structAddr(base) else {
+                guard let baseAddr = structAddr(base, forModify: true) else {
                     fail("struct field assignment needs an addressable base", span); return
                 }
                 let owner = addrOwner
                 let addr = emit(.fieldAddr(base: baseAddr, fieldIndex: idx), value.type, span)
-                guard let v = lowerExpr(value) else { return }
+                guard let v = lowerCopied(value) else { return }
                 // A struct in a slot takes no barrier; one inside a heap object is a store into that object.
                 if let owner { emitVoid(.writeBarrier(object: owner, value: v), span) }
                 emitVoid(.store(addr: addr, value: v), span)
             } else {
                 guard let ptr = lowerExpr(base) else { return }   // class/actor: the managed pointer
                 let addr = emit(.fieldAddr(base: ptr, fieldIndex: idx), value.type, span)
-                guard let v = lowerExpr(value) else { return }
+                guard let v = lowerCopied(value) else { return }
                 emitVoid(.writeBarrier(object: ptr, value: v), span)
                 emitVoid(.store(addr: addr, value: v), span)
             }
@@ -1114,13 +1380,28 @@ final class FunctionLowerer {
     // expression is an rvalue struct with no address (a temporary, or a by-value param). Non-failing,
     // so callers can fall back to the value form; the assignment path reports the error itself.
     // Sets `addrOwner` to the heap object the address is inside, if the chain passes through one.
-    private func structAddr(_ e: NOIRExpr) -> SSAValue? {
+    // `forModify` is set by a caller that writes through the address: an array element then has one, in its
+    // array's buffer, made unique and stored back into the array's place first. A read never copies a buffer, so it
+    // reads an element by value.
+    private func structAddr(_ e: NOIRExpr, forModify: Bool = false) -> SSAValue? {
         switch e.kind {
+        case .index(let base, let idx) where forModify:
+            guard let outer = arrayPlace(base), let i = lowerExpr(idx) else { return nil }
+            let len = emit(.arrayLen(outer.current), .int, e.span)
+            emitVoid(.boundscheck(index: i, length: len), e.span)
+            let buf = emit(.call(SSACall(kind: .direct("__arrayUnique"), args: [outer.current])), base.type, e.span)
+            outer.store(buf)
+            modifyPath?.append((buf, outer.address))
+            addrOwner = buf
+            return emit(.elementAddr(base: buf, index: i), e.type, e.span)
         case .varRef(let name):
             addrOwner = nil
-            if let slot = slots[name] { return slot }
+            if let slot = slots[name] {
+                if name == "self" { addrOwner = selfOwner }
+                return slot
+            }
             if let idx = selfFieldIndex(name), let base = selfBase() {
-                if isReferenceSelf { addrOwner = base }
+                addrOwner = isReferenceSelf ? base : selfOwner
                 return emit(.fieldAddr(base: base, fieldIndex: idx), e.type, e.span)
             }
             return nil
@@ -1138,7 +1419,7 @@ final class FunctionLowerer {
             guard let idx else { return nil }
             // A struct nested in a struct GEPs into the same slot; a struct behind a class pointer
             // GEPs off the loaded pointer.
-            guard let ba = (inClass ? lowerExpr(base) : structAddr(base)) else { return nil }
+            guard let ba = (inClass ? lowerExpr(base) : structAddr(base, forModify: forModify)) else { return nil }
             if inClass { addrOwner = ba }
             return emit(.fieldAddr(base: ba, fieldIndex: idx), e.type, e.span)
         default:

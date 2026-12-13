@@ -27,18 +27,52 @@ enum InterfaceModel {
             _ = s.resolve(m.returnType, selfAs: selfType)
         }
         for p in i.properties { _ = s.resolve(p.type, selfAs: selfType) }
+        checkOperatorRequirements(&s, i, selfType: selfType)
 
         for m in i.methods {
             guard let body = m.defaultBody else { continue }
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type, selfAs: selfType), span: $0.span) }
             let ret = s.resolve(m.returnType, selfAs: selfType)
             s.pushScope()
-            s.declare("self", selfType)
+            if !m.isStatic { s.declare("self", selfType) }
             for p in params { s.declare(p.name, p.type) }
             let saved = s.currentReturnType; s.currentReturnType = ret
             _ = NOIRGen.lowerBlock(&s, body)
             s.currentReturnType = saved
             s.popScope()
+        }
+    }
+
+    // An operator requirement is a static function of its operator's arity, renamed by then for its slot (`$eq`,
+    // `OperatorFunction.namingOperatorRequirements`), that takes `Self`; a comparison returns `Bool`; an interface
+    // requires each operator once. One still under its spelling is malformed.
+    static func checkOperatorRequirements(_ s: inout Sema, _ i: InterfaceDecl, selfType: Type) {
+        var seen: Set<String> = []
+        for m in i.methods {
+            if OperatorFunction.isOperator(m.name) {
+                if OperatorFunction.isCompound(m.name) {
+                    s.diags.error("an interface cannot require a compound assignment operator '\(m.name)' yet", at: m.span)
+                } else if !m.isStatic {
+                    s.diags.error("operator requirement '\(m.name)' must be 'static'", at: m.span)
+                } else {
+                    let takes = m.name == "-" ? "one parameter (negation) or two"
+                        : OperatorFunction.word(m.name, arity: 1) != nil ? "one parameter" : "two parameters"
+                    s.diags.error("operator requirement '\(m.name)' takes \(takes), not \(m.params.count)", at: m.span)
+                }
+                continue
+            }
+            guard m.isStatic, let op = OperatorFunction.spelling(ofWord: m.name) else { continue }
+            let params = m.params.map { s.resolve($0.type, selfAs: selfType) }
+            if !params.contains(selfType) {
+                s.diags.error("operator requirement '\(op)' must take 'Self' as a parameter", at: m.span)
+            }
+            let ret = s.resolve(m.returnType, selfAs: selfType)
+            if OperatorFunction.comparisons.contains(op), ret != .bool, ret != .error {
+                s.diags.error("comparison operator requirement '\(op)' must return 'Bool', not '\(ret)'", at: m.span)
+            }
+            if !seen.insert(m.name).inserted {
+                s.diags.error("interface '\(i.name)' requires operator '\(op)' twice; an interface requires each operator once", at: m.span)
+            }
         }
     }
 
@@ -102,6 +136,13 @@ enum InterfaceModel {
         }
     }
 
+    // The interface declaring the static default `name` that `typeName` inherits.
+    static func staticDefaultOwner(_ s: borrowing Sema, _ typeName: String, _ name: String) -> String? {
+        (s.allConformsTo[typeName] ?? []).sorted().first { iface in
+            s.interfaces[iface]?.methods.contains { $0.name == name && $0.defaultBody != nil && $0.isStatic } == true
+        }
+    }
+
     // The function an exported interface's default is compiled once as (`lowerExportedDefaults`).
     static func defaultFunctionName(_ iface: String, _ method: String) -> String { "\(iface).\(method)" }
 
@@ -115,14 +156,17 @@ enum InterfaceModel {
         s.genericScope = ["Self"]; s.genericBounds["Self"] = [i.name]
         defer { s.genericScope = savedScope; s.genericBounds = savedBounds }
         var out: [NOIRDecl] = []
-        for m in i.methods where !m.isStatic {
+        for m in i.methods {
             guard let body = m.defaultBody else { continue }
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type, selfAs: selfType), span: $0.span) }
             let ret = s.resolve(m.returnType, selfAs: selfType)
-            let irBody = NOIRGen.withMethodScope(&s, selfType: selfType, fields: [], params: params, returnType: ret, body)
+            // A static default has no `self`: `I.m<Self: I>(…)`.
+            let irBody = NOIRGen.withMethodScope(&s, selfType: m.isStatic ? nil : selfType, fields: [], params: params,
+                                                 returnType: ret, body)
+            let selfParam = m.isStatic ? [] : [NOIRParam(label: "_", name: "self", type: selfType, span: m.span)]
             out.append(.funcDecl(NOIRFunc(name: defaultFunctionName(i.name, m.name),
                                           generics: [NOIRGenericParam(name: "Self", bounds: [i.name])],
-                                          params: [NOIRParam(label: "_", name: "self", type: selfType, span: m.span)] + params,
+                                          params: selfParam + params,
                                           returnType: ret, body: irBody, isMutating: false, visibility: i.visibility,
                                           span: m.span)))
         }
@@ -139,11 +183,11 @@ enum InterfaceModel {
             let saved = s.genericScope; s.genericScope = ["Self"]; defer { s.genericScope = saved }
             let selfType = Type.typeParam("Self")
             guard let origin = i.origin else { continue }
-            for m in i.methods where m.defaultBody != nil && !m.isStatic {
+            for m in i.methods where m.defaultBody != nil {
                 let sym = ExternalName.encode(origin: origin, name: defaultFunctionName(i.name, m.name))
                 s.externalGenericSigs[sym] = ExternalGenericSig(
                     generics: ["Self"], bounds: [[i.name]],
-                    params: [selfType] + m.params.map { s.resolve($0.type, selfAs: selfType) },
+                    params: (m.isStatic ? [] : [selfType]) + m.params.map { s.resolve($0.type, selfAs: selfType) },
                     ret: s.resolve(m.returnType, selfAs: selfType))
                 s.externalFuncNames.insert(sym)
             }
@@ -210,6 +254,32 @@ enum InterfaceModel {
         return out
     }
 
+    // A free function on `T` for each static default it inherits, named as recorded (`Vec.$ne`): the default's body
+    // with `Self` as `T`, or for an imported interface's, a call of the copy compiled once in the interface's module.
+    // A generic type's carries its parameters, as its declared static methods do.
+    static func lowerInheritedStaticDefaults(_ s: inout Sema, _ typeName: String, selfType: Type,
+                                             generics: [NOIRGenericParam] = []) {
+        if ExternalName.isEncoded(typeName) { return }
+        for (req, symbol) in s.inheritedStaticDefaults[typeName] ?? [] {
+            guard let body = req.defaultBody else { continue }
+            let params = req.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type, selfAs: selfType), span: $0.span) }
+            let ret = s.resolve(req.returnType, selfAs: selfType)
+            let irBody: [NOIRStmt]
+            if let owner = staticDefaultOwner(s, typeName, req.name), let origin = s.interfaces[owner]?.origin {
+                let callee = NOIRExpr(type: .void, span: req.span,
+                                      kind: .varRef(ExternalName.encode(origin: origin, name: defaultFunctionName(owner, req.name))))
+                let args = params.map { NOIRArg(label: nil, value: NOIRExpr(type: $0.type, span: $0.span, kind: .varRef($0.name))) }
+                let call = NOIRExpr(type: ret, span: req.span, kind: .call(callee: callee, args: args, typeArgs: [selfType]))
+                irBody = [NOIRStmt(kind: ret == .void ? .exprStmt(call) : .ret(call), span: req.span)]
+            } else {
+                irBody = NOIRGen.withMethodScope(&s, selfType: nil, fields: [], params: params, returnType: ret, body)
+            }
+            s.pendingStaticFuncs.append(.funcDecl(NOIRFunc(name: symbol, generics: generics, params: params, returnType: ret,
+                                                         body: irBody, isMutating: false,
+                                                         visibility: generics.isEmpty ? .internal : .public, span: req.span)))
+        }
+    }
+
     // MARK: - Conformance checking (M5 A1.3)
 
     // Verify each declared conformance: every requirement of the interface is satisfied
@@ -237,7 +307,9 @@ enum InterfaceModel {
             }
             switch decl {
             case .structDecl(let d):
-                checkConformance(&s, d.name, .struct_, d.conformances, methods: d.methods, fields: d.fields, properties: d.properties)
+                // A scalar's declaration conforms for the scalar, its `Self`.
+                checkConformance(&s, d.name, .struct_, d.conformances, methods: d.methods, fields: d.fields, properties: d.properties,
+                                 selfAs: s.scalarDecls[d.name])
             case .enumDecl(let d):
                 checkConformance(&s, d.name, .enum_, d.conformances, methods: d.methods, fields: [], properties: d.properties)
             case .classDecl(let d):
@@ -254,9 +326,9 @@ enum InterfaceModel {
     // (`typeConforms`): its witness tables are per instantiation, built in the backend from the specialized methods.
     static func checkConformance(_ s: inout Sema, _ typeName: String, _ kind: NamedKind, _ conformances: [Conformance],
                                  methods: [FuncDecl], fields: [VarField], properties: [ComputedProperty],
-                                 generics: [GenericParam] = []) {
-        let selfType: Type = generics.isEmpty ? .named(typeName, kind)
-                                              : .generic(base: typeName, args: generics.map { .typeParam($0.name) })
+                                 generics: [GenericParam] = [], selfAs: Type? = nil) {
+        let selfType: Type = selfAs ?? (generics.isEmpty ? .named(typeName, kind)
+                                                         : .generic(base: typeName, args: generics.map { .typeParam($0.name) }))
         let savedScope = s.genericScope
         s.genericScope.formUnion(generics.map(\.name))
         defer { s.genericScope = savedScope }
@@ -293,7 +365,8 @@ enum InterfaceModel {
             }
             // Check the full (aggregated) requirement set, so inherited requirements count.
             for req in s.aggregatedMethods(conf.name) {
-                checkMethodRequirement(&s, req, typeName: typeName, selfType: selfType, interface: conf, methods: methods)
+                checkMethodRequirement(&s, req, typeName: typeName, selfType: selfType, interface: conf, methods: methods,
+                                       generics: generics)
             }
             for req in s.aggregatedProperties(conf.name) {
                 checkPropertyRequirement(s, req, typeName: typeName, selfType: selfType, interface: conf, fields: fields, properties: properties)
@@ -358,11 +431,23 @@ enum InterfaceModel {
     // A method requirement is satisfied by a same-named method with matching parameter
     // types and return type, or (if none) by the interface's overridable default.
     static func checkMethodRequirement(_ s: inout Sema, _ req: InterfaceMethod, typeName: String, selfType: Type,
-                                       interface conf: Conformance, methods: [FuncDecl]) {
+                                       interface conf: Conformance, methods: [FuncDecl], generics: [GenericParam] = []) {
         // A `static fun` requirement is satisfied by a `static fun` of the type; an instance
-        // requirement by an instance method. The kinds never cross-satisfy.
-        let named = methods.filter { $0.name == req.name && $0.isStatic == req.isStatic }
-        if named.contains(where: { methodMatches(s, req, $0, selfAs: selfType) }) { return }
+        // requirement by an instance method. The kinds never cross-satisfy. An operator requirement (`$eq`) by an
+        // operator function of its operator, whose own function names the slot when it is not the type's first.
+        let symbols = OperatorFunction.symbols(typeName, methods)
+        var named: [FuncDecl] = []
+        for (m, symbol) in zip(methods, symbols)
+            where m.isStatic == req.isStatic && (m.name == req.name || OperatorFunction.fills(m, requirement: req.name)) {
+            named.append(m)
+            guard methodMatches(s, req, m, selfAs: selfType) else { continue }
+            if let symbol, symbol != "\(typeName).\(req.name)" { s.staticWitnesses["\(typeName).\(req.name)"] = symbol }
+            return
+        }
+        if req.defaultBody != nil && req.isStatic {
+            inheritStaticDefault(&s, req, typeName: typeName, selfType: selfType, symbols: symbols, generics: generics)
+            return
+        }
         if req.defaultBody != nil && !req.isStatic {
             // Satisfied by the interface's overridable default — this conformer inherits
             // it, so it is synthesized once as a method of the type (M5 A1.4); a generic type's on its template,
@@ -377,6 +462,33 @@ enum InterfaceModel {
             s.diags.error("type '\(typeName)' does not conform to '\(conf.name)': missing \(kindWord) '\(req.name)'", at: conf.span)
         } else {
             s.diags.error("type '\(typeName)' does not conform to '\(conf.name)': \(kindWord) '\(req.name)' has the wrong signature", at: conf.span)
+        }
+    }
+
+    // `T` inherits the static default `req`: a free function, named `T.req` unless one of `T`'s operator functions has
+    // that name, then the next free `T.req$n`. An operator one also joins `T`'s operator functions, so `a != b` on a
+    // `T` calls it; an imported type's is defined where the type is, and a call links to it.
+    static func inheritStaticDefault(_ s: inout Sema, _ req: InterfaceMethod, typeName: String, selfType: Type,
+                                     symbols: [String?], generics: [GenericParam]) {
+        if (s.inheritedStaticDefaults[typeName] ?? []).contains(where: { $0.req.name == req.name }) { return }
+        let taken = Set(symbols.compactMap { $0 } + (s.operatorFuncs[typeName] ?? []).map(\.symbol))
+        let base = "\(typeName).\(req.name)"
+        var symbol = base, n = 1
+        while taken.contains(symbol) { symbol = base + "$\(n)"; n += 1 }
+        if symbol != base { s.staticWitnesses[base] = symbol }
+        s.inheritedStaticDefaults[typeName, default: []].append((req: req, symbol: symbol))
+        let params = req.params.map { s.resolve($0.type, selfAs: selfType) }
+        let ret = s.resolve(req.returnType, selfAs: selfType)
+        if let op = OperatorFunction.spelling(ofWord: req.name) {
+            s.operatorFuncs[typeName, default: []].append(Sema.OperatorFunc(op: op, params: params, ret: ret, symbol: symbol))
+        }
+        guard ExternalName.isEncoded(typeName) else { return }
+        s.funcs[symbol] = Sema.FnSig(params: params, ret: ret, generics: generics, visibility: .public, declFile: req.span.file,
+                                     isExternal: true)
+        s.externalFuncNames.insert(symbol)
+        if !generics.isEmpty {
+            s.externalGenericSigs[symbol] = ExternalGenericSig(
+                generics: generics.map(\.name), bounds: generics.map { $0.bounds.map(\.name) }, params: params, ret: ret)
         }
     }
 

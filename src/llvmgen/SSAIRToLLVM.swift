@@ -73,6 +73,12 @@ final class SSAIRToLLVM {
     var curPWTParams: [String: LLVMValueRef] = [:]
     var curSretParam: LLVMValueRef?
     var curReturnType: Type?   // an erased function's return type (mentions a type parameter); sizes the `ret` move
+    // A mutating value method's owner parameter (the object holding `self`, `c-types.md` §3.6): a store through it
+    // takes the barrier only when the object is in the heap, since it may be a stack slot or a global.
+    var curSelfOwnerId: Int? = nil
+    // This module's compiled-once mutating value methods, by callable key: each takes its receiver as an object and
+    // an offset, and a call passes the receiver's address and object for them.
+    var erasedSelfPairs: Set<String> = []
 
     // Producer-internal typed GC roots (task 100.4.3.6). When an erased body *constructs* a composed
     // value with a `T` field (`makeStruct`/`makeEnum` → `erased.box`/`erased.enum`), that `T` lives in an
@@ -546,6 +552,8 @@ final class SSAIRToLLVM {
 
     init(ctx: LLVMContextRef, mod: LLVMModuleRef) {
         self.e = LLVMGen(ctx: ctx, mod: mod)
+        e.markWitnessBody = { [unowned self] addr, t in self.markBuffersAt(addr, t, self.e.zeroSpan) }
+        e.markValueBody = { [unowned self] v, t in self.markBuffers(v, t, self.e.zeroSpan) }
     }
 
     // MARK: - Convenience accessors over the shared emitter
@@ -751,6 +759,11 @@ final class SSAIRToLLVM {
     func lower(_ module: SSAModule, from noirModule: NOIRModule) {
         // Type + witness registries — mirror `NOIRToLLVM.lower`.
         for i in noirModule.interfaces { e.interfaceDefs[i.name] = i }
+        e.staticWitnesses = noirModule.staticWitnesses
+        e.scalarConformers = noirModule.scalarConformers
+        for scalar in [Type.int, .uint8, .uint64, .double, .bool] {
+            if let decl = noirModule.scalarConformers[scalar.specializationKey] { e.scalarTypes[decl] = scalar }
+        }
         e.opaqueUnderlyings = noirModule.opaqueUnderlyings
         e.monoTypeArgs = noirModule.monoTypeArgs
         e.dictionaries = noirModule.dictionaries
@@ -870,7 +883,7 @@ final class SSAIRToLLVM {
             let inserted = LLVMGetFirstInstruction(scratch) != nil
             LLVMDeleteBasicBlock(scratch)
             guard let c = value, !inserted, LLVMIsConstant(c) != 0, LLVMIsPoison(c) == 0, LLVMIsUndef(c) == 0 else {
-                e.fail("global '\(g.name)': its initializer does not fold to a constant (a division by zero or an out-of-range shift?)", g.span)
+                e.fail("global '\(g.name)': its initializer does not fold to a constant (an overflow or a division by zero?)", g.span)
                 continue
             }
             let gv = LLVMAddGlobal(e.mod, gty, symbol)!
@@ -1114,12 +1127,15 @@ final class SSAIRToLLVM {
         if let selfType = selfType {
             guard let st = e.selfLLVMType(selfType) else { return }
             let isReference = e.classMap[selfType] != nil || e.actorMap[selfType] != nil
-            if byPointer {
-                paramTys.append(isReference ? e.p1 : LLVMPointerType(st, 0)!)
+            if byPointer && !isReference {
+                // A mutating value receiver: the object holding it and its offset (`mutatingSelfArguments`), the
+                // SSA function's `self` and owner parameters.
+                paramTys += [e.p1, e.i64]
+                rest = Array(f.params.dropFirst(2))
             } else {
-                paramTys.append(st)
+                paramTys.append(byPointer ? e.p1 : st)
+                rest = Array(f.params.dropFirst())
             }
-            rest = Array(f.params.dropFirst())
         }
         for p in rest {
             guard let t = ty(p.type, f.span) else { return }
@@ -1156,13 +1172,16 @@ final class SSAIRToLLVM {
     // only free generic functions are emitted erased today.
     private func declareErasedFunction(_ f: SSAFunction, key: String, symbol: String) {
         let returnsTP = heldByBuffer(f.returnType)
+        let pair = takesErasedSelfPair(f)
         var paramTys: [LLVMTypeRef] = []
         paramTys.append(e.i8ptr)                                // (1) the dictionary
         if returnsTP { paramTys.append(e.i8ptr) }               // (2) result buffer (sret)
-        for p in f.params {                                     // value parameters (a `T` value is a ptr)
+        if pair { paramTys += [e.p1, e.i64] }                   // a mutating value receiver's object and offset
+        for p in f.params.dropFirst(pair ? 2 : 0) {             // value parameters (a `T` value is a ptr)
             guard let t = ty(p.type, f.span) else { return }
             paramTys.append(t)
         }
+        if pair { erasedSelfPairs.insert(key) }
         let retTy: LLVMTypeRef
         if returnsTP {
             retTy = e.voidTy
@@ -1172,8 +1191,11 @@ final class SSAIRToLLVM {
         }
         let (fn, fnTy) = e.emitFunction(symbol, ret: retTy, params: paramTys,
                                         debug: (f.name, f.span.begin.line, f.span.debugFile))
+        // The signature a caller marshals by, as a consumer spells an imported one: `self`, then the value parameters,
+        // the owner folded into the receiver (`erasedSelfPairs`).
+        let sigParams = pair ? [f.params[0].type] + f.params.dropFirst(2).map(\.type) : f.params.map(\.type)
         erasedSigs[key] = ExternalGenericSig(generics: f.generics.map(\.name), bounds: f.generics.map { $0.bounds.sorted() },
-                                             params: f.params.map(\.type), ret: f.returnType)
+                                             params: sigParams, ret: f.returnType)
         // Weak-ODR so duplicate definitions fold at link: a prelude function (compiled into every object,
         // task 100.3.7) or a cross-module generic specialized under its producer-keyed name in more than
         // one consumer (task 100.5.5 — the name is identical across consumers, so the copies coalesce).
@@ -1207,7 +1229,7 @@ final class SSAIRToLLVM {
         curChecksStack = checksStack(f)
         values = [:]; blockMap = [:]; blocksById = [:]; selectOptions = [:]; selectSlots = [:]; pendingIncomings.removeAll(keepingCapacity: true)
         shapedHome = [:]; shapedLive = nil; shapedSlots = [:]; slotRoot = RecordedSlots(); shapedSlotLive = nil
-        curVWTParams = [:]; curPWTParams = [:]; curSretParam = nil; curReturnType = nil
+        curVWTParams = [:]; curPWTParams = [:]; curSretParam = nil; curReturnType = nil; curSelfOwnerId = nil
         curDictionary = nil; curDictionaryWords = []; curSizes = [:]; curAligns = [:]
         curProducerSave = nil; curBackEdges = [:]; headerSaveSlot = [:]; curBlockId = -1
         curFnName = f.name
@@ -1252,7 +1274,9 @@ final class SSAIRToLLVM {
             LLVMPositionBuilderAtEnd(b, blockMap[blk.id])
             for p in blk.params {
                 guard let pty = ty(p.type, f.span) else { return }
-                values[p.id] = LLVMBuildPhi(b, pty, "arg")
+                let phi = LLVMBuildPhi(b, pty, "arg")!
+                if case .array = p.type { e.markBaseValue(phi) }   // an array is always its buffer's start
+                values[p.id] = phi
             }
         }
 
@@ -1261,9 +1285,15 @@ final class SSAIRToLLVM {
         if let entry = f.blocks.first {
             LLVMPositionBuilderAtEnd(b, blockMap[entry.id])
             let (_, selfType, byPointer, _) = keyAndSelf(f)
-            if let st = selfType, byPointer, e.classMap[st] == nil, e.actorMap[st] == nil,
-               let p = f.params.first, let v = values[p.id] {
-                values[p.id] = e.markFrameAddress(v)
+            let selfPair = f.generics.isEmpty ? f.closureOf == nil : takesErasedSelfPair(f)
+            if let st = selfType, byPointer, e.classMap[st] == nil, e.actorMap[st] == nil, selfPair {
+                // A mutating value receiver arrives as its object and offset, past a compiled-once body's leading
+                // parameters; `self` is rebuilt from them, and the owner parameter is the object.
+                let leading = f.generics.isEmpty ? 0 : 1 + (heldByBuffer(f.returnType) ? 1 : 0)
+                let object = LLVMGetParam(c.fn, UInt32(leading))!
+                values[f.params[0].id] = e.mutatingSelf(object: object, offset: LLVMGetParam(c.fn, UInt32(leading + 1))!)
+                values[f.params[1].id] = object
+                curSelfOwnerId = f.params[1].id
             }
             // A fiber routine's environment arrives as the raw pointer the runtime held (its parameter is
             // addrspace(0), below). It becomes a managed pointer here, first in the entry, so the entry's stack
@@ -1282,7 +1312,9 @@ final class SSAIRToLLVM {
                     values[p.id] = LLVMBuildLoad2(b, pt, addr, "arg")
                 }
             } else if !f.generics.isEmpty {
-                for p in f.params where mentionsTypeParam(p.type) {
+                // A mutating receiver rebuilt from its object (above) is no frame address.
+                let pairSelf = curSelfOwnerId != nil ? f.params[0].id : nil
+                for p in f.params where mentionsTypeParam(p.type) && p.id != pairSelf {
                     if let v = values[p.id], LLVMTypeOf(v) == e.i8ptr { values[p.id] = e.markFrameAddress(v) }
                 }
             }
@@ -1542,18 +1574,28 @@ final class SSAIRToLLVM {
     }
 
     // Register the managed components of a composed buffer as typed GC roots (task 100.4.3.6). `baseOff` is
-    // the component's byte offset within `buf`. A bare type parameter pushes one shadow node pairing its slot
-    // with the runtime VWT passed for that parameter; a nested composed struct recurses into its fields. An
-    // enum's active case is a runtime property, so each case's components are pushed with `when`, the condition
-    // that the case is active: while false they pair with a POD witness, which the walk expands to nothing.
-    // The tag is read here, so the buffer must not change case while registered. A construction in a loop is
-    // cleared each iteration by the back-edge unwind. No-op when the prologue took no save.
+    // the component's byte offset within `buf`. Each component (`forEachErasedComponent`) pushes one shadow node
+    // pairing its slot with its VWT. The tag is read here, so the buffer must not change case while registered. A
+    // construction in a loop is cleared each iteration by the back-edge unwind. No-op when the prologue took no save.
     private func registerErasedComponents(_ buf: LLVMValueRef, _ t: Type, _ baseOff: LLVMValueRef, _ span: Span,
                                           when: LLVMValueRef? = nil) {
         guard curProducerSave != nil else { return }
-        func push(_ vwt: LLVMValueRef) {
-            let chosen = when.map { LLVMBuildSelect(b, $0, vwt, e.valueWitness(.int), "root.vwt")! } ?? vwt
-            producerShadowPush(e.gepByte(buf, baseOff), chosen)
+        forEachErasedComponent(buf, t, baseOff, span, when: when) { addr, _, vwt, when in
+            producerShadowPush(addr, when.map { LLVMBuildSelect(b, $0, vwt, e.valueWitness(.int), "root.vwt")! } ?? vwt)
+        }
+    }
+
+    // The managed components of a buffer-held value of type `t` at `buf + baseOff`, each as its address, its type
+    // and a VWT describing it. A bare type parameter is one component with the runtime VWT passed for that
+    // parameter; a nested composed struct recurses into its fields. An enum's active case is a runtime property, so
+    // each case's components come with `when`, the condition that the case is active.
+    private func forEachErasedComponent(_ buf: LLVMValueRef, _ t: Type, _ baseOff: LLVMValueRef, _ span: Span,
+                                        when: LLVMValueRef? = nil,
+                                        _ visit: (_ addr: LLVMValueRef, _ type: Type, _ vwt: LLVMValueRef,
+                                                  _ when: LLVMValueRef?) -> Void) {
+        func push(_ vwt: LLVMValueRef) { visit(e.gepByte(buf, baseOff), t, vwt, when) }
+        func recurse(_ ft: Type, _ off: LLVMValueRef, _ cond: LLVMValueRef?) {
+            forEachErasedComponent(buf, ft, LLVMBuildAdd(b, baseOff, off, "coff")!, span, when: cond, visit)
         }
         switch t {
         case .typeParam(let name):
@@ -1565,15 +1607,15 @@ final class SSAIRToLLVM {
                 return
             }
             if let en = e.enumMap[base], payloadCaseCount(en) <= 1 {
-                // One payload case: its components are registered whatever the case. A payload-free case holds
-                // the zeroed payload with an extra inhabitant written in, which holds no object.
+                // One payload case: its components count whatever the case. A payload-free case holds the zeroed
+                // payload with an extra inhabitant written in, which holds no object.
                 let subst = Dictionary(uniqueKeysWithValues: zip(en.generics.map(\.name), args))
                 for (c, kase) in en.cases.enumerated() {
                     for (i, f) in kase.fields.enumerated() {
                         let ft = substType(f.type, subst)
                         guard holdsManaged(ft),
                               let foff = erasedEnumPayloadOffset(base, args, c, i, span) else { continue }
-                        registerErasedComponents(buf, ft, LLVMBuildAdd(b, baseOff, foff, "coff")!, span, when: when)
+                        recurse(ft, foff, when)
                     }
                 }
                 return
@@ -1588,7 +1630,7 @@ final class SSAIRToLLVM {
                         let ft = substType(f.type, subst)
                         guard holdsManaged(ft),
                               let foff = erasedEnumPayloadOffset(base, args, c, i, span) else { continue }
-                        registerErasedComponents(buf, ft, LLVMBuildAdd(b, baseOff, foff, "coff")!, span, when: active)
+                        recurse(ft, foff, active)
                     }
                 }
                 return
@@ -1598,7 +1640,7 @@ final class SSAIRToLLVM {
             for (i, f) in s.fields.enumerated() {
                 let ft = substType(f.type, subst)
                 guard holdsManaged(ft), let foff = erasedFieldOffset(t, i, span) else { continue }
-                registerErasedComponents(buf, ft, LLVMBuildAdd(b, baseOff, foff, "coff")!, span, when: when)
+                recurse(ft, foff, when)
             }
         case .array, .function:                   // a reference: one managed word
             push(e.valueWitness(.array(.int)))
@@ -1606,6 +1648,83 @@ final class SSAIRToLLVM {
             // A field of a concrete type holding managed words (a `String`, a class reference): its own witness.
             if !e.shapes.shape(t).isEmpty { push(e.valueWitness(t)) }
         }
+    }
+
+    // A value of type `t` gained a second holder: set the shared bit on every array buffer it holds. An array is
+    // marked inline, a struct field by field and an enum by its active case's payload. A buffer-held erased value
+    // goes component by component: a type parameter's through its VWT's mark witness (`markWitness`), the rest
+    // statically, each under its enum case's condition.
+    func markBuffers(_ value: LLVMValueRef, _ t: Type, _ span: Span) {
+        if heldByBuffer(t) {
+            forEachErasedComponent(value, t, const64(0), span) { addr, ct, vwt, when in
+                guardedBy(when) {
+                    if case .typeParam = ct { callMarkWitness(vwt, addr) } else { markBuffersAt(addr, ct, span) }
+                }
+            }
+            return
+        }
+        switch t {
+        case .array:
+            EgressArrays.markShared(self, value)
+        case .named(let n, .struct_) where !e.isShapedWrapper(t):
+            guard let s = e.structMap[n] else { return }
+            for (i, f) in s.fields.enumerated() where e.holdsArrays(f.type) {
+                let raw = LLVMBuildExtractValue(b, value, UInt32(e.llvmFieldIndex(n, i)), "cow.fld")!
+                markBuffers(e.fromFieldStorage(raw, f.type), f.type, span)
+            }
+        case .named(let n, .enum_):
+            guard let en = e.enumMap[n], e.holdsArrays(t), let tag = enumTag(value, t, span) else { return }
+            for (c, kase) in en.cases.enumerated() where kase.fields.contains(where: { e.holdsArrays($0.type) }) {
+                guardedBy(LLVMBuildICmp(b, LLVMIntEQ, tag, LLVMConstInt(e.i64, UInt64(c), 0), "cow.case")!) {
+                    for (i, f) in kase.fields.enumerated() where e.holdsArrays(f.type) {
+                        if let v = extractPayload(value, t, c, i, f.type, span) { markBuffers(v, f.type, span) }
+                    }
+                }
+            }
+        case .opaque:
+            markBuffers(value, e.concreteUnderlying(t), span)
+        default:
+            break
+        }
+    }
+
+    // `markBuffers` for a concrete value of type `t` stored at `addr`.
+    func markBuffersAt(_ addr: LLVMValueRef, _ t: Type, _ span: Span) {
+        guard e.holdsArrays(t), let lt = ty(t, span) else { return }
+        markBuffers(LLVMBuildLoad2(b, lt, addr, "cow.value")!, t, span)
+    }
+
+    // Call the mark witness of the VWT `vwt` on the value at `addr`, when it has one (`markWitness`). The call is
+    // gc-leaf, since the witness only sets header bits, so the raw address holds.
+    private func callMarkWitness(_ vwt: LLVMValueRef, _ addr: LLVMValueRef) {
+        guard let fn = e.currentFn else { return }
+        let slot = e.gepByte(vwt, LLVMConstInt(e.i64, UInt64(LLVMGen.vwtCopyOffset), 0))
+        let witness = LLVMBuildLoad2(b, e.i8ptr, slot, "vwt.mark")!
+        e.markInvariantLoad(witness)
+        let callBB = LLVMAppendBasicBlockInContext(ctx, fn, "cow.witness")!
+        let doneBB = LLVMAppendBasicBlockInContext(ctx, fn, "cow.witnessed")!
+        LLVMBuildCondBr(b, LLVMBuildIsNull(b, witness, "vwt.nomark")!, doneBB, callBB)
+        LLVMPositionBuilderAtEnd(b, callBB)
+        let raw = LLVMGetPointerAddressSpace(LLVMTypeOf(addr)) == 1 ? e.toUnmanaged(addr) : addr
+        let call = e.buildCall(witness, e.fnType(e.voidTy, [e.i8ptr]), [raw])!
+        e.markCallGCLeaf(call)
+        let kind = LLVMGen.markWitnessCallKind
+        LLVMSetMetadata(call, LLVMGetMDKindIDInContext(ctx, kind, UInt32(kind.utf8.count)),
+                        LLVMMetadataAsValue(ctx, LLVMMDNodeInContext2(ctx, nil, 0)))
+        LLVMBuildBr(b, doneBB)
+        LLVMPositionBuilderAtEnd(b, doneBB)
+    }
+
+    // Emit `body` to run only where `cond` holds (always, with no condition).
+    func guardedBy(_ cond: LLVMValueRef?, _ body: () -> Void) {
+        guard let cond, let fn = e.currentFn else { body(); return }
+        let thenBB = LLVMAppendBasicBlockInContext(ctx, fn, "cow.when")!
+        let doneBB = LLVMAppendBasicBlockInContext(ctx, fn, "cow.whendone")!
+        LLVMBuildCondBr(b, cond, thenBB, doneBB)
+        LLVMPositionBuilderAtEnd(b, thenBB)
+        body()
+        LLVMBuildBr(b, doneBB)
+        LLVMPositionBuilderAtEnd(b, doneBB)
     }
 
     // Whether a component of a buffer may hold a managed word: one whose type mentions a type parameter, or a concrete
@@ -1657,6 +1776,8 @@ final class SSAIRToLLVM {
                         let (remember, rty) = e.nomuRememberBarrier()
                         _ = e.buildCall(remember, rty, [target])
                     }
+                } else if object.id == curSelfOwnerId {
+                    e.storeFieldMaybeOutsideHeap(val(object), val(addr), val(sv), type: sv.type)
                 } else {
                     e.storeField(val(object), val(addr), val(sv), type: sv.type)
                 }
@@ -1751,7 +1872,18 @@ final class SSAIRToLLVM {
         case .elementAddr(let base, let index):
             define(inst, EgressArrays.elementAddr(self, base, index, inst.result!.type, span))
         case .arrayLen(let arr):
-            define(inst, LLVMBuildLoad2(b, e.i64, e.gepByte(val(arr), LLVMConstInt(e.i64, 8, 0)), "arr.len"))
+            define(inst, EgressArrays.count(self, val(arr)))
+        case .copyValue(let v, let isMove):
+            if !isMove { markBuffers(val(v), v.type, span) }
+            define(inst, val(v))
+        case .lend(let buf):
+            define(inst, EgressArrays.lend(self, val(buf)))
+        case .unlend(let buf, let token):
+            EgressArrays.unlend(self, val(buf), val(token))
+        case .exclusive(let buf):
+            EgressArrays.beginExclusive(self, val(buf))
+        case .endExclusive(let buf, let current):
+            EgressArrays.endExclusive(self, val(buf), current: current.map { val($0) })
         case .boundscheck(let index, let length):
             EgressArrays.emitBoundscheck(self, val(index), val(length))
 
@@ -1940,25 +2072,21 @@ final class SSAIRToLLVM {
                 default:   pred = LLVMRealOGE
                 }
                 return LLVMBuildFCmp(b, pred, lv, rv, "fcmp")
-            case .bitAnd, .bitOr, .bitXor, .shl, .shr:
-                e.fail("7.2.3: bitwise/shift operators are not valid on Double", span); return lv
+            case .bitAnd, .bitOr, .bitXor, .shl, .shr, .maskShl, .maskShr, .wrapAdd, .wrapSub, .wrapMul:
+                e.fail("7.2.3: bitwise, shift and wrapping operators are not valid on Double", span); return lv
             case .and, .or:
                 e.fail("logical '&&'/'||' are lowered to branches in SSAIRgen; none should reach the egress", span); return lv
             }
         }
-        // Integer path: signed for Int, unsigned for UInt8/UInt64 — differing on div/rem, `>>`, and compares.
+        // Integer path: signed for Int, unsigned for UInt8/UInt64 — differing on overflow, div/rem, `>>`, and
+        // compares. What traps and what wraps is `EgressArithmetic`'s.
         let unsigned = (l.type == .uint8 || l.type == .uint64)
         switch op {
-        case .add: return LLVMBuildAdd(b, lv, rv, "add")
-        case .sub: return LLVMBuildSub(b, lv, rv, "sub")
-        case .mul: return LLVMBuildMul(b, lv, rv, "mul")
-        case .div: return unsigned ? LLVMBuildUDiv(b, lv, rv, "div") : LLVMBuildSDiv(b, lv, rv, "div")
-        case .mod: return unsigned ? LLVMBuildURem(b, lv, rv, "rem") : LLVMBuildSRem(b, lv, rv, "rem")
+        case .add, .sub, .mul, .div, .mod, .wrapAdd, .wrapSub, .wrapMul, .shl, .shr, .maskShl, .maskShr:
+            return EgressArithmetic.lower(self, op, lv, rv, unsigned: unsigned) ?? lv
         case .bitAnd: return LLVMBuildAnd(b, lv, rv, "and")
         case .bitOr:  return LLVMBuildOr(b, lv, rv, "or")
         case .bitXor: return LLVMBuildXor(b, lv, rv, "xor")
-        case .shl:    return LLVMBuildShl(b, lv, rv, "shl")
-        case .shr:    return unsigned ? LLVMBuildLShr(b, lv, rv, "shr") : LLVMBuildAShr(b, lv, rv, "shr")
         case .eq, .neq, .lt, .gt, .lte, .gte:
             let pred: LLVMIntPredicate
             switch op {
@@ -2169,20 +2297,22 @@ final class SSAIRToLLVM {
     // A named enum value's case index, as an `i64`. Over the payload's extra inhabitants, the field that holds
     // them, shifted, is the k-th past its first unused value for the k-th payload-free case (declared order,
     // skipping the payload case), and anything else is the payload case.
-    private func enumTag(_ base: SSAValue, _ span: Span) -> LLVMValueRef? {
-        guard case .named(let name, _) = base.type, let et = e.enumType(name), let en = e.enumMap[name] else {
+    private func enumTag(_ base: SSAValue, _ span: Span) -> LLVMValueRef? { enumTag(val(base), base.type, span) }
+
+    private func enumTag(_ value: LLVMValueRef, _ type: Type, _ span: Span) -> LLVMValueRef? {
+        guard case .named(let name, _) = type, let et = e.enumType(name), let en = e.enumMap[name] else {
             e.fail("7.2.3: enumTag on non-enum", span); return nil
         }
         switch e.shapes.enumLayout(name) {
         case .tagOnly:
-            return LLVMBuildZExt(b, LLVMBuildExtractValue(b, val(base), 0, "tag")!, e.i64, "tag64")
+            return LLVMBuildZExt(b, LLVMBuildExtractValue(b, value, 0, "tag")!, e.i64, "tag64")
         case .tagged(_, let w):
-            let raw = LLVMBuildExtractValue(b, val(base), LLVMCountStructElementTypes(et) - 1, "tag")!
+            let raw = LLVMBuildExtractValue(b, value, LLVMCountStructElementTypes(et) - 1, "tag")!
             return w < 8 ? LLVMBuildZExt(b, raw, e.i64, "tag64") : raw
         case .spareBits(let payloads, let tagOffset):
             // The address's low bits and whether it is below the first page are the same before and after the
             // collector moves the object, so the integer may be taken from any copy of the pointer.
-            let ref = LLVMBuildExtractValue(b, val(base), UInt32(tagOffset / 8), "sb")!
+            let ref = LLVMBuildExtractValue(b, value, UInt32(tagOffset / 8), "sb")!
             let word = LLVMBuildPtrToInt(b, ref, e.i64, "sb.word")!
             return spareBitCase(word, allPayloads: payloads.count == en.cases.count)
         case .overExtraInhabitants(let p):
@@ -2190,7 +2320,7 @@ final class SSAIRToLLVM {
                 return LLVMConstInt(e.i64, UInt64(p), 0)
             }
             let slot = e.entryAlloca(et, "enum")
-            LLVMBuildStore(b, val(base), slot)
+            LLVMBuildStore(b, value, slot)
             let it = e.intType(bytes: x.width)
             var v = LLVMBuildLoad2(b, it, e.gepByte(slot, LLVMConstInt(e.i64, UInt64(x.offset), 0)), "xi")!
             if x.width < 8 { v = LLVMBuildZExt(b, v, e.i64, "xi64")! }
@@ -2208,11 +2338,16 @@ final class SSAIRToLLVM {
     // Read a payload field of an enum *value*: spill it, GEP the case struct over the payload region.
     private func extractPayload(_ base: SSAValue, _ caseIndex: Int, _ fieldIndex: Int,
                                 _ fieldType: Type, _ span: Span) -> LLVMValueRef? {
+        extractPayload(val(base), base.type, caseIndex, fieldIndex, fieldType, span)
+    }
+
+    private func extractPayload(_ value: LLVMValueRef, _ type: Type, _ caseIndex: Int, _ fieldIndex: Int,
+                                _ fieldType: Type, _ span: Span) -> LLVMValueRef? {
         // A residual composed generic enum (`Opt<T>`) held by buffer: the payload field is at its
         // derived offset past the tag; a `T` field yields a buffer pointer, a concrete field a load.
-        if case .generic(let genBase, let args) = base.type {
+        if case .generic(let genBase, let args) = type {
             guard let off = erasedEnumPayloadOffset(genBase, args, caseIndex, fieldIndex, span) else { return nil }
-            let ptr = e.gepByte(val(base), off)
+            let ptr = e.gepByte(value, off)
             if heldByBuffer(fieldType) { return ptr }
             guard let fty = ty(fieldType, span) else { return nil }
             let v = LLVMBuildLoad2(b, fty, ptr, "pl")!
@@ -2222,24 +2357,24 @@ final class SSAIRToLLVM {
             }
             return v
         }
-        guard case .named(let name, _) = base.type, let et = e.enumType(name),
+        guard case .named(let name, _) = type, let et = e.enumType(name),
               let en = e.enumMap[name], let cst = e.caseStructType(name, en.cases[caseIndex]),
               let fty = ty(fieldType, span) else { e.fail("7.2.3: extractPayload on non-enum", span); return nil }
         switch e.shapes.enumLayout(name) {
         case .overExtraInhabitants:
             // The payload case's fields are the enum's elements.
-            let raw = LLVMBuildExtractValue(b, val(base), UInt32(fieldIndex), "pl")!
+            let raw = LLVMBuildExtractValue(b, value, UInt32(fieldIndex), "pl")!
             return e.fromFieldStorage(raw, fieldType)
         case .spareBits(_, let tagOffset):
             // The reference carrying the case is untagged; the case's other fields read as they lie.
             if e.shapes.enumCaseLayout(name, caseIndex).offsets[fieldIndex] == tagOffset {
-                return spareBitUntag(LLVMBuildExtractValue(b, val(base), UInt32(tagOffset / 8), "sb")!)
+                return spareBitUntag(LLVMBuildExtractValue(b, value, UInt32(tagOffset / 8), "sb")!)
             }
         case .tagOnly, .tagged:
             break
         }
         let slot = e.entryAlloca(et, "enum")
-        LLVMBuildStore(b, val(base), slot)
+        LLVMBuildStore(b, value, slot)
         return LLVMBuildLoad2(b, fty, e.structGEP(cst, slot, fieldIndex), "pl")
     }
 
@@ -2889,9 +3024,10 @@ final class SSAIRToLLVM {
         case "__string_bytepointer_rawptr": return strPtr(val(args[0]))      // StringBase tag-aware byte address
         case "sleep":    return EgressBuiltins.emitSleep(self, args, span)
         case "readLine": return EgressBuiltins.emitReadLine(self)
-        case "__array_count_int": return LLVMBuildLoad2(b, e.i64, e.gepByte(val(args[0]), LLVMConstInt(e.i64, 8, 0)), "arr.count")
+        case "__array_count_int": return EgressArrays.count(self, val(args[0]))
         case "__arraySet":    return EgressArrays.emitArraySet(self, args, span)
         case "__arrayAppend": return EgressArrays.emitArrayAppend(self, args, span)
+        case "__arrayUnique": return EgressArrays.emitArrayUnique(self, args, span)
         // Unsafe raw memory (task 125). RawPtr / Ptr<T> are addrspace(0) i8ptr words; load/store/advance
         // are plain addrspace(0) memory ops (no barrier, never a GC root); alloc is `__nomu_raw_alloc` and free
         // is libc's `free`.
@@ -3398,16 +3534,17 @@ final class SSAIRToLLVM {
             // to the same generic must still route here to marshal its args (not a raw by-value call).
             if let sig = e.externalGenericSigs[name] {
                 return emitErasedExternalCall(name, sig: sig, args: args, typeArgs: typeArgs,
-                                              resultType: resultType, span: span)
+                                              resultType: resultType, span: span, selfPair: importedSelfPair(name))
             }
             // A user free function or a method symbol — resolve the declared callable.
             let key = name.hasPrefix("m:") ? name : "f:\(name)"
             if let c = e.callables[key] {
                 if !curVWTParams.isEmpty, let sig = erasedSigs[key] {
                     return emitErasedExternalCall(name, sig: sig, args: args, typeArgs: typeArgs, resultType: resultType,
-                                                  span: span, declared: (c.fn, c.ty))
+                                                  span: span, declared: (c.fn, c.ty), selfPair: erasedSelfPairs.contains(key))
                 }
-                return e.buildCall(c.fn, c.ty, args.map { val($0) })
+                let isPair = c.selfByPointer && c.selfType.map { e.classMap[$0] == nil && e.actorMap[$0] == nil } ?? false
+                return e.buildCall(c.fn, c.ty, isPair ? selfPairArguments(args) : args.map { val($0) })
             }
             // A function imported from a dependency (task 100.4.2): declared here as an external symbol
             // (no body), resolved at link against the dependency's object. Signature comes from the call.
@@ -3443,25 +3580,31 @@ final class SSAIRToLLVM {
                    case let typePart = String(rest[rest.startIndex..<colon]),
                    ExternalName.isEncoded(typePart) {
                     let method = String(rest[rest.index(after: colon)...])
+                    // A mutating value method: ssairgen passed the receiver's address and its object.
+                    let erasedTypeKey = String(typePart.prefix { $0 != "<" })   // util@Box
+                    let isPair = e.classMap[typePart] == nil && e.actorMap[typePart] == nil
+                        && (e.externalMutatingMethods.contains("\(typePart).\(method)")
+                            || e.externalMutatingMethods.contains("\(erasedTypeKey).\(method)"))
                     // Erased generic method (task 100.4.3.5.3.3): `typePart` is a mono'd instantiation of
                     // an imported generic type whose method the producer compiled once erased. Route
                     // through the witness ABI with the receiver's type-arg VWTs to the erased symbol (no
                     // type-arg suffix), rather than the undefined monomorphized method symbol.
-                    if let typeArgs = e.monoTypeArgs[typePart] {
-                        let erasedTypeKey = String(typePart.prefix { $0 != "<" })   // util@Box
+                    // A method's own type arguments follow the type's.
+                    if let ownerArgs = e.monoTypeArgs[typePart] {
                         if let sig = e.externalGenericSigs["m:\(erasedTypeKey):\(method)"] {
                             let symbol = Mangle.method(erasedTypeKey, method, home: e.homeModule)
                             return emitErasedExternalCall("m:\(erasedTypeKey):\(method)", sig: sig, args: args,
-                                typeArgs: typeArgs, resultType: resultType, span: span, symbolOverride: symbol)
+                                typeArgs: ownerArgs + typeArgs, resultType: resultType, span: span, symbolOverride: symbol,
+                                selfPair: isPair)
                         }
                     }
                     guard let retTy = ty(resultType, span) else { return nil }
-                    let argVals = args.map { val($0) }
+                    let argVals = isPair ? selfPairArguments(args) : args.map { val($0) }
                     let paramTys = argVals.map { LLVMTypeOf($0)! }
                     let symbol = Mangle.method(typePart, method, home: e.homeModule)
                     let (fn, fnTy) = e.emitFunction(symbol, ret: retTy, params: paramTys)
                     // The receiver's ABI is recorded with the declaration, since a witness thunk may reuse it.
-                    let byPointer = paramTys.first.map { LLVMGetTypeKind($0) == LLVMPointerTypeKind } ?? false
+                    let byPointer = isPair || paramTys.first.map { LLVMGetTypeKind($0) == LLVMPointerTypeKind } ?? false
                     e.callables[key] = Callable(fn: fn, ty: fnTy,
                                                 ir: NOIRFunc(name: name, params: [], returnType: resultType,
                                                              body: [], isMutating: false, span: span),
@@ -3471,6 +3614,30 @@ final class SSAIRToLLVM {
             }
             e.fail("7.2.3: unknown call target '\(name)'", span); return nil
         }
+    }
+
+    // Whether the imported compiled-once method `name` (`m:<origin@Type>:method`) is a mutating struct or enum method,
+    // which takes its receiver as an object and an offset: its producer inferred it mutating (the carried set).
+    private func importedSelfPair(_ name: String) -> Bool {
+        guard name.hasPrefix("m:"), let colon = name.dropFirst(2).firstIndex(of: ":") else { return false }
+        let type = String(name[name.index(name.startIndex, offsetBy: 2)..<colon])
+        let method = String(name[name.index(after: colon)...])
+        return e.classMap[type] == nil && e.actorMap[type] == nil && e.externalMutatingMethods.contains("\(type).\(method)")
+    }
+
+    // Whether compiled-once `f` is a mutating struct or enum method, which takes its receiver as an object and an
+    // offset as a concrete one does.
+    private func takesErasedSelfPair(_ f: SSAFunction) -> Bool {
+        let (_, selfType, byPointer, _) = keyAndSelf(f)
+        guard let st = selfType, byPointer, f.closureOf == nil, f.params.count >= 2 else { return false }
+        let base = String(st.prefix { $0 != "<" })
+        return e.classMap[st] == nil && e.classMap[base] == nil && e.actorMap[st] == nil
+    }
+
+    // The LLVM arguments of a call to a mutating value method: ssairgen's receiver address and the object holding it
+    // (`args[0]`, `args[1]`) become the object and the offset (`mutatingSelfArguments`), then the rest.
+    private func selfPairArguments(_ args: [SSAValue]) -> [LLVMValueRef] {
+        e.mutatingSelfArguments(address: val(args[0]), object: val(args[1])) + args.dropFirst(2).map { val($0) }
     }
 
     // Call an imported generic function through the erased witness-passing ABI (task 100.4.3.4;
@@ -3550,12 +3717,16 @@ final class SSAIRToLLVM {
         return LLVMBuildLoad2(b, rt, buf, "adapter.res")
     }
 
-    private func emitErasedExternalCall(_ name: String, sig spelled: ExternalGenericSig, args: [SSAValue],
+    // With `selfPair`, the callee is a mutating value method: `args` holds the receiver's address and its object
+    // before the rest, and the call passes them as the object and the offset (`mutatingSelfArguments`).
+    private func emitErasedExternalCall(_ name: String, sig spelled: ExternalGenericSig, args allArgs: [SSAValue],
                                         typeArgs: [Type], resultType: Type, span: Span,
                                         symbolOverride: String? = nil,
-                                        declared own: (LLVMValueRef, LLVMTypeRef)? = nil) -> LLVMValueRef? {
+                                        declared own: (LLVMValueRef, LLVMTypeRef)? = nil,
+                                        selfPair: Bool = false) -> LLVMValueRef? {
         let sig = ExternalGenericSig(generics: spelled.generics, bounds: spelled.bounds,
                                      params: spelled.params.map(specializedInstance), ret: specializedInstance(spelled.ret))
+        let args = selfPair && allArgs.count >= 2 ? [allArgs[0]] + allArgs.dropFirst(2) : allArgs
         guard typeArgs.count == sig.generics.count, args.count == sig.params.count else {
             e.fail("100.4.3.4: erased call of '\(name)' has \(typeArgs.count) type arg(s) / \(args.count) value arg(s), signature wants \(sig.generics.count) / \(sig.params.count)", span)
             return nil
@@ -3567,10 +3738,11 @@ final class SSAIRToLLVM {
         // one indirect as a buffer pointer; a concrete one by value).
         var paramTys: [LLVMTypeRef] = [e.i8ptr]
         if returnsTP { paramTys.append(e.i8ptr) }
-        for p in sig.params {
+        for (i, p) in sig.params.enumerated() {
             // A generic **class** receiver is a managed `p1` reference, passed directly (task 100.4.3.9); a
             // value `.typeParam` / `.generic` buffer is an i8ptr; a concrete param is its own type.
-            if isReference(p) { paramTys.append(e.p1) }
+            if selfPair && i == 0 { paramTys += [e.p1, e.i64] }
+            else if isReference(p) { paramTys.append(e.p1) }
             else if mentionsTypeParam(p) { paramTys.append(e.i8ptr) }
             else { guard let t = ty(p, span) else { return nil }; paramTys.append(t) }
         }
@@ -3621,6 +3793,10 @@ final class SSAIRToLLVM {
         // allocations would strand or dangle them. Each pairs the buffer with its value-layout VWT.
         var shadowBufs: [(buf: LLVMValueRef, vwt: LLVMValueRef)] = []
         for (i, p) in sig.params.enumerated() {
+            if selfPair && i == 0 {
+                callArgs += e.mutatingSelfArguments(address: val(allArgs[0]), object: val(allArgs[1])) as [LLVMValueRef?]
+                continue
+            }
             let v = val(args[i])
             // A generic class receiver or a function value is already a managed `p1` pointer — pass it directly,
             // with no buffer spill. The statepoint GC tracks it as an ordinary pointer argument.
@@ -3717,10 +3893,13 @@ final class SSAIRToLLVM {
             let raw = LLVMBuildExtractValue(b, selfV, UInt32(e.llvmFieldIndex(type, pos)), "fld")!   // struct value receiver
             return e.fromFieldStorage(raw, info.fields[pos].type)
         }
-        // setter: `self` is a pointer (class, or a mutating struct receiver passed by address)
+        // setter: `self` is a pointer (class, or a mutating struct receiver passed by address, then its object); the
+        // new value is the last argument
         let slot = wrapper ? selfV : e.structGEP(info.ty, selfV, e.llvmFieldIndex(type, pos))
-        if info.kind == .classRef { e.storeField(selfV, slot, val(args[1])) }
-        else { LLVMBuildStore(b, val(args[1]), slot) }
+        guard let newValue = args.last.map({ val($0) }) else { return nil }
+        if info.kind == .classRef { e.storeField(selfV, slot, newValue) }
+        else if args.count == 3 { e.storeFieldMaybeOutsideHeap(val(args[1]), slot, newValue, type: info.fields[pos].type) }
+        else { LLVMBuildStore(b, newValue, slot) }
         return LLVMConstInt(e.i64, 0, 0)
     }
 

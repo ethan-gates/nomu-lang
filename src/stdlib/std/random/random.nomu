@@ -6,7 +6,7 @@ public struct SimpleRNG {
     // Generates the next pseudo-random Int
     fun next() -> Int {
         // Uses only standard multiplication, addition, and remainder operators
-        let t = 1103515245 * self.seed + 12345
+        let t = 1103515245 &* self.seed &+ 12345   // wraps, for a seed of any size
         self.seed = t % 2147483647
         return self.seed
     }

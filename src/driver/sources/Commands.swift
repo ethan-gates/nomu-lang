@@ -100,7 +100,8 @@ public func buildResolved(_ m: ResolvedModule, options: EmitOptions = EmitOption
 // build fails, which surfaces here as a non-zero exit. Returns the process exit code: the program's, or
 // 128 plus the signal that ended it, as a shell reports it. When the program writes a crash report or a fiber
 // dump (task 219, `runtime/fault.nomu`), also to the file `NOMU_CRASH_REPORT` names, it is printed again
-// symbolized (`CrashReport`).
+// symbolized (`CrashReport`); so is a copy report (`NOMU_COPY_REPORT=1`, `runtime/cow.nomu`), which goes only to the
+// file.
 public func runTarget(path: String, args: [String], options: EmitOptions = EmitOptions(),
                       selection: ConfigSelection = ConfigSelection()) -> Int32 {
     guard let binary = buildTarget(path: path, options: options, selection: selection) else { return 1 }
@@ -121,7 +122,8 @@ public func runTarget(path: String, args: [String], options: EmitOptions = EmitO
     return 128 + proc.terminationStatus
 }
 
-// `nomu tool symbolize <binary> [report]` (task 219, scenario 2 for a binary at hand): a crash report or fiber dump the program at `binary` wrote, read from
+// `nomu tool symbolize <binary> [report]` (task 219, scenario 2 for a binary at hand): a crash report, fiber dump or
+// copy report the program at `binary` wrote, read from
 // `report` or standard input, printed with each frame named (`CrashReport`). The report's build ID must be the
 // binary's: names from another build would mislead. Returns whether it printed a symbolized report.
 public func symbolize(binary: String, report: String?) -> Bool {
@@ -136,7 +138,7 @@ public func symbolize(binary: String, report: String?) -> Bool {
         text = String(decoding: FileHandle.standardInput.readDataToEndOfFile(), as: UTF8.self)
     }
     guard let wanted = CrashReport.reportBuildID(text) else {
-        fputs("error: the report has no `nomu-crash: image:` line\n", stderr)
+        fputs("error: the report has no `image:` line\n", stderr)
         return false
     }
     guard let have = CrashReport.binaryBuildID(binary) else {
@@ -148,7 +150,7 @@ public func symbolize(binary: String, report: String?) -> Bool {
         return false
     }
     guard let out = CrashReport.symbolize(text: text, binary: binary) else {
-        fputs("error: nothing in the report could be symbolized (no frames, or no debug info for '\(binary)')\n", stderr)
+        fputs("error: nothing in the report could be symbolized (no frames or sites, or no debug info for '\(binary)')\n", stderr)
         return false
     }
     print(out, terminator: "")

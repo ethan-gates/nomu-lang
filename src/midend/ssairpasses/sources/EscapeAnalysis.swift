@@ -60,6 +60,9 @@ private func escapingUses(_ kind: SSAInstKind) -> [SSAValue] {
     case .makeClosure(_, let env, _):     return env.map { [$0] } ?? []
     case .makeStruct(_, let fields):      return fields
     case .makeEnum(_, _, let fields):     return fields
+    // A copy's result is the operand under a second holder, and this analysis tracks no aliases: the operand
+    // escapes, as a value stored into an aggregate does.
+    case .copyValue(let v, _):            return [v]
     case .actorSend(let recv, _, let args): return [recv] + args
     case .fiber(_, let env, _):        return env.map { [$0] } ?? []
     case .call(let c):

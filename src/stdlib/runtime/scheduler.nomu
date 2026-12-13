@@ -1289,6 +1289,9 @@ fun rtSchedFinish(sched: RawPtr) {
     if rtStackStatsOn {
       rtStackStatsPrint()
     }
+    if !rtCopyTable.isNull {
+      rtCopyReportPrint()
+    }
     rtGcRecordFinish()
     nomuOutFlushAtEnd()
     Runtime.exit(0)

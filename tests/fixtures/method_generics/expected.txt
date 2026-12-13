@@ -1,0 +1,12 @@
+11 x 3
+42
+same method, a String
+8 pear
+2.5
+n is set
+2.5
+2 x
+20 second
+7
+1.5
+chained

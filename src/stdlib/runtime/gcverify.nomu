@@ -14,7 +14,8 @@
 //   rule in rtNextAllocBlock exists for this: after a major the mutator once filled holes, and after the next
 //   minor reset its scan it filled the same holes again, over the objects it had put there);
 // - after a minor or a major, every reachable object is well formed: a valid type id, no mark or forwarding
-//   bit left in its header, inside the blocks ever used, in no nursery or evacuation-source block;
+//   bit left in its header, copy-on-write bits (37–40) only on a buffer, inside the blocks ever used, in no nursery or
+//   evacuation-source block;
 // - after a major, also: in a used block (recyclable or full, so on no free list), on marked lines, and,
 //   under the generational plan, unlogged, so its next store of a young pointer is remembered;
 // - at every check, no young or large object is unlogged (the header's log bit, bit 36).
@@ -46,7 +47,7 @@ fun rtVsetFree(set: RawPtr) {
 // under linear probing the runs merged into clusters that made each lookup walk thousands of slots: verified
 // runs took from 30 s to past 10 minutes depending on how densely blocks were packed.
 fun rtVsetSlot(a: Int, cap: Int) -> Int {
-  let h = (a >> 3) * -7046029254386353131
+  let h = (a >> 3) &* -7046029254386353131   // a multiplicative hash: it wraps
   return (h >> 32) & (cap - 1)
 }
 
@@ -189,16 +190,21 @@ fun rtVerifyHeap(space: RawPtr, slots: RawPtr, ns: Int, rem: RawPtr, nrem: Int, 
     let a = obj.toInt()
     let bi = rtVerifyBlockOf(space, a)
     // The object itself.
-    // Above the type id only the collector's mark (bits 34–35, 0–2, kept from the cycle that marked it) and the
-    // log bit (36) may be set; the verifier's mark (32) and the forwarding bit (33) are transient.
+    // Above the type id only the collector's mark (bits 34–35, 0–2, kept from the cycle that marked it), the
+    // log bit (36) and, on a buffer, the copy-on-write bits (37–39) and a minor's count of its references (40, in
+    // collect.nomu) may be set; the verifier's mark (32) and the forwarding bit (33) are transient.
     let h: Int = obj.load(fromByteOffset: 0)
-    let high = (h >> 32) - ((h >> 32) & 16)
+    let cow = (h >> 37) & 15
+    let high = (h >> 32) - ((h >> 32) & 16) - cow * 32
     if high % 4 != 0 || high >= 16 || rtMarkOf(h) == 3 {
       rtVerifyFail(space, 3, when, obj, -1, RawPtr.null)
     }
     let tid = rtObjTypeId(obj)
     if tid % rtDescSize != 0 || tid / rtDescSize >= tcount {
       rtVerifyFail(space, 2, when, obj, -1, RawPtr.null)
+    }
+    if cow != 0 && rtTypeKind(tid) != 1 {
+      rtVerifyFail(space, 10, when, obj, -1, RawPtr.null)
     }
     if bi >= 0 {
       let st = rtBlockState(space, bi)
@@ -360,6 +366,7 @@ fun rtVerifyFail(space: RawPtr, rule: Int, when: Int, obj: RawPtr, off: Int, chi
   if rule == 7 { n = n + Runtime.copyLiteral(to: at, "a reachable object is on an unmarked line, which an allocator may hand out") }
   if rule == 8 { n = n + Runtime.copyLiteral(to: at, "a reachable object is logged after a major") }
   if rule == 9 { n = n + Runtime.copyLiteral(to: at, "a young or large object is unlogged") }
+  if rule == 10 { n = n + Runtime.copyLiteral(to: at, "a reachable object that is no buffer carries a copy-on-write bit") }
   n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "\nnomu-crash: format 1\nnomu-crash: gc verify: ")
   if when == 0 { n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "before a minor") }
   if when == 1 { n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "after a minor") }

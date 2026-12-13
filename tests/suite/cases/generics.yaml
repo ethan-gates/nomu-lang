@@ -437,3 +437,76 @@ cases:
     fixture: tests/fixtures/shared_type_arg_static
     compile:
       expect_error: "type 'Mut' is not shareable, but type parameter 'T' of 'Box' is declared 'shared'"
+
+  # A generic type's static methods infer the type's arguments (task 269.4): from the value arguments, or the expected
+  # type; on this module's types, an imported one (compiled once in debug) and the prelude's `Channel`.
+  - name: static-inference
+    fixture: tests/fixtures/static_inference
+    expect:
+      stdout_file: tests/fixtures/static_inference/expected.txt
+    carriers: []
+
+  - name: static-inference-release
+    fixture: tests/fixtures/static_inference
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/static_inference/expected.txt
+    carriers: []
+
+  - name: static-inference-mono-edge
+    fixture: tests/fixtures/static_inference
+    compile_settings:
+      mono: edge
+    expect:
+      stdout_file: tests/fixtures/static_inference/expected.txt
+    carriers: []
+
+  # A method's own type parameters (task 170): on a non-generic type and a generic one, instance and static, bounded,
+  # inferred from the arguments, each combination of the type's and the method's arguments its own specialization.
+  - name: method-generics
+    fixture: tests/fixtures/method_generics
+    expect:
+      stdout_file: tests/fixtures/method_generics/expected.txt
+    carriers: []
+
+  - name: method-generics-release
+    fixture: tests/fixtures/method_generics
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/method_generics/expected.txt
+    carriers: []
+
+  - name: method-generics-mono-edge
+    fixture: tests/fixtures/method_generics
+    compile_settings:
+      mono: edge
+    expect:
+      stdout_file: tests/fixtures/method_generics/expected.txt
+    carriers: []
+
+  # A method's own type parameters across a module boundary (task 170): an imported non-generic type's and generic
+  # type's methods and static methods, one of them mutating, called compiled once (debug), specialized from the
+  # shipped template (release), and the direct calls specialized (edge).
+  - name: method-generics-modules
+    fixture: tests/fixtures/method_generics_modules
+    expect:
+      stdout_file: tests/fixtures/method_generics_modules/expected.txt
+    carriers: []
+
+  - name: method-generics-modules-release
+    fixture: tests/fixtures/method_generics_modules
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/method_generics_modules/expected.txt
+    carriers: []
+
+  - name: method-generics-modules-mono-edge
+    fixture: tests/fixtures/method_generics_modules
+    compile_settings:
+      mono: edge
+    expect:
+      stdout_file: tests/fixtures/method_generics_modules/expected.txt
+    carriers: []

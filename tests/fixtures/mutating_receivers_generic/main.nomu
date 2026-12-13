@@ -1,0 +1,32 @@
+// Mutating calls on an imported generic value type's fields and elements (task 276): through the library's generic
+// function, and directly here, on a class's field, an element of its array field and a local.
+import pkg/lib
+
+class Node {
+  let v: Int
+}
+
+fun main() {
+  let s = Shelf<Node>(box: Box<Node>(items: [], n: 0), boxes: [Box<Node>(items: [], n: 0), Box<Node>(items: [], n: 0)])
+  var r = 0
+  while r < 50 {
+    fill(s: s, x: Node(v: r), k: 10)
+    r = r + 1
+  }
+  var b = Box<Node>(items: [], n: 0)
+  var j = 0
+  while j < 300 {
+    s.box.put(x: Node(v: j))
+    s.boxes[j % 2].put(x: Node(v: j))
+    b.put(x: Node(v: j))
+    j = j + 1
+  }
+  print(b.n + b.items.count)
+  print(" ")
+  print(s.box.n)
+  print(" ")
+  print(s.box.items.count)
+  print(" ")
+  print(s.boxes[0].n + s.boxes[1].n)
+  print("\n")
+}

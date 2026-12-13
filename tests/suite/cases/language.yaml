@@ -136,3 +136,685 @@ cases:
     expect:
       stdout_file: tests/fixtures/bundle_plain/expected.txt
     carriers: []
+
+  # Operators on user types call their operator functions (task 274): an imported module's struct, an extension of
+  # it, an enum, a class and a generic struct, and the importing module's own struct; binary and prefix; an untyped
+  # literal or a leading-dot case typed by the other operand's functions; the prelude's `String` comparisons. A
+  # static method declared in an extension is called across the module boundary. Both compile modes.
+  - name: operators
+    fixture: tests/fixtures/operators
+    expect:
+      stdout_file: tests/fixtures/operators/expected.txt
+    object_symbols:
+      - pattern: "Money.$add"
+        min: 1
+    carriers: []
+
+  - name: operators-release
+    fixture: tests/fixtures/operators
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/operators/expected.txt
+    carriers: []
+
+  # Operator diagnostics end to end through the driver (task 274): one fixture holds them all, each case finds one.
+  - name: operator-error-top-level
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '&' must be declared in a type or an extension of one"
+
+  - name: operator-error-not-static
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '-' must be 'static'"
+
+  - name: operator-error-arity
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '*' takes two parameters, not 1"
+
+  - name: operator-error-own-type
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '/' declared on 'V' must take 'V' as a parameter"
+
+  - name: operator-error-comparison-bool
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "comparison operator function '<' must return 'Bool', not 'Int'"
+
+  - name: operator-error-duplicate
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '%' with parameters (V, Int) is already declared on 'V'"
+
+  - name: operator-error-compound-static
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '+=' must not be 'static': it assigns to its left operand, 'self'"
+
+  - name: operator-error-compound-result
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator function '-=' returns nothing, not 'V': it assigns to 'self'"
+
+  - name: operator-error-no-function
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "'V' has no operator function '!='"
+
+  - name: operator-error-no-match
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "no operator function '+' takes 'V' and 'Int'; declared: (V, V)"
+
+  - name: operator-error-no-prefix
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "'V' has no prefix operator function '-'"
+
+  - name: operator-error-literal
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "the literal in this '*' fits several of its functions: 'UInt64', 'UInt8'; give it a type"
+
+  - name: operator-error-let-target
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "cannot assign to 'k' ('let' constant)"
+
+  - name: operator-error-wrapping-double
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "wrapping arithmetic requires Int, UInt8, or UInt64, got 'Double'"
+
+  - name: operator-error-unsigned-negation
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "unary '-' requires Int or Double, got 'UInt8' (an unsigned value has no negation; '0 &- x' wraps)"
+
+  - name: operator-error-requirement-static
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator requirement '+' must be 'static'"
+
+  - name: operator-error-requirement-self
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "operator requirement '-' must take 'Self' as a parameter"
+
+  - name: operator-error-requirement-bool
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "comparison operator requirement '<' must return 'Bool', not 'Int'"
+
+  - name: operator-error-requirement-compound
+    fixture: tests/fixtures/operator_errors
+    compile:
+      expect_error: "an interface cannot require a compound assignment operator '+=' yet"
+
+  # An imported generic type's operator under each specialization: compiled once (debug), every one (release), and
+  # those the module calls directly (`mono: edge`).
+  - name: operators-mono-edge
+    fixture: tests/fixtures/operators
+    compile_settings:
+      mono: edge
+    expect:
+      stdout_file: tests/fixtures/operators/expected.txt
+    carriers: []
+
+  # `Equatable` and `Comparable` (task 274): operators on bounded type parameters, in a generic function of this
+  # module and of an imported one (compiled once in debug, specialized in release, the direct calls under edge);
+  # derived operators a conformer inherits; an imported conformer; `String`; a requirement filled by a later `==`
+  # overload; a generic conformer.
+  - name: comparable
+    fixture: tests/fixtures/comparable
+    expect:
+      stdout_file: tests/fixtures/comparable/expected.txt
+    carriers: []
+
+  - name: comparable-release
+    fixture: tests/fixtures/comparable
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/comparable/expected.txt
+    carriers: []
+
+  - name: comparable-mono-edge
+    fixture: tests/fixtures/comparable
+    compile_settings:
+      mono: edge
+    expect:
+      stdout_file: tests/fixtures/comparable/expected.txt
+    carriers: []
+
+  # Generic code over `Comparable` (task 274): `std/math`'s `max` and `min` and an imported insertion sort on the
+  # scalars, `String` and a type of this module; compiled once in debug, specialized in release.
+  - name: generic-sort
+    fixture: tests/fixtures/generic_sort
+    expect:
+      stdout_file: tests/fixtures/generic_sort/expected.txt
+    carriers: []
+
+  - name: generic-sort-release
+    fixture: tests/fixtures/generic_sort
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/generic_sort/expected.txt
+    carriers: []
+
+  - name: generic-sort-mono-edge
+    fixture: tests/fixtures/generic_sort
+    compile_settings:
+      mono: edge
+    expect:
+      stdout_file: tests/fixtures/generic_sort/expected.txt
+    carriers: []
+
+  # Compound assignment (task 274): each operator's compound form on locals, fields, elements and a computed
+  # property, the rewrite `a = a + b` with the target's index evaluated once; a struct's own `-=` (also on an
+  # element) and a class's own `+=` through a `let` reference; `Array`'s `+=` appending in place, `ys += ys` too.
+  - name: compound-assign
+    fixture: tests/fixtures/compound_assign
+    expect:
+      stdout_file: tests/fixtures/compound_assign/expected.txt
+    carriers: []
+
+  - name: compound-assign-release
+    fixture: tests/fixtures/compound_assign
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/compound_assign/expected.txt
+    carriers: []
+
+  # Integer arithmetic (task 274): `&+ &- &*` wrap, `/ %` truncate, `<< >>` are smart shifts, `&<< &>>` mask the
+  # count, and the compound forms of each; computed at run time in debug and folded in release.
+  - name: arithmetic
+    fixture: tests/fixtures/arithmetic
+    expect:
+      stdout_file: tests/fixtures/arithmetic/expected.txt
+    carriers: []
+
+  - name: arithmetic-release
+    fixture: tests/fixtures/arithmetic
+    compile_settings:
+      optimize: true
+    expect:
+      stdout_file: tests/fixtures/arithmetic/expected.txt
+    carriers: []
+
+  # The checked operations trap (task 274), each on operands made from its stdin line: `+ - *` on overflow (signed
+  # `Int`, unsigned `UInt8` and `UInt64`), negating `Int.min`, and `/ %` on a zero divisor and on `Int.min / -1`.
+  # Output printed before the trap is flushed.
+  - name: arithmetic-trap-add
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_add.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-add-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_add.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-sub
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_sub.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-mul
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_mul.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-neg
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_neg.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-div0
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_div0.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: division by zero"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-div0-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_div0.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: division by zero"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-rem0
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_rem0.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: division by zero"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-divmin
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_divmin.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-divmin-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_divmin.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-remmin
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_remmin.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-u8
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_u8.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  - name: arithmetic-trap-u64
+    fixture: tests/fixtures/arithmetic_traps
+    stdin_file: tests/input/arith_u64.txt
+    expect:
+      stdout: "start\n"
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: arithmetic overflow"
+        min: 1
+        max: 1
+    carriers: []
+
+  # Arrays are values with copy-on-write (task 276): a copy shares the buffer and marks it shared, a mutation copies a
+  # marked buffer first, and a last use moves. Copies through bindings, parameters, returns, fields, elements, enum
+  # payloads, captures, loops, and copies of `T` in compiled-once bodies (through the value witness table). The
+  # stress leg collects every 256 bytes with the heap verifier on, which checks the bits sit only on buffers.
+  - name: cow-values
+    fixture: tests/fixtures/cow_values
+    expect:
+      stdout_file: tests/expected/cow_values.txt
+
+  - name: cow-values-stress
+    fixture: tests/fixtures/cow_values
+    run_settings:
+      gc_stress_bytes: 256
+      gc_verify: 1
+    expect:
+      stdout_file: tests/expected/cow_values.txt
+
+  # Mutating an array needs a mutable place: a `let` array, and a parameter, are rejected.
+  - name: cow-let-append
+    fixture: tests/fixtures/cow_let_append
+    compile:
+      expect_error: "cannot append to an immutable array"
+
+  - name: cow-param-set
+    fixture: tests/fixtures/cow_param_set
+    compile:
+      expect_error: "cannot assign through a subscript of an immutable array"
+
+  # An argument read from a place the callee can reach (a class field, a struct field or element below one, a field
+  # of `self`) is lent for the call (task 276): a mutation through the place copies first, so the parameter holds
+  # still. The allocation leg pins that a loop which lends then appends copies only as the buffer grows: 2,000
+  # iterations, far under 2,000 allocations.
+  - name: cow-lent
+    fixture: tests/fixtures/cow_lent
+    expect:
+      stdout_file: tests/expected/cow_lent.txt
+
+  - name: cow-lent-allocations
+    fixture: tests/fixtures/cow_lent
+    compile_settings:
+      gc_record_full: true
+    expect:
+      stdout_file: tests/expected/cow_lent.txt
+    carriers:
+      - 1
+    report_metrics:
+      - path: allocation.objects
+        max: 100
+
+  # The collector restores uniqueness (task 276): a minor counts the fields and elements holding each young buffer and
+  # clears the shared bit on one a single field or element holds, with no root, while a buffer held twice across the
+  # collection (by locals, objects or an outer array) keeps it. Under collector stress each allocation is a minor; the
+  # allocation leg pins that a write after a share has ended copies nothing: the run allocates 12,035 objects, and a
+  # kept mark adds a copy in each of the loop's 2,000 rounds.
+  - name: cow-restore
+    fixture: tests/fixtures/cow_restore
+    expect:
+      stdout_file: tests/expected/cow_restore.txt
+
+  - name: cow-restore-stress
+    fixture: tests/fixtures/cow_restore
+    run_settings:
+      gc_stress_bytes: 1
+      gc_verify: 1
+    expect:
+      stdout_file: tests/expected/cow_restore.txt
+
+  - name: cow-restore-allocations
+    fixture: tests/fixtures/cow_restore
+    compile_settings:
+      gc_record_full: true
+      escape: false
+    run_settings:
+      gc_stress_bytes: 1
+    expect:
+      stdout_file: tests/expected/cow_restore.txt
+    carriers:
+      - 1
+    report_metrics:
+      - path: allocation.objects
+        max: 13000
+
+  # The same with majors only (`gc_immix`): a major counts the holders of buffers in the heap, with a
+  # compare-and-swap on a shared one, since its parallel trace marks other objects with plain stores.
+  - name: cow-restore-major-stress
+    fixture: tests/fixtures/cow_restore
+    compile_settings:
+      gc_immix: true
+    run_settings:
+      gc_stress_bytes: 1
+      gc_verify: 1
+    expect:
+      stdout_file: tests/expected/cow_restore.txt
+
+  - name: cow-restore-major-allocations
+    fixture: tests/fixtures/cow_restore
+    compile_settings:
+      gc_immix: true
+      gc_record_full: true
+      escape: false
+    run_settings:
+      gc_stress_bytes: 1
+    expect:
+      stdout_file: tests/expected/cow_restore.txt
+    carriers:
+      - 1
+    report_metrics:
+      - path: allocation.objects
+        max: 13000
+
+  # Arrays cross fibers by sharing their buffer (task 276): a channel send, a `select` send case, a task's arguments
+  # and result, a fiber's arguments, an actor's messages (on the actor, through `any`, through a box built in place)
+  # and construction mark a buffer the sender keeps, so a write on either side copies first. Tasks also write inner
+  # arrays of one outer array they all hold. The stress leg collects every 256 bytes with the heap verifier on.
+  - name: cow-cross
+    fixture: tests/fixtures/cow_cross
+    expect:
+      stdout_file: tests/expected/cow_cross.txt
+    carriers:
+      - 1
+      - 4
+
+  - name: cow-cross-stress
+    fixture: tests/fixtures/cow_cross
+    run_settings:
+      gc_stress_bytes: 256
+      gc_verify: 1
+    expect:
+      stdout_file: tests/expected/cow_cross.txt
+    carriers:
+      - 1
+      - 4
+
+  # An array is shareable only when its elements are.
+  - name: cow-cross-not-shareable
+    fixture: tests/fixtures/cow_cross_not_shareable
+    compile:
+      expect_error: "type 'Array<Box>' is not shareable, so it cannot be passed to a 'fiber'"
+
+  # The copy lint (`lint.copies`): a warning at each array write that copies because a copy earlier in its
+  # function marked the buffer, naming the copy and what it copied: a parameter, a field (with the store back that
+  # makes it a read-modify-write), a value used later, an enum payload, an element, a capture; on every iteration,
+  # or the first time through a loop. The fixture's quiet functions (a move, a copy or a field replaced before the
+  # write, a fresh array) add none, and a generic function's two specializations add one. Off by default.
+  - name: cow-lint
+    fixture: tests/fixtures/cow_lint
+    compile_settings:
+      lint_copies: true
+    compile:
+      stderr_match:
+        - pattern: "warning:"
+          min: 10
+          max: 10
+        - pattern: "main.nomu:17:3: warning: this append copies the array: it is a copy, made at 16:3, of a parameter the caller still holds"
+          min: 1
+        - pattern: "main.nomu:24:3: warning: this append copies the array: it is a copy, made at 23:3, of a field that still holds the array; it is stored back at 25:3, and a write through that place would write in place"
+          min: 1
+        - pattern: "main.nomu:32:3: warning: this assignment copies the array: it is a copy, made at 31:3, of a value used later"
+          min: 1
+        - pattern: "main.nomu:50:5: warning: this append copies the array on every iteration: it is a copy, made at 49:5, of a parameter the caller still holds"
+          min: 1
+        - pattern: "main.nomu:62:5: warning: this append copies the array the first time through the loop: it is a copy, made at 59:3, of a parameter the caller still holds"
+          min: 1
+        - pattern: "main.nomu:71:3: warning: this append copies the array: it is a copy, made at 70:3, of a parameter the caller still holds"
+          min: 1
+        - pattern: "main.nomu:97:5: warning: this assignment copies the array: it is a copy, made at 95:3, of an enum payload that still holds the array"
+          min: 1
+        - pattern: "main.nomu:108:3: warning: this append copies the array: it is a copy, made at 107:3, of an element that still holds the array"
+          min: 1
+        - pattern: "main.nomu:116:3: warning: this append copies the array: a copy of it was made at 115:11"
+          min: 1
+        - pattern: "main.nomu:123:3: warning: this append copies the array: it is a copy, made at 122:3, of a parameter the caller still holds"
+          min: 1
+    expect:
+      stdout: "33 7 14\n"
+
+  - name: cow-lint-off
+    fixture: tests/fixtures/cow_lint
+    compile:
+      stderr_match:
+        - pattern: "warning:"
+          max: 0
+    expect:
+      stdout: "33 7 14\n"
+
+  # The copy report (`NOMU_COPY_REPORT=1`): the copies a run makes, by site, printed when the program ends.
+  # Exact counts and bytes at three sites, one of them written from four fibers at once; off, nothing is printed.
+  - name: cow-copy-report
+    fixture: tests/fixtures/cow_copy_report
+    run_settings:
+      copy_report: 1
+    expect:
+      stdout: "4950 3 1000\n"
+    stderr_match:
+      - pattern: "nomu-copy: image: "
+        min: 1
+        max: 1
+      - pattern: "nomu-copy: site "
+        min: 3
+        max: 3
+      - pattern: " 100 3200"
+        min: 1
+        max: 1
+      - pattern: " 200 3200"
+        min: 1
+        max: 1
+      - pattern: " 1 8"
+        min: 1
+        max: 1
+      - pattern: "nomu-copy: end"
+        min: 1
+        max: 1
+    carriers:
+      - 1
+      - 4
+
+  - name: cow-copy-report-off
+    fixture: tests/fixtures/cow_copy_report
+    expect:
+      stdout: "4950 3 1000\n"
+    stderr_match:
+      - pattern: "nomu-copy:"
+        max: 0
+
+  # A mutating method can be called on a field or an element (task 276). It takes its receiver as the object holding
+  # it and the offset inside it, so a collection that moves the object during the call moves `self` with it, and a
+  # reference stored through `self` takes the barrier on that object. Receivers: a local, a value in an `any` box, a
+  # class's field, elements of local and field arrays, nested places, and calls inside a mutating method; with the
+  # argument order and an argument that reads the receiver's array. The stress leg collects every 256 bytes with the
+  # heap verifier on.
+  - name: mutating-receivers
+    fixture: tests/fixtures/mutating_receivers
+    expect:
+      stdout_file: tests/expected/mutating_receivers.txt
+
+  - name: mutating-receivers-stress
+    fixture: tests/fixtures/mutating_receivers
+    run_settings:
+      gc_stress_bytes: 256
+      gc_verify: 1
+    expect:
+      stdout_file: tests/expected/mutating_receivers.txt
+
+  # The same on an imported generic value type, through the library's compiled-once copies (`mono_none`) and through
+  # specializations (`mono_all`), each under collector stress with the heap verifier on.
+  - name: mutating-receivers-generic-once
+    fixture: tests/fixtures/mutating_receivers_generic
+    compile_args:
+      - "--config=mono_none"
+    run_settings:
+      gc_stress_bytes: 256
+      gc_verify: 1
+    expect:
+      stdout: "600 800 800 800\n"
+
+  - name: mutating-receivers-generic-specialized
+    fixture: tests/fixtures/mutating_receivers_generic
+    compile_args:
+      - "--config=mono_all"
+    run_settings:
+      gc_stress_bytes: 256
+      gc_verify: 1
+    expect:
+      stdout: "600 800 800 800\n"
+
+  # A mutating call needs a mutable place: a class's `let` field is rejected.
+  - name: mutating-let-field
+    fixture: tests/fixtures/mutating_let_field
+    compile:
+      expect_error: "cannot call mutating method on an immutable value"
+
+  # A mutating call on an element of an array other code can reach is a window on the array's buffer (task 276): code
+  # the call runs that copies the array, changes it through another path, or assigns its place traps. Reading it and
+  # lending it in the window are in `mutating-receivers`.
+  - name: mutating-window-copy
+    fixture: tests/fixtures/mutating_window_copy
+    expect:
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: a collection was copied or changed while a mutation of it was in progress"
+        min: 1
+      - pattern: "unreachable"
+        max: 0
+    carriers: []
+
+  - name: mutating-window-change
+    fixture: tests/fixtures/mutating_window_change
+    expect:
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: a collection was copied or changed while a mutation of it was in progress"
+        min: 1
+      - pattern: "unreachable"
+        max: 0
+    carriers: []
+
+  - name: mutating-window-assign
+    fixture: tests/fixtures/mutating_window_assign
+    expect:
+      signal: SIGABRT
+    stderr_match:
+      - pattern: "fatal error: a collection was copied or changed while a mutation of it was in progress"
+        min: 1
+      - pattern: "unreachable"
+        max: 0
+    carriers: []

@@ -250,8 +250,9 @@ recompiled from source.
 #### Deferred within 164.4
 
 The entry path emits its post-merge surface (sees extensions); the dependency path emits its pre-merge
-own-surface (does not). Unifying the prelude/merge filtering across both paths is carried forward (it
-changes `.nmi` surface content, so it wants its own validation).
+own-surface (does not). **Resolved in [274](274-operators-as-functions.md).2:** the interface is built from the
+merged program, its own files only, so a type's extension members and conformances cross; the suite validated the
+changed surface.
 
 ### 164.5 — Promotion reads the stored escape summary — **moved to [148](148-ssair-optimizer-tier.md) §148.1**
 

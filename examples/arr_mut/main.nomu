@@ -7,7 +7,7 @@ fun main() {
   print(a[0] + a[1] + a[2])   // 30
 
   // append + grow from empty (forces several reallocations)
-  let b: Array<Int> = []
+  var b: Array<Int> = []
   var i = 0
   while i < 10 {
     b.append(i * i)
@@ -24,8 +24,9 @@ fun main() {
   }
   print(sum)                  // 285
 
-  // reference semantics: aliasing sees mutation
-  let c = a
+  // value semantics: a copy keeps its own elements
+  var c = a
   c[0] = 99
-  print(a[0])                 // 99 (shared)
+  print(a[0])                 // 5
+  print(c[0])                 // 99
 }

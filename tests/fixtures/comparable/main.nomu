@@ -1,0 +1,109 @@
+// `Equatable` and `Comparable` (task 274): operators on a bounded type parameter dispatch through the bound, in a
+// generic function of this module (specialized) and of an imported one (compiled once in debug); a conformer
+// inherits the derived operators it does not define, which work on it directly; a conformer from the imported
+// module links to its producer's; `String` conforms; a requirement filled by a type's second `==` overload; a
+// generic conformer; the scalars, specialized and compiled once.
+
+import pkg/order
+
+struct Money: Comparable {
+    let cents: Int
+
+    static fun ==(lhs: Money, rhs: Money) -> Bool {
+        return lhs.cents == rhs.cents
+    }
+
+    static fun <(lhs: Money, rhs: Money) -> Bool {
+        return lhs.cents < rhs.cents
+    }
+
+    // Defines its own `>=` too, which wins over the default.
+    static fun >=(lhs: Money, rhs: Money) -> Bool {
+        return lhs.cents >= rhs.cents
+    }
+}
+
+// Two `==`: the second fills `Equatable`'s requirement.
+struct Tag: Equatable {
+    let id: Int
+
+    static fun ==(lhs: Tag, rhs: Int) -> Bool {
+        return lhs.id == rhs
+    }
+
+    static fun ==(lhs: Tag, rhs: Tag) -> Bool {
+        return lhs.id == rhs.id
+    }
+}
+
+// A generic conformer: its `==` over its parameter's, and `!=` inherited on its template.
+struct Pair<T: Equatable>: Equatable {
+    let a: T
+    let b: T
+
+    static fun ==(lhs: Pair<T>, rhs: Pair<T>) -> Bool {
+        return lhs.a == rhs.a && lhs.b == rhs.b
+    }
+}
+
+fun smaller<T: Comparable>(a: T, b: T) -> T {
+    if a > b {
+        return b
+    }
+    return a
+}
+
+fun say(b: Bool) {
+    print(b)
+    print("\n")
+}
+
+fun main() {
+    let a = Money(cents: 100)
+    let b = Money(cents: 250)
+    say(a != b)                                 // true, the default
+    say(a > b)                                  // false
+    say(a <= b)                                 // true
+    say(b >= a)                                 // true, Money's own
+    print(largest(a, b).cents)                  // 250
+    print("\n")
+    print(smaller(a, b).cents)                  // 100
+    print("\n")
+    say(between(Money(cents: 120), a, b))       // true
+    print(largest("pear", "apple"))             // pear
+    print("\n")
+    print(smaller("pear", "apple"))             // apple
+    print("\n")
+    let v1 = Version(major: 1, minor: 4)
+    let v2 = Version(major: 1, minor: 10)
+    say(v1 < v2)                                // true
+    say(v1 >= v2)                               // false, the producer's default
+    say(v1 != v2)                               // true
+    print(largest(v1, v2).minor)                // 10
+    print("\n")
+    say(same(Tag(id: 3), Tag(id: 3)))           // true, through `Tag`'s second `==`
+    say(Tag(id: 3) == 3)                        // true, its first
+    say(same("a", "b"))                         // false
+    let p = Pair<String>(a: "x", b: "y")
+    say(p == Pair<String>(a: "x", b: "y"))      // true
+    say(p != Pair<String>(a: "x", b: "z"))      // true, inherited on the template
+    say(same(p, p))                             // true, through the imported generic
+
+    // The scalars conform through their prelude declarations.
+    print(largest(3, 5))                        // 5
+    print("\n")
+    print(smaller(3, 5))                        // 3, specialized: the machine comparison
+    print("\n")
+    say(between(2.5, 1.0, 3.0))                 // true
+    let small: UInt8 = 7
+    let big: UInt8 = 200
+    print(largest(small, big).int)              // 200
+    print("\n")
+    let w: UInt64 = ~0
+    say(largest(w, 1) == w)                     // true, unsigned
+    say(same(true, true))                       // true
+    say(same(1.5, 2.5))                         // false
+    let nan = 0.0 / 0.0
+    say(between(nan, 0.0, 1.0))                 // false: `Double`'s own `<=` and `>=`
+    say(Pair<Int>(a: 1, b: 2) == Pair<Int>(a: 1, b: 2))   // true
+}

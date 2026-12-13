@@ -325,4 +325,94 @@ final class ParserTests: XCTestCase {
         guard case .globalDecl(let g) = p.decls.first else { XCTFail("expected a global"); return }
         XCTAssertTrue(g.isMutable)
     }
+
+    // An operator after `fun` is the function's name; `<<` and `>>` are two adjacent tokens, as in expressions.
+    func testOperatorFunctionNames() {
+        let ops = ["+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "==", "!=", "<", ">", "<=", ">=", "!", "~"]
+        let body = ops.map { "    static fun \($0)(lhs: V, rhs: V) -> V { return lhs }" }.joined(separator: "\n")
+        let diags = DiagnosticSink()
+        var lexer = Lexer("struct V {\n\(body)\n}", diagnostics: diags)
+        var parser = Parser(lexer.tokenize(), diagnostics: diags)
+        let p = parser.parse()
+        XCTAssertFalse(diags.hasErrors, diags.render())
+        guard case .structDecl(let s) = p.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(s.methods.map(\.name), ops)
+        XCTAssertTrue(s.methods.allSatisfy { $0.isStatic && $0.params.count == 2 })
+    }
+
+    // `< <T>` is the operator `<` with a type parameter list, which sema rejects; `<<` needs the two tokens adjacent.
+    func testOperatorFunctionNameThenTypeParameters() {
+        let p = parse("struct V {\n    static fun < <T>(lhs: V, rhs: V) -> Bool { return true }\n}")
+        guard case .structDecl(let s) = p.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(s.methods.first?.name, "<")
+        XCTAssertEqual(s.methods.first?.generics.map(\.name), ["T"])
+    }
+
+    // An extension takes `static fun`, operator functions among them.
+    func testExtensionStaticFunctions() {
+        let p = parse("extension V {\n    static fun make() -> V { return V() }\n    static fun -(v: V) -> V { return v }\n}")
+        guard case .extensionDecl(let x) = p.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(x.methods.map(\.name), ["make", "-"])
+        XCTAssertTrue(x.methods.allSatisfy(\.isStatic))
+    }
+
+    // Each compound assignment carries its operator; `<<=` and `>>=` are a `<` or `>` and an adjacent `<=` or `>=`.
+    func testCompoundAssignments() {
+        let ops: [(String, BinOp)] = [("+=", .add), ("-=", .sub), ("*=", .mul), ("/=", .div), ("%=", .mod),
+                                      ("&=", .bitAnd), ("|=", .bitOr), ("^=", .bitXor), ("<<=", .shl), (">>=", .shr)]
+        let body = ops.map { "x \($0.0) 1" }.joined(separator: "\n")
+        let diags = DiagnosticSink()
+        var lexer = Lexer("fun f() {\nvar x = 0\n\(body)\n}", diagnostics: diags)
+        var parser = Parser(lexer.tokenize(), diagnostics: diags)
+        let p = parser.parse()
+        XCTAssertFalse(diags.hasErrors, diags.render())
+        guard case .funcDecl(let f) = p.decls[0] else { XCTFail(); return }
+        let parsed = f.body.dropFirst().compactMap { st -> BinOp? in if case .compoundAssign(let op, _, _, _) = st { return op }; return nil }
+        XCTAssertEqual(parsed, ops.map(\.1))
+        // `a < <= b` is no `<<=`: the two must be adjacent.
+        XCTAssertEqual(parse("fun g(a: Int) -> Bool { return a < -1 }").decls.count, 1)
+    }
+
+    // `&+ &- &*` sit with `+ - *`, `&<< &>>` (three adjacent tokens) with the shifts; `& -x` with a space is `&` of a
+    // negation, `&-x` the wrapping subtraction.
+    func testWrappingOperators() {
+        func op(_ src: String) -> Expr? {
+            guard case .funcDecl(let f) = parse("fun f(a: Int, b: Int, c: Int) -> Int { return \(src) }").decls.first,
+                  case .ret(let e?, _) = f.body.first else { return nil }
+            return e
+        }
+        guard case .binary(.wrapAdd, _, .binary(.wrapMul, _, _, _), _)? = op("a &+ b &* c") else { XCTFail("&+ &*"); return }
+        guard case .binary(.wrapSub, _, .binary(.maskShl, _, _, _), _)? = op("a &- (b &<< c)") else {
+            XCTFail("&- &<<"); return
+        }
+        guard case .binary(.bitAnd, _, .binary(.maskShr, _, _, _), _)? = op("a & b &>> c") else { XCTFail("& &>>"); return }
+        guard case .binary(.bitAnd, _, .unary(.neg, _, _), _)? = op("a & -b") else { XCTFail("& -"); return }
+        guard case .binary(.wrapSub, _, _, _)? = op("a &-b") else { XCTFail("&-"); return }
+        let diags = DiagnosticSink()
+        var lexer = Lexer("fun g() {\nvar x = 0\nx &+= 1\nx &-= 1\nx &*= 2\nx &<<= 3\nx &>>= 1\n}", diagnostics: diags)
+        var parser = Parser(lexer.tokenize(), diagnostics: diags)
+        let p = parser.parse()
+        XCTAssertFalse(diags.hasErrors, diags.render())
+        guard case .funcDecl(let g) = p.decls[0] else { XCTFail(); return }
+        let ops = g.body.dropFirst().compactMap { st -> BinOp? in if case .compoundAssign(let op, _, _, _) = st { return op }; return nil }
+        XCTAssertEqual(ops, [.wrapAdd, .wrapSub, .wrapMul, .maskShl, .maskShr])
+        let names = parse("struct V {\n    static fun &+(a: V, b: V) -> V { return a }\n    static fun &<<(a: V, n: Int) -> V { return a }\n    fun &>>=(n: Int) { }\n}")
+        guard case .structDecl(let v) = names.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(v.methods.map(\.name), ["&+", "&<<", "&>>="])
+    }
+
+    func testCompoundOperatorFunctionNames() {
+        let p = parse("struct V {\n    fun +=(rhs: V) { }\n    fun <<=(n: Int) { }\n    fun >>=(n: Int) { }\n}")
+        guard case .structDecl(let s) = p.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(s.methods.map(\.name), ["+=", "<<=", ">>="])
+    }
+
+    // An interface requires an operator by its spelling; the extension merge names it by its word, its witness slot.
+    func testInterfaceOperatorRequirements() {
+        let p = parse("interface Ordered {\n    static fun <(lhs: Self, rhs: Self) -> Bool\n    static fun -(x: Self) -> Self\n    fun size() -> Int\n}")
+        guard case .interfaceDecl(let i) = p.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(i.methods.map(\.name), ["<", "-", "size"])
+        guard case .interfaceDecl(let merged) = mergeExtensions(p, into: DiagnosticSink()).decls[0] else { XCTFail(); return }
+        XCTAssertEqual(merged.methods.map(\.name), ["$lt", "$neg", "size"])
+    }
 }

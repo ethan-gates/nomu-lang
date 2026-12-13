@@ -1,0 +1,46 @@
+// Types whose methods have their own type parameters, called from a module importing this one.
+
+package struct Logger {
+    let tag: Int
+    var seen: Int
+
+    // Changes `self`, so it is mutating.
+    fun note<U>(item: U) -> U {
+        seen = seen + 1
+        return item
+    }
+
+    fun echo<U>(item: U) -> U {
+        return item
+    }
+
+    fun larger<U: Comparable>(a: U, b: U) -> U {
+        if a < b {
+            return b
+        }
+        return a
+    }
+
+    static fun wrap<U>(x: U) -> Holder<U> {
+        return Holder<U>(value: x)
+    }
+}
+
+package struct Holder<T> {
+    let value: T
+
+    fun map<U>(f: (T) -> U) -> Holder<U> {
+        return Holder<U>(value: f(value))
+    }
+
+    fun pick<U>(a: U, b: U, useFirst: Bool) -> U {
+        if useFirst {
+            return a
+        }
+        return b
+    }
+
+    static fun both<U>(t: T, u: U) -> Holder<U> {
+        return Holder<U>(value: u)
+    }
+}

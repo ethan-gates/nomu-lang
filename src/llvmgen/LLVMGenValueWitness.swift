@@ -21,6 +21,47 @@ import LLVM_C
 extension LLVMGen {
     // VWT flag bits.
     static let vwtFlagPOD: UInt64 = 1   // trivial: memcpy copy/move, no-op destroy, no GC scan needed
+    static let vwtFlagHoldsArrays: UInt64 = 2   // holds an array inline: a copy marks its buffers (`rtMarkValueBuffers`)
+
+    // Whether a value of type `t` holds an array buffer inline: an array, or a struct or enum with one in a field or
+    // payload. A class, actor, closure or existential is a reference, so arrays behind it are no part of the value.
+    // A type parameter may hold one.
+    func holdsArrays(_ t: Type) -> Bool {
+        var visiting = Set<String>()
+        func go(_ t: Type) -> Bool {
+            switch t {
+            case .array, .typeParam:
+                return true
+            case .named(let n, .struct_):
+                guard visiting.insert(n).inserted, let s = structMap[n] else { return false }
+                return s.fields.contains { go($0.type) }
+            case .named(let n, .enum_):
+                guard visiting.insert(n).inserted, let en = enumMap[n] else { return false }
+                return en.cases.contains { $0.fields.contains { go($0.type) } }
+            case .generic(let base, let args):
+                guard classMap[base] == nil, visiting.insert(t.description).inserted else { return false }
+                func subst(_ ft: Type, _ names: [String]) -> Type {
+                    let m = Dictionary(uniqueKeysWithValues: zip(names, args))
+                    if case .typeParam(let p) = ft { return m[p] ?? ft }
+                    if case .generic(let b, let a) = ft { return .generic(base: b, args: a.map { subst($0, names) }) }
+                    if case .array(let el) = ft { return .array(subst(el, names)) }
+                    return ft
+                }
+                if let s = structMap[base] { return s.fields.contains { go(subst($0.type, s.generics.map(\.name))) } }
+                if let en = enumMap[base] {
+                    return en.cases.contains { $0.fields.contains { go(subst($0.type, en.generics.map(\.name))) } }
+                }
+                return false
+            case .opaque:
+                let u = concreteUnderlying(t)
+                if case .opaque = u { return false }
+                return go(u)
+            default:
+                return false
+            }
+        }
+        return go(t)
+    }
 
     // A dictionary's word `i`. A dictionary is a constant.
     func loadDictionaryWord(_ dict: LLVMValueRef, _ i: Int) -> LLVMValueRef {
@@ -29,6 +70,31 @@ extension LLVMGen {
         let word = LLVMBuildLoad2(b, i8ptr, addr, "dict.value")!
         markInvariantLoad(word)
         return word
+    }
+
+    // Byte offset of a VWT's `copy` witness, past the four i32s.
+    static let vwtCopyOffset = 16
+    // The metadata kind on a call through a VWT to its mark witness, so the frame table counts the call as reaching
+    // a mark witness only (`FrameTable.markWitnessCallee`).
+    static let markWitnessCallKind = "nomu.mark.witness"
+
+    // The mark witness of a type that holds an array inline: `void (ptr)`, setting the shared bit on every buffer the
+    // value at its argument holds. It is the VWT's `copy` witness: a copy is the `memcpy` the erased path inlines,
+    // plus marking the buffers the copy shares, which a compiled-once body does by calling this where it copies a
+    // `T`. Internal; its body is the egress's `markBuffers`, built with the builder's position kept.
+    func markWitness(_ t: Type) -> LLVMValueRef? {
+        guard let build = markWitnessBody else { return nil }
+        // Numbered, since a type's description may hold spaces, which the frame table's text form splits on.
+        let fn = LLVMAddFunction(mod, FrameTable.markWitnessPrefix + String(valueWitnessGlobals.count), fnType(voidTy, [i8ptr]))!
+        LLVMSetLinkage(fn, LLVMInternalLinkage)
+        let saved = currentFn
+        currentFn = fn
+        withStubBody(fn) {
+            build(LLVMGetParam(fn, 0)!, t)
+            LLVMBuildRetVoid(b)
+        }
+        currentFn = saved
+        return fn
     }
 
     // Byte offset of a VWT's extra-inhabitant fields, past the three pointers.
@@ -78,7 +144,7 @@ extension LLVMGen {
         }
         for (i, bounds) in d.bounds.enumerated() {
             for iface in bounds {
-                guard case .named(let name, _) = d.typeArgs[i], let w = witnessInstanceErased(name, iface) else { return nil }
+                guard let name = conformerName(d.typeArgs[i]), let w = witnessInstanceErased(name, iface) else { return nil }
                 words.append(w)
             }
         }
@@ -217,7 +283,7 @@ extension LLVMGen {
         let sizeBytes = Int32(sizeOf(t))
         let align = Int32(shapes.align(t))
         // POD iff the value holds no managed word at all, plain or conditional (a `String` is not POD).
-        let flags = shapes.shape(t).isEmpty ? LLVMGen.vwtFlagPOD : 0
+        let flags = (shapes.shape(t).isEmpty ? LLVMGen.vwtFlagPOD : 0) | (holdsArrays(t) ? LLVMGen.vwtFlagHoldsArrays : 0)
         // The `type_id` is the value-layout GC descriptor's section offset (100.4.7.4), so a collector
         // handed this VWT reaches the T value's pointer map to scan an erased-T buffer.
         let typeIdVal = sectionOffset(of: descGlobalRef(typeSymbols[Int(valueDescId(t))].name),
@@ -241,7 +307,7 @@ extension LLVMGen {
             LLVMConstInt(i32, UInt64(bitPattern: Int64(align)), 0),
             typeIdVal,
             LLVMConstInt(i32, flags, 0),
-            LLVMConstPointerNull(i8ptr),   // copy   — null ⇒ memcpy (POD); a thunk when non-trivial (deferred)
+            (holdsArrays(t) ? markWitness(t) : nil) ?? LLVMConstPointerNull(i8ptr),   // copy — memcpy, then marking (`markWitness`); null when nothing to mark
             LLVMConstPointerNull(i8ptr),   // move   — null ⇒ memcpy
             LLVMConstPointerNull(i8ptr),   // destroy — null ⇒ no-op
             LLVMConstInt(i32, UInt64(xi?.count ?? 0), 0),

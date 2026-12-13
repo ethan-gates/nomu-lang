@@ -79,14 +79,18 @@ public struct CompileJob: Codable {
     }
 
     // Where the job writes. `debugStem` names the debug views (`.noir`, `.ssair`, `.ll`, a terminal `.nmi`)
-    // for the build's entry module; nil for every other job.
+    // for the build's entry module; nil for every other job. `warnings`, when set, receives the job's warnings
+    // (written, empty or not, so the build cache keeps them with the object and a cached build prints them again);
+    // nil prints them.
     public struct Outputs: Codable {
         public let object: String
         public let interface: String
         public let bir: String
         public let debugStem: String?
-        public init(object: String, interface: String, bir: String, debugStem: String?) {
+        public let warnings: String?
+        public init(object: String, interface: String, bir: String, debugStem: String?, warnings: String? = nil) {
             self.object = object; self.interface = interface; self.bir = bir; self.debugStem = debugStem
+            self.warnings = warnings
         }
     }
 
@@ -221,7 +225,7 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     }
 
     var program = Program(decls: files.flatMap(\.decls), imports: files.flatMap(\.imports))
-    // The pre-prelude, pre-merge surface — the interface + `.bir` own-name set are taken from it.
+    // The pre-prelude, pre-merge surface — the `.bir` own-name set is taken from it.
     let ownSurface = program
 
     // MARK: Visibility over the loaded dependencies
@@ -469,7 +473,8 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
                         gcRecordLevel: ["off": 0, "limited": 1, "full": 2][jobSettings.choice("gc.record")]!,
                         gcPlan: gcPlanId(jobSettings),
                         runtimeTier: job.runtimeSubsetByMembership || jobSettings.bool("test.runtime_prelude")
-                            || jobSettings.bool("test.runtime_tier"))
+                            || jobSettings.bool("test.runtime_tier"),
+                        builtinTier: options.compilingPrelude)
         let result = sema.check()
         checkExhaustiveness(result.module, into: result.diagnostics)
         return result
@@ -488,9 +493,11 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
 
     let factStore = collectFacts(semaResult.module)
 
-    // The module's interface, from the pre-merge surface, carrying the inferred facts.
+    // The module's interface, from the merged program, so a type's members and conformances declared in an
+    // extension cross with the type; the declarations of other files (a prepended prelude) stay out by file. It
+    // carries the inferred facts.
     let ownFiles = Set(job.files)
-    var iface = buildInterface(ownSurface, package: job.packageName, modulePath: job.origin, ownFiles: ownFiles,
+    var iface = buildInterface(program, package: job.packageName, modulePath: job.origin, ownFiles: ownFiles,
                                facts: factStore, whiteBox: job.whiteBox,
                                reexportModulePath: { imp in target(of: imp).map { $0.split(separator: "/").map(String.init) } })
     iface.foreignTypes = foreignTypeOrigins(iface)
@@ -610,6 +617,9 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     case "graph_precise": optimizer.escapeProvider = .graphPrecise
     default: optimizer.escapeProvider = .legacy
     }
+    // `lint.copies`: each array write that copies because of a copy earlier in its function, as a warning.
+    let lintDiags = DiagnosticSink()
+    let lint: SSAPass? = jobSettings.bool("lint.copies") ? CopyLint(ownFiles: ownFiles, into: lintDiags) : nil
     let err: String?
     if job.product == .binary {
         let emitLLVM = debugStem != nil && (options.llvm || options.stopAt == .llvm)
@@ -620,7 +630,7 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
                          weakOriginFiles: weakOrigins, homeModule: job.origin,
                          dependencyModules: job.dependencies.map(\.origin),
                          isRuntimePackage: job.runtimeSubsetByMembership, facts: store, optimizer: optimizer,
-                         gcRecordLevel: gcRecordLevel, gcPlan: gcPlan)
+                         gcRecordLevel: gcRecordLevel, gcPlan: gcPlan, lint: lint)
         if err == nil, emitLLVM { fputs(debugStem! + ".ll\n", stderr) }
     } else {
         err = emitObject(gen.module, from: monoModule, to: job.outputs.object, optimize: jobSettings.optimize,
@@ -629,9 +639,17 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
                          weakOriginFiles: weakOrigins, emitTypeMaps: false,
                          homeModule: job.origin, dependencyModules: job.dependencies.map(\.origin),
                          isRuntimePackage: job.runtimeSubsetByMembership, facts: store, optimizer: optimizer,
-                         gcRecordLevel: gcRecordLevel, gcPlan: gcPlan)
+                         gcRecordLevel: gcRecordLevel, gcPlan: gcPlan, lint: lint)
     }
     if let err { fputs("error: \(err)\n", stderr); return false }
+    let warnings = lintDiags.isEmpty ? "" : lintDiags.render() + "\n"
+    if let path = job.outputs.warnings {
+        guard (try? warnings.write(toFile: path, atomically: true, encoding: .utf8)) != nil else {
+            fputs("error: cannot write '\(path)'\n", stderr); return false
+        }
+    } else if !warnings.isEmpty {
+        fputs(warnings, stderr)
+    }
     return true
 }
 

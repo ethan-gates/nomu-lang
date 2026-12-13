@@ -11,12 +11,14 @@
 class Box {
   var v: Int
 }
-fun fill(xs: Array<Box>, n: Int) {
+fun fill(xs: Array<Box>, n: Int) -> Array<Box> {
+  var ys = xs
   var i = 0
   while i < n {
-    xs[i % 100] = Box(v: i)
+    ys[i % 100] = Box(v: i)
     i = i + 1
   }
+  return ys
 }
 // Whether cycle `c` holds a record of `kind` with id `id`.
 fun has(rec: RawPtr, c: Int, kind: Int, id: Int) -> Bool {
@@ -85,7 +87,7 @@ fun main() {
     xs.append(Box(v: 0))
     w = w + 1
   }
-  fill(xs, 300000)
+  xs = fill(xs, 300000)
   let rec = rtRecSpace()
   // (kind, trigger) pairs seen, as kind * 10 + trigger, each with whether all its cycles checked out.
   var seen: Array<Int> = []

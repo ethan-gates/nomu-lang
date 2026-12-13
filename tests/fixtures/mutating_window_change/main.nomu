@@ -1,0 +1,19 @@
+// A mutating call on an element writes the array's buffer in place while its code runs (task 276). Code in that
+// window that changes the array through another path, here the class holding it, traps on the buffer's exclusive bit.
+struct Cell {
+  var v: Int
+  fun poke(h: Holder) {
+    v = v + 1
+    h.cells.append(Cell(v: 9))
+  }
+}
+
+class Holder {
+  var cells: Array<Cell>
+}
+
+fun main() {
+  let h = Holder(cells: [Cell(v: 0), Cell(v: 1)])
+  h.cells[0].poke(h: h)
+  print("unreachable\n")
+}

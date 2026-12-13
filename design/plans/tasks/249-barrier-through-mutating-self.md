@@ -1,7 +1,7 @@
 # Write barrier for stores through a `mutating` receiver
 
 **Avenue:** Risk · **Type/Lifecycle:** `correctness · gc · needs-investigation` · **Size:** S–M ·
-**Status:** not reachable today · **Source:** [104](104-fiber-stack-strategy.md).3.6's audit of what points
+**Status:** done by [276](276-copy-on-write-collections.md).5.1 · **Source:** [104](104-fiber-stack-strategy.md).3.6's audit of what points
 into a fiber's stack
 
 ## The question
@@ -37,3 +37,10 @@ The scenario cannot be written today: a mutating call on a class's struct field 
 method on an immutable value"), from outside and from a method of the class. If that is allowed later, this applies:
 `structAddr` now reports the owning heap object (`addrOwner`), which gives the call site the base to remember. The
 plain store, `b.v.s = x`, had the same gap and is fixed (251.10).
+
+## Status from 276
+
+Done by 276.5.1, which made the scenario reachable (276.5.2 allows mutating calls on fields and elements). A mutating
+method receives the object holding `self` along with its offset, and a reference stored through `self` takes the
+barrier on that object after a heap-range test, since the object may be a stack slot with no header. The scenario
+is in `tests/fixtures/mutating_receivers`, whose stress leg crashes without the barrier.

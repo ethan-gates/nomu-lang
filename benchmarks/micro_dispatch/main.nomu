@@ -2,7 +2,7 @@
 // constructed concrete `Sq` as `any Shape` and dispatches `area()` through the witness.
 // With the tier on (devirt → inline → EA), the box is locally constructed, so the call
 // devirtualizes to `m:Sq:area`, inlines to `s * s`, and the now-dead box promotes/DCEs —
-// the loop body collapses to `acc + i * i`. Passes off: a heap box + indirect call each pass.
+// the loop body collapses to `acc &+ i * i`. Passes off: a heap box + indirect call each pass.
 interface Shape {
     fun area() -> Int
 }
@@ -15,7 +15,7 @@ fun main() {
     var i = 0
     while i < 20000000 {
         let d: any Shape = Sq(s: i)
-        acc = acc + d.area()
+        acc = acc &+ d.area()   // the sum of squares passes Int.max: it wraps
         i = i + 1
     }
     print(acc)

@@ -1,7 +1,8 @@
 # A body that ends without `return` compiles and traps
 
-**Avenue:** Risk · **Type/Lifecycle:** `compiler · bug` · **Size:** S · **Status:** not started ·
-**Source:** found while testing [253](253-finish-generics.md) 253.3.6.
+**Avenue:** Risk · **Type/Lifecycle:** `compiler · bug` · **Size:** S · **Status:** superseded by
+[279](279-single-expression-bodies.md): a single-expression body returns its value, and 266.1's error covers
+the other bodies (279.2) · **Source:** found while testing [253](253-finish-generics.md) 253.3.6.
 
 ## What
 

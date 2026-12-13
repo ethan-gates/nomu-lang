@@ -255,8 +255,8 @@ public struct Typechecker {
             break
         case .assign(let lhs, _, let span):
             rejectLetTarget(lhs, lets: lets, span: span)
-        case .compoundAssign(let lhs, _, let span):
-            rejectLetTarget(lhs, lets: lets, span: span)
+        case .compoundAssign:
+            break   // a type's own compound operator is a call, not an assignment; Sema rejects a `let` target it assigns
         case .ifStmt(let s):
             checkBlock(s.thenBody, lets: lets)
             if let elseBody = s.elseBody { checkBlock(elseBody, lets: lets) }

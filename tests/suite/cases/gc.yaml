@@ -575,7 +575,7 @@ cases:
       escape: false
       rt_prelude: true
     expect:
-      stdout: "TOTAL 5\nLIVE 0 1\nLIVE 1 1\nLIVE 2 3\nFP 219055701645145072\n"
+      stdout: "TOTAL 4\nLIVE 0 0\nLIVE 1 3\nLIVE 2 1\nFP 156878319082112644\n"
     carriers: []
 
   - name: walk-mark
@@ -584,7 +584,7 @@ cases:
       escape: false
       rt_prelude: true
     expect:
-      stdout: "nroots 1 total 4\nFP 156878319082112616\n30\n"
+      stdout: "nroots 1 total 3\nFP 125311340242419229\n30\n"
     carriers: []
 
   - name: walk-multiframe
@@ -685,9 +685,9 @@ cases:
         min: 10
     report_metrics:
       - path: allocation.objects
-        equals: 200009
+        equals: 200007
       - path: allocation.bytes
-        equals: 3204216
+        equals: 3204232
       - path: promotion.objects
         min: 100
         max: 400
@@ -708,9 +708,9 @@ cases:
       - 4
     report_metrics:
       - path: allocation.objects
-        equals: 200009
+        equals: 200007
       - path: allocation.bytes
-        equals: 3204216
+        equals: 3204232
 
   - name: gc-record-limited-shape
     fixture: tests/fixtures/gc_record_full
@@ -959,7 +959,7 @@ cases:
     compile_settings:
       rt_prelude: true
     expect:
-      stdout: "TOTAL 52\nLINECHECK 0\nLINES>0 1\n"
+      stdout: "TOTAL 51\nLINECHECK 0\nLINES>0 1\n"
     carriers: []
     iterations: 2
 

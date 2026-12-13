@@ -192,7 +192,8 @@ private func verifyFunction(_ f: SSAFunction, _ shapes: ShapeEnv,
     // a `stackAlloc` slot (a scanned root); a store whose address is a `fieldAddr` off an `alloc` is a
     // heap-object store and needs a `writeBarrier` for the same object+value in the block. (I8 is this
     // holding after any store-moving transform.) Array element stores go through the `__arraySet`
-    // builtin, not `store`, so `elementAddr` is not treated as a heap-field store here.
+    // builtin, or through an element modify access's `elementAddr`, whose store carries a barrier on the
+    // buffer; `elementAddr` is not treated as a heap-field store here.
     for blk in f.blocks {
         var barriered = Set<String>()   // "object.id:value.id" seen so far in this block
         var young = Set<Int>()          // allocated in this block with no safepoint since

@@ -5,9 +5,13 @@ import support
 // binary and unary operators, reached from expression checking.
 //
 //   • Arithmetic / bitwise / shift produce the operand type (both sides must match, no implicit
-//     conversion); comparison / equality / logical produce Bool.
+//     conversion); comparison / equality / logical produce Bool. Wrapping arithmetic (`&+ &- &*`) and
+//     the masking shifts (`&<< &>>`) are integer-only; what traps and what wraps is the egress's
+//     (`EgressArithmetic`).
 //   • Unary `-x` / `!x` / `~x` desugar to a binary form so no unary node reaches NOIR.
 //   • A bare integer literal opposite a UInt8/UInt64 operand adopts that type (range-checked).
+//
+// An operand of a user type makes the operator a call of an operator function instead (`OperatorCalls`).
 //
 // A capability namespace over `Sema`. The pure classifier / literal-adoption helpers take no
 // `Sema`; `binaryResult` and `checkComparison` read diagnostics (`borrowing Sema`); `checkUnary`
@@ -30,17 +34,18 @@ enum TypeChecks {
                 return lok ? lhs.type : .int
             }
             return lok ? lhs.type : (rok ? rhs.type : .int)
-        case .bitAnd, .bitOr, .bitXor, .shl, .shr:
-            // Bitwise and shift are integer-only (Int or UInt8), operands the same type. `>>` is an
-            // arithmetic shift on the signed Int and a logical shift on the unsigned UInt8 (egress).
+        case .bitAnd, .bitOr, .bitXor, .shl, .shr, .maskShl, .maskShr, .wrapAdd, .wrapSub, .wrapMul:
+            // Bitwise, shift and wrapping arithmetic are integer-only, operands the same type. `>>` is an
+            // arithmetic shift on the signed Int and a logical shift on the unsigned ones (egress).
+            let what = [.wrapAdd, .wrapSub, .wrapMul].contains(op) ? "wrapping arithmetic" : "bitwise and shift operators"
             func integral(_ t: Type, _ span: Span) -> Bool {
                 if t == .int || t == .uint8 || t == .uint64 { return true }
-                if t != .error { s.diags.error("bitwise and shift operators require Int, UInt8, or UInt64, got '\(t)'", at: span) }
+                if t != .error { s.diags.error("\(what) require\(what.hasSuffix("s") ? "" : "s") Int, UInt8, or UInt64, got '\(t)'", at: span) }
                 return false
             }
             let lok = integral(lhs.type, lhs.span), rok = integral(rhs.type, rhs.span)
             if lok && rok && lhs.type != rhs.type {
-                s.diags.error("bitwise operands must match: '\(lhs.type)' and '\(rhs.type)' (no implicit conversion)", at: lhs.span)
+                s.diags.error("'\(op.spelling)' operands must match: '\(lhs.type)' and '\(rhs.type)' (no implicit conversion)", at: lhs.span)
                 return lok ? lhs.type : .int
             }
             return lok ? lhs.type : (rok ? rhs.type : .int)
@@ -77,17 +82,24 @@ enum TypeChecks {
     // for the value ops (`-`, `~`) so a UInt8 context reaches its literal.
     static func checkUnary(_ s: inout Sema, _ op: UnaryOp, _ operand: Expr, at span: Span, expected: Type?) -> NOIRExpr {
         let x = NOIRGen.checkExpr(&s, operand, expected: expected)
+        // On a user type the operator is a call of its prefix operator function.
+        if OperatorCalls.isUserOperand(x.type) { return OperatorCalls.callPrefix(&s, op, x, at: span) }
         switch op {
         case .neg:
             switch x.type {
-            case .int, .uint8, .uint64:
+            case .int:
+                // `0 - x`, so negating `Int.min` traps as any overflow does.
                 let zero = NOIRExpr(type: x.type, span: span, kind: .intLit(0))
                 return NOIRExpr(type: x.type, span: span, kind: .binary(.sub, zero, x))
+            case .uint8, .uint64:
+                // An unsigned value has no negation: `0 - x` traps for all but 0. `0 &- x` wraps.
+                s.diags.error("unary '-' requires Int or Double, got '\(x.type)' (an unsigned value has no negation; '0 &- x' wraps)", at: span)
+                return NOIRExpr(type: .error, span: span, kind: .intLit(0))
             case .double:
                 let zero = NOIRExpr(type: .double, span: span, kind: .doubleLit(0))
                 return NOIRExpr(type: .double, span: span, kind: .binary(.sub, zero, x))
             default:
-                if x.type != .error { s.diags.error("unary '-' requires Int, UInt8, or Double, got '\(x.type)'", at: span) }
+                if x.type != .error { s.diags.error("unary '-' requires Int or Double, got '\(x.type)'", at: span) }
                 return NOIRExpr(type: .error, span: span, kind: .intLit(0))
             }
         case .not:
@@ -132,9 +144,9 @@ enum TypeChecks {
         return (lhs, rhs)
     }
 
-    // Comparison operators are numeric-only for now (a holistic operator design comes later).
-    // Relational (`< > <= >=`) allows Int/Double; equality (`== !=`) also allows Bool. Both sides
-    // must be the same type. Strings compare with `.eq`, not `==`; aggregates have no operator yet.
+    // Comparison of two scalars: relational (`< > <= >=`) on the numbers; equality (`== !=`) also on
+    // Bool. Both sides must be the same type. A user type's comparisons, `String`'s among them, are its
+    // operator functions (`OperatorCalls`).
     static func checkComparison(_ s: borrowing Sema, _ lhs: NOIRExpr, _ rhs: NOIRExpr, equality: Bool, at span: Span) {
         if lhs.type == .error || rhs.type == .error { return }
         let allowed: [Type] = equality ? [.int, .uint8, .uint64, .double, .bool] : [.int, .uint8, .uint64, .double]

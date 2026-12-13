@@ -20,7 +20,12 @@ enum GenericInference {
 
     // MARK: - Generic function calls (M5 5.2.2)
 
-    static func checkGenericCall(_ s: inout Sema, _ name: String, _ sig: Sema.FnSig, _ args: [NOIRArg], at span: Span, expected: Type? = nil) -> NOIRExpr {
+    // `shown` names the callee in diagnostics where `name` is not how a program writes it (`Box.make` for a static
+    // method of an imported `Box`).
+    static func checkGenericCall(_ s: inout Sema, _ name: String, _ sig: Sema.FnSig, _ args: [NOIRArg], at span: Span,
+                                 expected: Type? = nil, shown: String? = nil) -> NOIRExpr {
+        let callee = name
+        let name = shown ?? name
         if args.count != sig.params.count {
             s.diags.error("function '\(name)' expects \(sig.params.count) argument(s), got \(args.count)", at: span)
         }
@@ -56,7 +61,7 @@ enum GenericInference {
         let typeArgs = sig.generics.map { subst[$0.name] ?? .error }
         let calleeType = Type.function(params: sig.params, ret: sig.ret)
         return NOIRExpr(type: s.substitute(sig.ret, subst), span: span,
-                      kind: .call(callee: NOIRGen.irVar(name, calleeType, span), args: args, typeArgs: typeArgs))
+                      kind: .call(callee: NOIRGen.irVar(callee, calleeType, span), args: args, typeArgs: typeArgs))
     }
 
     // A generic call's arguments, each checked against its parameter as far as it is known: the type parameters the
@@ -142,6 +147,8 @@ enum GenericInference {
     // specializes to a concrete `T` — no witness required (M5 5.6).
     static func typeConforms(_ s: inout Sema, _ t: Type, to iface: String) -> Bool {
         if case .named(let tn, _) = t { return s.allConformsTo[tn]?.contains(iface) == true }
+        // A scalar conforms through its declaration.
+        if let decl = s.scalarDecl(t) { return s.allConformsTo[decl]?.contains(iface) == true }
         // A generic type's conformance is declared on its template and holds for every application of it.
         if case .generic(let base, _) = t { return s.allConformsTo[base]?.contains(iface) == true }
         // A bound type parameter satisfies a bound it declares, directly or by refinement — so a
@@ -266,12 +273,49 @@ enum GenericInference {
     // A generic type's method signature at an instantiation `Base<args>`: each param/return type is
     // resolved with the type's own generic params in scope (so a bare `T` becomes `.typeParam`), then
     // substituted to the concrete arguments. Mirrors `genericMemberType` for fields (task 151).
+    // A method's own type parameters stay type parameters, for the call to infer.
     static func genericMethodSig(_ s: inout Sema, _ base: String, _ args: [Type], _ m: FuncDecl) -> (params: [Type], ret: Type) {
         let gens = genericParamsOf(&s, base)
-        let saved = s.genericScope, savedCheck = s.checksSharedArgs; s.genericScope = Set(gens.map(\.name)); s.checksSharedArgs = false
+        let saved = s.genericScope, savedCheck = s.checksSharedArgs
+        s.genericScope = Set(gens.map(\.name) + m.generics.map(\.name)); s.checksSharedArgs = false
         defer { s.genericScope = saved; s.checksSharedArgs = savedCheck }
         let subst = genericSubst(&s, base, args)
         return (m.params.map { s.substitute(s.resolve($0.type), subst) }, s.substitute(s.resolve(m.returnType), subst))
+    }
+
+    // A non-generic type's method with its own type parameters: its signature, those parameters in scope.
+    static func ownGenericSig(_ s: inout Sema, _ m: FuncDecl) -> (params: [Type], ret: Type) {
+        let saved = s.genericScope, savedCheck = s.checksSharedArgs
+        s.genericScope = s.genericScope.union(m.generics.map(\.name)); s.checksSharedArgs = false
+        defer { s.genericScope = saved; s.checksSharedArgs = savedCheck }
+        return (m.params.map { s.resolve($0.type) }, s.resolve(m.returnType))
+    }
+
+    // A call of method `m` with its own type parameters on `recv`, `params` and `ret` its signature with the
+    // receiver's type arguments substituted: the method's are inferred as a generic function's are, from the
+    // arguments and then the expected type, and ride on the call for monomorphization to name its specialization.
+    static func genericMethodCall(_ s: inout Sema, _ recv: NOIRExpr, _ m: FuncDecl, params: [Type], ret: Type,
+                                  _ args: [Arg], expected: Type?, at span: Span) -> NOIRExpr {
+        let sig = Sema.FnSig(params: params, ret: ret, generics: m.generics)
+        let irArgs = checkGenericCallArgs(&s, sig, args, expected: expected, at: span)
+        let call = checkGenericCall(&s, m.name, sig, irArgs, at: span, expected: expected)
+        guard case .call(_, let callArgs, let typeArgs) = call.kind else { return call }
+        return NOIRExpr(type: call.type, span: span,
+                        kind: .methodCall(receiver: recv, method: m.name, args: callArgs.map(\.value), typeArgs: typeArgs))
+    }
+
+    // A static method's call whose type parameters (its type's not written, and its own) are inferred: as a generic
+    // function's, then with its callee typed at the inferred instantiation, as the explicit form's is (an imported
+    // type's compiled-once call needs that).
+    static func inferStaticCall(_ s: inout Sema, _ name: String, shown: String, _ sig: Sema.FnSig, _ args: [Arg],
+                                expected: Type?, at span: Span) -> NOIRExpr {
+        let irArgs = checkGenericCallArgs(&s, sig, args, expected: expected, at: span)
+        let call = checkGenericCall(&s, name, sig, irArgs, at: span, expected: expected, shown: shown)
+        guard case .call(_, let callArgs, let inferred) = call.kind, !inferred.contains(.error) else { return call }
+        let subst = Dictionary(uniqueKeysWithValues: zip(sig.generics.map(\.name), inferred))
+        let calleeType = Type.function(params: sig.params.map { s.substitute($0, subst) }, ret: s.substitute(sig.ret, subst))
+        return NOIRExpr(type: call.type, span: span,
+                        kind: .call(callee: NOIRGen.irVar(name, calleeType, span), args: callArgs, typeArgs: inferred))
     }
 
     // A field read on `Box<Int>`: resolve the field's declared type with the type's parameters

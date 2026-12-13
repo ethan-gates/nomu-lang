@@ -550,13 +550,13 @@ fun rtFaultPutDec(buf: RawPtr, n: Int, v: Int) -> Int {
   if x < 0 {
     buf.store(45.uint8, toByteOffset: m)
     m = m + 1
-    x = 0 - x
+    x = 0 &- x   // wraps for Int.min: a fault report must not trap
   }
   var digits = 1
   var p = 10
   while p <= x && digits < 19 {
     digits = digits + 1
-    p = p * 10
+    p = p &* 10   // past 10^18 it wraps, and the loop ends at 19 digits
   }
   var i = digits - 1
   while i >= 0 {

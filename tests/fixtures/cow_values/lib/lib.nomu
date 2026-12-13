@@ -1,0 +1,21 @@
+// Copies of `T` in compiled-once bodies. With `T` an array, or a struct holding one, a copy shares the buffer, so
+// the copy marks it through the value witness table, and a later mutation through either holder copies first.
+package struct Two<T> {
+    let a: T
+    let b: T
+}
+
+package fun twice<T>(x: T) -> Two<T> {
+    return Two(a: x, b: x)
+}
+
+package fun kept<T>(x: T) -> Array<T> {
+    var out: Array<T> = []
+    out.append(x)
+    out.append(x)
+    return out
+}
+
+package fun firstOf<T>(t: Two<T>) -> T {
+    return t.a
+}

@@ -1,0 +1,103 @@
+// Operator functions declared in a struct, an extension of it, an enum, a class and a generic struct, all `package`,
+// so a module importing them reads them from this module's interface and calls them across the boundary.
+
+package struct Vec {
+    let x: Double
+    let y: Double
+
+    static fun +(lhs: Vec, rhs: Vec) -> Vec {
+        return Vec(x: lhs.x + rhs.x, y: lhs.y + rhs.y)
+    }
+
+    static fun -(lhs: Vec, rhs: Vec) -> Vec {
+        return Vec(x: lhs.x - rhs.x, y: lhs.y - rhs.y)
+    }
+
+    static fun -(v: Vec) -> Vec {
+        return Vec(x: 0.0 - v.x, y: 0.0 - v.y)
+    }
+
+    static fun *(lhs: Vec, rhs: Double) -> Vec {
+        return Vec(x: lhs.x * rhs, y: lhs.y * rhs)
+    }
+
+    static fun *(lhs: Double, rhs: Vec) -> Vec {
+        return Vec(x: lhs * rhs.x, y: lhs * rhs.y)
+    }
+
+    static fun ==(lhs: Vec, rhs: Vec) -> Bool {
+        return lhs.x == rhs.x && lhs.y == rhs.y
+    }
+}
+
+extension Vec {
+    static fun <(lhs: Vec, rhs: Vec) -> Bool {
+        return lhs.x * lhs.x + lhs.y * lhs.y < rhs.x * rhs.x + rhs.y * rhs.y
+    }
+
+    static fun <<(lhs: Vec, rhs: Int) -> Vec {
+        var v = lhs
+        var i = 0
+        while i < rhs {
+            v = v * 2.0
+            i = i + 1
+        }
+        return v
+    }
+
+    static fun scale(v: Vec, by: Double) -> Vec {
+        return Vec(x: v.x * by, y: v.y * by)
+    }
+}
+
+package struct Acc {
+    var sum: Int
+
+    fun +=(n: Int) {
+        sum = sum + n
+    }
+}
+
+package enum Bit {
+    case zero
+    case one
+
+    static fun ~(b: Bit) -> Bit {
+        switch b {
+        case .zero: return .one
+        case .one: return .zero
+        }
+    }
+
+    static fun ==(lhs: Bit, rhs: Bit) -> Bool {
+        switch lhs {
+        case .zero:
+            switch rhs {
+            case .zero: return true
+            case .one: return false
+            }
+        case .one:
+            switch rhs {
+            case .zero: return false
+            case .one: return true
+            }
+        }
+    }
+}
+
+package class Counter {
+    var n: Int
+
+    static fun +(lhs: Counter, rhs: Int) -> Counter {
+        return Counter(n: lhs.n + rhs)
+    }
+}
+
+package struct Pair<T> {
+    let a: T
+    let b: T
+
+    static fun +(lhs: Pair<T>, rhs: Pair<T>) -> Pair<T> {
+        return Pair<T>(a: lhs.a, b: rhs.b)
+    }
+}

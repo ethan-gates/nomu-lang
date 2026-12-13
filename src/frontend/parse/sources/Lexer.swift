@@ -115,10 +115,17 @@ public struct Lexer {
             return .plus
         case 0x2D:                    // -
             if peek() == 0x3E { pos += 1; return .arrow }    // >
+            if peek() == 0x3D { pos += 1; return .minusEq }  // =
             return .minus
-        case 0x2A: return .star       // *
-        case 0x2F: return .slash      // /
-        case 0x25: return .percent    // %
+        case 0x2A:                    // *
+            if peek() == 0x3D { pos += 1; return .starEq }
+            return .star
+        case 0x2F:                    // /
+            if peek() == 0x3D { pos += 1; return .slashEq }
+            return .slash
+        case 0x25:                    // %
+            if peek() == 0x3D { pos += 1; return .percentEq }
+            return .percent
         case 0x3D:                    // =
             if peek() == 0x3D { pos += 1; return .eqEq }
             return .eq
@@ -133,11 +140,22 @@ public struct Lexer {
             return .gt
         case 0x26:                    // &
             if peek() == 0x26 { pos += 1; return .ampAmp }   // && logical-and
+            if peek() == 0x3D { pos += 1; return .ampEq }
+            // `&+ &- &*`, and their compound forms: the wrapping operators.
+            for (c, op, opEq) in [(UInt8(0x2B), TokenKind.ampPlus, TokenKind.ampPlusEq),
+                                  (0x2D, .ampMinus, .ampMinusEq), (0x2A, .ampStar, .ampStarEq)] where peek() == c {
+                pos += 1
+                if peek() == 0x3D { pos += 1; return opEq }
+                return op
+            }
             return .amp
         case 0x7C:                    // |
             if peek() == 0x7C { pos += 1; return .pipePipe } // || logical-or
+            if peek() == 0x3D { pos += 1; return .pipeEq }
             return .pipe
-        case 0x5E: return .caret      // ^
+        case 0x5E:                    // ^
+            if peek() == 0x3D { pos += 1; return .caretEq }
+            return .caret
         case 0x7E: return .tilde      // ~
         default:
             // Unhandled. A non-ASCII byte begins a multibyte scalar, which appears only in comments and
@@ -190,7 +208,12 @@ public struct Lexer {
                 pos += 1                            // skip the stray '.' so it doesn't cascade
             }
         }
-        return .intLit(Int(slice(start, digitsEnd))!)
+        // Literals are stored as `Int`, so one past its range is an error (`~0` makes a `UInt64`'s all-ones).
+        guard let v = Int(slice(start, digitsEnd)) else {
+            error("integer literal '\(slice(start, digitsEnd))' is too large: a literal is at most 9223372036854775807", at: start)
+            return .intLit(0)
+        }
+        return .intLit(v)
     }
 
     private mutating func lexIdent() -> TokenKind {

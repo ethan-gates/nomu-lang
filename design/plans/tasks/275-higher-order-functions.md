@@ -1,7 +1,8 @@
 # Higher-order function design
 
 **Avenue:** Usability · **Type/Lifecycle:** `language-feature · needs-design` · **Size:** M · **Status:** design decided and committed (275.1–275.6); F4 and F6 settled under copy-on-write collections after
-123's no-go · **Source:** split from
+123's no-go. Implementation is deferred off the LXR chain until after the benchmark: it adds no test of the core
+hypothesis · **Source:** split from
 [123](123-move-semantics.md)'s architecture work.
 
 ## What
@@ -258,7 +259,8 @@ collections.
   - **F6 is moot:** with no borrows, stage closures capture as all closures do (`concurrency.md` §6), and closure
     literals passed to stages are inlined (principle 5).
 
-Implementation is a separate task, after 276 and 269.1.
+Implementation is a separate task, after 276 and 269.1. The compile-time conflict error for code an in-place mutation
+runs while it writes the buffer ([276](276-copy-on-write-collections.md).5.4) lands with it.
 
 ## Refs
 

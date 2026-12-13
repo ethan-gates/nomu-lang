@@ -1,16 +1,20 @@
-// Nomu standard library — std/math (task 174). Integer helpers; `import std/math`.
+// Nomu standard library — std/math (task 174). Numeric helpers; `import std/math`.
+
+import pkg/prelude
 
 public fun abs(n: Int) -> Int {
     if n < 0 { return -n }
     return n
 }
 
-public fun max(a: Int, b: Int) -> Int {
-    if a > b { return a }
-    return b
+// The larger of two values, `b` when they are equal; over any `Comparable`, the scalars and `String` among them.
+public fun max<T: Comparable>(a: T, b: T) -> T {
+    if b >= a { return b }
+    return a
 }
 
-public fun min(a: Int, b: Int) -> Int {
-    if a < b { return a }
-    return b
+// The smaller of two values, `a` when they are equal.
+public fun min<T: Comparable>(a: T, b: T) -> T {
+    if b < a { return b }
+    return a
 }

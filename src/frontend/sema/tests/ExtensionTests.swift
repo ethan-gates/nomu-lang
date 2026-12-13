@@ -87,7 +87,7 @@ final class ExtensionTests: XCTestCase {
         XCTAssertTrue(r.diagnostics.isEmpty, r.diagnostics.render())
         guard case .funcDecl(let f) = r.module.decls[1],
               case .ret(let e?) = f.body[0].kind,
-              case .methodCall(_, let method, _) = e.kind else { XCTFail(); return }
+              case .methodCall(_, let method, _, _) = e.kind else { XCTFail(); return }
         XCTAssertEqual(method, "area")
         XCTAssertEqual(e.type, .int)
     }

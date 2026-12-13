@@ -1,0 +1,123 @@
+// Copy-on-write collections: the exclusive-access trap and the copy report (task 276). Part of the `runtime` module;
+// see README.md.
+//
+// A buffer's header word carries three copy-on-write bits (`collect.nomu` has the whole layout): shared (37),
+// lent (38) and exclusive (39). Generated code sets and tests them; a mutation copies a buffer carrying the shared
+// or lent bit first, and traps on the exclusive bit.
+
+// A collection copied, changed or replaced while a mutating call writes it in place and runs code that reaches it:
+// generated code tests a buffer's exclusive bit where a mutation copies a marked buffer and where a copy marks one,
+// and after the call checks that the place still holds the buffer, calling this when either fails. Never returns. Its
+// calls are gc-leaf.
+fun rtExclusiveTrap() {
+  Runtime.fatal("fatal error: a collection was copied or changed while a mutation of it was in progress")
+}
+
+// The copy report (`NOMU_COPY_REPORT=1`): the copies a mutation makes of a marked buffer, counted by the call site
+// that made them and printed when the program ends. Generated code calls rtCopyNote where it copies a buffer carrying
+// the shared or lent bit; the site is that call's return address, which `nomu run` and `nomu tool symbolize` name
+// with the binary's debug info, as they name a crash report's frames (`fault.nomu`). The lines go to the file
+// `NOMU_CRASH_REPORT` names when it names one (`nomu run` sets it), else to stderr:
+//   nomu-copy: image: 6F1C…-…  0x0000000100000000      build ID (LC_UUID), load address
+//   nomu-copy: site 0x… 2000 8388608                   a site, its copies and the bytes they copied
+//   nomu-copy: other 3 96                               the copies of sites past the table's room
+//   nomu-copy: end
+// The copy report sees every copy a run makes, where the copy lint (`lint.copies`) names only the writes a copy in
+// the same function makes copy.
+
+// NOMU_COPY_REPORT: 1 counts copies by site and prints them when the program ends; off unless set.
+// The table: rtCopySites entries of { site, copies, bytes }, then one for the sites past them. A site claims its
+// entry with a compare-and-swap and counts with atomic adds, so carriers count at once. Null when off.
+let rtCopyTable = rtCopyTableNew()
+
+fun rtCopySites() -> Int {
+  return 4096
+}
+
+fun rtCopyTableNew() -> RawPtr {
+  let name = RawPtr.alloc(bytes: 32, align: 8)
+  if rtEnvParseInt(rtEnvValue(name, Runtime.copyLiteral(to: name, "NOMU_COPY_REPORT"))) <= 0 {
+    return RawPtr.null
+  }
+  let bytes = (rtCopySites() + 1) * 24
+  let table = RawPtr.alloc(bytes: bytes, align: 8)
+  table.zeroBytes(bytes)
+  return table
+}
+
+// A copy of `bytes` bytes, counted against the return address: the generated code's copy. Returns at once when the
+// report is off. Its calls are gc-leaf: it takes no stop and allocates nothing.
+fun rtCopyNote(bytes: Int) {
+  let table = rtCopyTable
+  if table.isNull || bytes == 0 {
+    return
+  }
+  let site = Runtime.gcReturnAddr()
+  let cap = rtCopySites()
+  var i = (((site >> 2) &* 7046029254386353131) >> 40) & (cap - 1)   // a multiplicative hash: it wraps
+  var probes = 0
+  while probes < cap {
+    let was: Int = table.atomicCas(0, site, atByteOffset: i * 24)
+    if was == 0 || was == site {
+      rtCopyCount(table, i, bytes)
+      return
+    }
+    i = (i + 1) & (cap - 1)
+    probes = probes + 1
+  }
+  rtCopyCount(table, cap, bytes)
+}
+
+fun rtCopyCount(table: RawPtr, i: Int, bytes: Int) {
+  let copies: Int = table.atomicFetchAdd(1, atByteOffset: i * 24 + 8)
+  let total: Int = table.atomicFetchAdd(bytes, atByteOffset: i * 24 + 16)
+}
+
+// The report, when the program ends (rtSchedFinish). A fiber still running may count a copy after its line.
+fun rtCopyReportPrint() {
+  let table = rtCopyTable
+  var fd = 2
+  let first: UInt8 = rtFaultReportPath.load(fromByteOffset: 0)
+  if first.int != 0 {
+    fd = Runtime.createFile(path: rtFaultReportPath, mode: 420)
+    if fd < 0 {
+      fd = 2
+    }
+  }
+  let buf = RawPtr.alloc(bytes: 256, align: 8)
+  var n = Runtime.copyLiteral(to: buf, "nomu-copy: image: ")
+  let header = Runtime.imageHeader()
+  n = rtFaultPutUUID(buf, n, header)
+  n = n + Runtime.copyLiteral(to: buf.advanced(by: n), " ")
+  n = rtFaultPutHex(buf, n, header.toInt())
+  n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "\n")
+  Runtime.writeFd(fd: fd, buf: buf, count: n)
+  let cap = rtCopySites()
+  var i = 0
+  while i <= cap {
+    let site: Int = table.atomicLoad(fromByteOffset: i * 24)
+    let copies: Int = table.atomicLoad(fromByteOffset: i * 24 + 8)
+    if copies > 0 {
+      if i == cap {
+        n = Runtime.copyLiteral(to: buf, "nomu-copy: other ")
+      } else {
+        n = Runtime.copyLiteral(to: buf, "nomu-copy: site ")
+        n = rtFaultPutHex(buf, n, site)
+        n = n + Runtime.copyLiteral(to: buf.advanced(by: n), " ")
+      }
+      n = rtFaultPutDec(buf, n, copies)
+      n = n + Runtime.copyLiteral(to: buf.advanced(by: n), " ")
+      let total: Int = table.atomicLoad(fromByteOffset: i * 24 + 16)
+      n = rtFaultPutDec(buf, n, total)
+      n = n + Runtime.copyLiteral(to: buf.advanced(by: n), "\n")
+      Runtime.writeFd(fd: fd, buf: buf, count: n)
+    }
+    i = i + 1
+  }
+  n = Runtime.copyLiteral(to: buf, "nomu-copy: end\n")
+  Runtime.writeFd(fd: fd, buf: buf, count: n)
+  buf.free()
+  if fd != 2 {
+    Runtime.closeFd(fd: fd)
+  }
+}
