@@ -1,0 +1,122 @@
+// Associated-type diagnostics (task 118): one fixture holds them all, each suite case finds one.
+
+interface Cursor {
+    type Element
+    fun next() -> Option<Element>
+}
+
+interface Source {
+    type Iter: Cursor
+    fun iterator() -> Iter
+}
+
+struct NoBinding: Cursor {
+    fun next() -> Option<Int> { return .none }
+}
+
+struct WrongBound: Source {
+    type Iter = Int
+    fun iterator() -> Int { return 0 }
+}
+
+struct Extra: Cursor {
+    type Element = Int
+    type Other = Bool
+    fun next() -> Option<Int> { return .none }
+}
+
+struct BadWitness: Cursor {
+    type Element = Int
+    fun next() -> Option<String> { return .none }
+}
+
+struct Ints: Cursor {
+    type Element = Int
+    fun next() -> Option<Int> { return .none }
+}
+
+struct IntSeq: Source {
+    type Iter = Ints
+    fun iterator() -> Ints { return Ints() }
+}
+
+struct Strs: Cursor {
+    type Element = String
+    fun next() -> Option<String> { return .none }
+}
+
+struct StrSeq: Source {
+    type Iter = Strs
+    fun iterator() -> Strs { return Strs() }
+}
+
+struct Twice: Cursor {
+    type Element = Int
+    type Element = Int
+    fun next() -> Option<Int> { return .none }
+}
+
+fun noProjection<T>(x: T) -> Int where T == Int { return 0 }
+
+fun unknownName<I: Cursor>(it: I) -> I.Foo { return it }
+
+fun unbounded<T>(x: T) -> T.Element { return x }
+
+fun sum<S: Source>(s: S) -> Int where S.Iter.Element == Int { return 0 }
+
+fun boxed(it: any Cursor) -> Int { return 0 }
+
+struct Wrap<I: Cursor> {
+    var it: I
+    fun total() -> Int where I.Element == Int { return 0 }
+}
+
+struct Totaler<S: Source> where S.Iter.Element == Int {
+    let seq: S
+}
+
+struct Smallest<I: Cursor> where I.Element: Comparable {
+    var it: I
+}
+
+class Plain {
+    var n: Int
+}
+
+struct Plains: Cursor {
+    type Element = Plain
+    fun next() -> Option<Plain> { return .none }
+}
+
+interface Seq2 {
+    type Element
+    type Iter: Cursor where Iter.Element == Element
+    fun iterator() -> Iter
+}
+
+struct BadSeq: Seq2 {
+    type Element = String
+    type Iter = Ints
+    fun iterator() -> Ints { return Ints() }
+}
+
+interface Sorted {
+    type Iter: Cursor where Iter.Element: Comparable
+}
+
+struct BadSorted: Sorted {
+    type Iter = Plains
+}
+
+fun fixesUnknown(x: any Cursor<Elem = Int>) -> Int { return 0 }
+
+fun fixesTooFew(x: any Seq2<Element = Int>) -> Int { return 0 }
+
+fun main() {
+    let wrongElement: any Cursor<Element = Int> = Strs()
+    let t = Totaler(seq: StrSeq())
+    let m = Smallest(it: Plains())
+    print(sum(s: IntSeq()))
+    print(sum(s: StrSeq()))
+    print(Wrap(it: Strs()).total())
+}

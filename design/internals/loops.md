@@ -6,9 +6,10 @@ back-edge is where the safepoint poll lives; `backend.md` GC backend substrate),
 on its own terms.
 
 **Decisions (2026-08-03).** One pre-tested `while` loop (no `loop`/`repeat` alternate form);
-`break` + `continue` (innermost only, no labels); `for … in` deferred until a Range/iterator
-surface exists; a fiber or task started in a loop has no per-iteration join (below).
-Keywords added: **`while`, `break`, `continue`**.
+`break` + `continue` (innermost only, no labels); a fiber or task started in a loop has no per-iteration join
+(below). Keywords added: **`while`, `break`, `continue`**. **`for … in`** is agreed and waits on associated types:
+`for x in e` over a `Sequence`, ranges `a..<b` (`plans/tasks/117-loop-improvements.md` 117.1,
+`plans/tasks/118-associated-types.md`), lowered to this `while`; keyword **`for`**.
 
 Guiding principle (from `syntax.md`): **one canonical way to write each thing.** Resist a second
 loop form for occasional convenience. Performance is a first-class goal — the lowering must give
@@ -164,7 +165,7 @@ not GC. Recommended order: **loops (this doc) → 8.4.0 spike → 8.4.1–8.4.4.
 
 - **Keywords** — `while`, `break`, `continue`. **Decided.** (`loop`/`repeat` alternates rejected;
   `while` is conventional and pairs with a future `for … in`.)
-- **`for … in` timing** — **Decided: deferred** until a Range/iterator surface exists (post-GC
-  stdlib). `while`-only in the interim; `in` stays reserved.
+- **`for … in` timing** — deferred until a Range/iterator surface existed; now agreed with associated types
+  (`for x in e` over a `Sequence`, `a..<b`; 117.1), built after 118.1–118.2.
 - **Labeled / multi-level break** — **Decided: no.** Innermost-only; additive later if needed.
 - **Fibers in a loop body** — no join tied to the iteration (see "Concurrency inside a loop" above).

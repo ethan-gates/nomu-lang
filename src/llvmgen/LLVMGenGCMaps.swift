@@ -144,12 +144,16 @@ extension LLVMGen {
                            symbol: Mangle.descriptor("valuebox", [t], home: homeModule), foldable: true, shaped: d.shaped)
     }
 
-    // The shared type-id for every mailbox object `{ header, mb_head, mb_tail, scheduled, sched_next }`:
-    // sched_next (32) is the one managed pointer (scanned); mb_head (8) and mb_tail (16) are raw links into the
-    // message pool (`runtime/msgpool.nomu`). 40 bytes.
+    // The shared type-id for every mailbox object `{ header, pad, head, tail, scheduled, sched_next, pad }`:
+    // sched_next (152) is the one managed pointer (scanned); head (128) and tail (136) are raw links into the
+    // message pool (`runtime/msgpool.nomu`). The words sit 128 bytes from either end, so no other object shares
+    // their cache lines (`runtime/scheduler.nomu`, the mailbox's layout).
+    var mailboxBytes: Int { 280 }
+
     func mailboxTypeIdValue() -> UInt64 {
         if let id = mailboxTypeId { return id }
-        let id = registerMap([32], sizeBytes: 40, symbol: Mangle.descriptor("mailbox", home: homeModule), foldable: true)
+        let id = registerMap([152], sizeBytes: Int32(mailboxBytes), symbol: Mangle.descriptor("mailbox", home: homeModule),
+                             foldable: true)
         mailboxTypeId = id
         return id
     }

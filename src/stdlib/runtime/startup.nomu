@@ -60,6 +60,12 @@ let rtDeferWakeOn = rtDeferStops > 0
 // into the fiber in its carrier's slot (the direct switch, `scheduler.nomu`); on unless set.
 let rtDirectOn = rtEnvDirectSwitch() != 0
 let rtMonitorMinMicros = rtMonitorMin(rtEnvSliceNanos())
+// NOMU_STEAL_SHORT_NS: a steal whose run ends sooner than this makes the stealer patient (rtStealPatient); 1000
+// unless set, 0 turns patience off. NOMU_STEAL_PATIENCE_NS: how long a patient carrier leaves other carriers'
+// queues alone; 3000 unless set, the slot's steal age.
+let rtStealShortTicks = rtNanosToTicks(rtEnvStealShortNanos())
+let rtStealPatienceNanos = rtEnvStealPatienceNanos()
+let rtStealPatienceTicks = rtNanosToTicks(rtStealPatienceNanos)
 
 // The scheduler.
 let rtSched = nomuSchedNew()
@@ -313,6 +319,16 @@ fun rtEnvSlot() -> Int {
 fun rtEnvSlotStealNanos() -> Int {
   let name = RawPtr.alloc(bytes: 32, align: 8)
   return rtEnvIntOr(rtEnvValue(name, Runtime.copyLiteral(to: name, "NOMU_SLOT_STEAL_NS")), 3000)
+}
+
+fun rtEnvStealShortNanos() -> Int {
+  let name = RawPtr.alloc(bytes: 32, align: 8)
+  return rtEnvIntOr(rtEnvValue(name, Runtime.copyLiteral(to: name, "NOMU_STEAL_SHORT_NS")), 1000)
+}
+
+fun rtEnvStealPatienceNanos() -> Int {
+  let name = RawPtr.alloc(bytes: 32, align: 8)
+  return rtEnvIntOr(rtEnvValue(name, Runtime.copyLiteral(to: name, "NOMU_STEAL_PATIENCE_NS")), 3000)
 }
 
 fun rtEnvSliceNanos() -> Int {

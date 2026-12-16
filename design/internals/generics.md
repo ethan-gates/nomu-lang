@@ -100,7 +100,7 @@ Exhaustiveness is checked on the **generic enum definition**; instantiation adds
 Intentionally out; none of these locks anything that contradicts adding them later.
 
 - **Operators as interface requirements — built** (`plans/tasks/274-operators-as-functions.md`, 274.6): `Equatable` and `Comparable` in the prelude, operators on a bounded `T` dispatching through the bound (`interfaces.md` §6.1), the scalars conforming through their prelude declarations, a specialized scalar comparison lowered to the machine compare. `std/math`'s `max` and `min` are generic. Still deferred: `Hashable` (274.7, and with it `Set`/`Dictionary`), arithmetic interfaces (which wait for a way to turn a literal into a `T`).
-- **Associated types.** Out of the first cut, but the witness layout reserves a **type-witness slot** and the checker can model a projected type, so adding them is wiring not redesign (`interfaces.md` §8).
+- **Associated types.** First cut agreed, not built (`plans/tasks/118-associated-types.md`; `interfaces.md` §8): `type` declarations and bindings, projections, `where` clauses. The witness layout reserves a **type-witness slot** for the compiled-once dictionaries (118.3).
 - **Nested type-argument inference.** Pinning `T` *through* a container argument that doesn't determine it (a `.none`) — supply an annotation for now (§3).
 - **Interface requirements with their own type parameters** (`fun map<U>(…)` in an interface) — `plans/tasks/170-method-level-generics.md` 170.6.
 - **Parameter-position `some`** (`fun f(x: some I)`) — subsumed by `<T: I>`, which expresses the same thing.

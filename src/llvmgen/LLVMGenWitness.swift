@@ -193,9 +193,14 @@ extension LLVMGen {
             return fn
         }
 
+        // An array's instance requirement is a function of `Array`'s declaration, the array first.
+        if !m.isStatic, isArrayConformer(type) {
+            return arrayMethodThunkErased(fn, type, m, first: first, resultBuf: resultBuf)
+        }
         if m.isStatic, let imported = importedGenericStatic(type, m.name) {
-            // The producer's compiled-once static method: as `importedGenericMethod`, without `self`.
-            let isClass = classMap[type] != nil
+            // The producer's compiled-once static method: as `importedGenericMethod`, without `self`. A class or an
+            // array is a reference there, so a bare `Self` is loaded from its buffer.
+            let isClass = classMap[type] != nil || isArrayConformer(type)
             var callArgs: [LLVMValueRef?] = [imported.dict]
             if imported.returnsBuffer { callArgs.append(resultBuf) }
             for (i, pt) in m.selfParams.enumerated() {
@@ -259,6 +264,43 @@ extension LLVMGen {
             LLVMBuildStore(b, result, resultBuf)
             LLVMBuildRetVoid(b)
         } else if m.ret == .void { LLVMBuildRetVoid(b) } else { LLVMBuildRet(b, result) }
+        return fn
+    }
+
+    // The body of an erased thunk for instance requirement `m` of array conformer `type` (`isArrayConformer`): a call
+    // of the function of `Array`'s declaration at the element, the array first, specialized here, or the producer's
+    // compiled-once copy with the element's dictionary. The array is a reference, held at offset 0 of the buffer.
+    private func arrayMethodThunkErased(_ fn: LLVMValueRef, _ type: String, _ m: NOIRMethodReq, first: UInt32,
+                                        resultBuf: LLVMValueRef?) -> LLVMValueRef? {
+        let selfArg = LLVMBuildLoad2(b, p1, LLVMGetParam(fn, 0)!, "self")!
+        let params = m.selfParams.enumerated().map { (LLVMGetParam(fn, first + UInt32($0.offset))!, $0.element) }
+        if let imported = importedGenericStatic(type, m.name) {
+            var callArgs: [LLVMValueRef?] = [imported.dict]
+            if imported.returnsBuffer { callArgs.append(resultBuf) }
+            callArgs.append(selfArg)
+            for (p, pt) in params { callArgs.append(pt == .selfType ? LLVMBuildLoad2(b, p1, p, "arg")! : p) }
+            guard let result = buildCall(imported.fn, imported.ty, callArgs) else { return nil }
+            if imported.returnsBuffer || m.ret == .void { LLVMBuildRetVoid(b) }
+            else if let resultBuf { LLVMBuildStore(b, result, resultBuf); LLVMBuildRetVoid(b) }
+            else { LLVMBuildRet(b, result) }
+            return fn
+        }
+        let base = String(type.prefix { $0 != "<" })
+        let name = "\(base).\(m.name)\(type.dropFirst(base.count))"
+        guard funcMap[name] != nil else {
+            fail("no specialization '\(name)' for the witness table of '\(type)'", zeroSpan); return nil
+        }
+        declareFree(name)
+        guard let c = callables["f:\(name)"] else { return nil }
+        var callArgs: [LLVMValueRef?] = [selfArg]
+        for (p, pt) in params {
+            guard selfSlot(pt) == .buffer else { callArgs.append(p); continue }
+            guard let v = loadConformer(p, pt, type) else { return nil }
+            callArgs.append(v)
+        }
+        guard let result = buildCall(c.fn, c.ty, callArgs) else { return nil }
+        if let resultBuf { LLVMBuildStore(b, result, resultBuf); LLVMBuildRetVoid(b) }
+        else if m.ret == .void { LLVMBuildRetVoid(b) } else { LLVMBuildRet(b, result) }
         return fn
     }
 
@@ -365,13 +407,70 @@ extension LLVMGen {
             default: return t
             }
         }
-        return named(t.replacingSelf(with: scalarTypes[type] ?? .named(type, namedKind(type))))
+        return named(resolvingProjections(t.replacingSelf(with: scalarTypes[type] ?? .named(type, namedKind(type)))))
     }
 
-    // The name a type takes as a conformer in a witness table: a named type's own, or a scalar's declaration.
+    // A requirement type with each projection on a concrete type replaced by that type's binding (task 118), so a
+    // thunk reads `Self.Element` as its conformer's `Element`.
+    func resolvingProjections(_ t: Type) -> Type {
+        switch t {
+        case .projection(let base, let name):
+            let b = resolvingProjections(base)
+            return associatedBinding(of: b, name).map(resolvingProjections) ?? .projection(base: b, name: name)
+        case .generic(let base, let args): return .generic(base: base, args: args.map(resolvingProjections))
+        case .array(let e): return .array(resolvingProjections(e))
+        case .ptr(let e): return .ptr(resolvingProjections(e))
+        case .function(let ps, let r): return .function(params: ps.map(resolvingProjections), ret: resolvingProjections(r))
+        default: return t
+        }
+    }
+
+    // A concrete type's binding of the associated type `name`: a specialized instance's from its template, with its
+    // arguments; a scalar's from its declaration's.
+    func associatedBinding(of t: Type, _ name: String) -> Type? {
+        let declName: String
+        var args: [Type] = []
+        switch t {
+        case .named(let n, _):
+            if let a = monoTypeArgs[n] { declName = String(n.prefix { $0 != "<" }); args = a } else { declName = n }
+        case .generic(let base, let a):
+            declName = base; args = a
+        case .array(let e):
+            guard let d = scalarConformers["Array"] else { return nil }
+            declName = d; args = [e]
+        default:
+            guard let d = scalarConformers[t.specializationKey] else { return nil }
+            declName = d
+        }
+        guard let b = associatedBindings[declName], let bound = b.types[name] else { return nil }
+        guard !b.generics.isEmpty, b.generics.count == args.count else { return bound }
+        let subst = Dictionary(uniqueKeysWithValues: zip(b.generics, args))
+        func sub(_ t: Type) -> Type {
+            switch t {
+            case .typeParam(let p): return subst[p] ?? t
+            case .generic(let base, let a): return .generic(base: base, args: a.map(sub))
+            case .array(let e): return .array(sub(e))
+            case .ptr(let e): return .ptr(sub(e))
+            case .function(let ps, let r): return .function(params: ps.map(sub), ret: sub(r))
+            case .projection(let base, let n): return .projection(base: sub(base), name: n)
+            default: return t
+            }
+        }
+        return sub(bound)
+    }
+
+    // The name a type takes as a conformer in a witness table: a named type's own, a scalar's declaration, or for an
+    // array an instance of `Array`'s (`Array<Int>`), its element recorded as an instance's arguments are.
     func conformerName(_ t: Type) -> String? {
         if case .named(let name, _) = t { return name }
+        if case .array(let e) = t, let decl = scalarConformers["Array"] { return Type.specializedName(decl, [e]) }
         return scalarConformers[t.specializationKey]
+    }
+
+    // Whether conformer `type` is an array (`conformerName`).
+    func isArrayConformer(_ type: String) -> Bool {
+        guard let decl = scalarConformers["Array"] else { return false }
+        return type.hasPrefix(decl + "<") && monoTypeArgs[type]?.count == 1
     }
 
     // The property counterpart of `methodThunkErased` — value-buffer self (offset 0). A stored-field-backed
@@ -458,10 +557,12 @@ extension LLVMGen {
     // `self` (the payload pointer) to the impl's ABI — by value for a read-only value method, by
     // pointer for a mutating / class method — and re-boxes a covariant-`Self` result as `any iface`.
     func methodThunk(_ type: String, _ iface: String, _ m: NOIRMethodReq) -> LLVMValueRef? {
-        guard let retTy = llvmType(m.ret, zeroSpan) else { return nil }
+        // A requirement type naming a generic application (`Option<Int>`) is its specialized instance, as the
+        // conformer's method and the dispatching call both have it.
+        guard let retTy = llvmType(withSelf(m.ret, type), zeroSpan) else { return nil }
         var paramTys: [LLVMTypeRef] = [p1]   // self/payload — the managed box pointer (addrspace 1)
         for pt in m.params {
-            guard let t = llvmType(pt, zeroSpan) else { return nil }
+            guard let t = llvmType(withSelf(pt, type), zeroSpan) else { return nil }
             paramTys.append(t)
         }
         let sname = m.name.replacingOccurrences(of: ".", with: "_")
@@ -533,7 +634,7 @@ extension LLVMGen {
     // A property get/set thunk. A stored-field-backed requirement is a direct field load/store; a
     // computed one routes through the concrete accessor method (`prop.get` / `prop.set`).
     func propThunk(_ type: String, _ iface: String, _ p: NOIRPropReq, setter: Bool) -> LLVMValueRef? {
-        guard let propTy = llvmType(p.type, zeroSpan) else { return nil }
+        guard let propTy = llvmType(withSelf(p.type, type), zeroSpan) else { return nil }
         var paramTys: [LLVMTypeRef] = [p1]   // self/payload — the managed box pointer (addrspace 1)
         if setter { paramTys.append(propTy) }
         let slot = setter ? "\(p.name)_set" : "\(p.name)_get"
@@ -702,6 +803,13 @@ extension LLVMGen {
         paramTys.append(contentsOf: argTys)
         for v in argVals { callArgs.append(v) }
         return buildCall(fnPtr, fnType(retTy, paramTys), callArgs)
+    }
+
+    // Whether parameter `index` of requirement `method` of `iface` mentions `Self`, so its slot takes it by buffer.
+    func slotParamIsBuffer(_ iface: String, _ method: String, _ index: Int) -> Bool {
+        guard let m = interfaceDefs[iface]?.methods.first(where: { $0.name == method }), index < m.selfParams.count
+        else { return false }
+        return selfSlot(m.selfParams[index]) == .buffer
     }
 
     // Whether requirement `method` of `iface` (a method, or a property's `name.get`) returns a type mentioning `Self`

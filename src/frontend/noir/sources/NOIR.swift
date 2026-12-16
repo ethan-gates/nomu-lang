@@ -8,6 +8,14 @@ import support
 // struct, variant data in a `kind` enum — so `expr.type`/`expr.span` are direct
 // while matching on `.kind` stays exhaustive.
 
+// A type's associated-type bindings (`type Element = Int`, task 118): its type parameters, and each associated type's
+// binding, which may mention them.
+public struct NOIRBindings {
+    public let generics: [String]
+    public let types: [String: Type]
+    public init(generics: [String], types: [String: Type]) { self.generics = generics; self.types = types }
+}
+
 public struct NOIRModule {
     public let decls: [NOIRDecl]
     public let interfaces: [NOIRInterface]      // M5 A1.4: drives witness-table type emission
@@ -34,15 +42,26 @@ public struct NOIRModule {
     // through a bound, specialized or through a witness, calls the function named here.
     public var staticWitnesses: [String: String] = [:]
     // The declaration each scalar has here, by the scalar's key (`Int` → `Int` in the prelude, `origin@Int` in a
-    // module importing it): the conformer a witness table or a static call on the scalar names.
+    // module importing it): the conformer a witness table or a static call on the scalar names. Under `Array`, the
+    // prelude's declaration of `Array` (`arrayDecl`), whose methods and conformances are every array's.
     public var scalarConformers: [String: String] = [:]
+    public var arrayDecl: String? { scalarConformers["Array"] }
+    // Each type's associated-type bindings (task 118), by the type's declaration name (a scalar's by its
+    // declaration's): Monomorphize resolves a projection whose base it specialized through these.
+    public var associatedBindings: [String: NOIRBindings] = [:]
+    // Each interface's associated types and their bounds (task 118), by the interface then the associated type: a
+    // compiled-once copy bounds a projection parameter by them.
+    public var associatedTypeBounds: [String: [String: [String]]] = [:]
 
     public init(decls: [NOIRDecl], interfaces: [NOIRInterface] = [], conformances: [NOIRConformance] = [],
                 composites: [NOIRComposite] = [], opaqueUnderlyings: [String: Type] = [:],
                 externalMutatingMethods: Set<String> = [], monoTypeArgs: [String: [Type]] = [:],
-                staticWitnesses: [String: String] = [:], scalarConformers: [String: String] = [:]) {
+                staticWitnesses: [String: String] = [:], scalarConformers: [String: String] = [:],
+                associatedBindings: [String: NOIRBindings] = [:], associatedTypeBounds: [String: [String: [String]]] = [:]) {
         self.staticWitnesses = staticWitnesses
         self.scalarConformers = scalarConformers
+        self.associatedBindings = associatedBindings
+        self.associatedTypeBounds = associatedTypeBounds
         self.decls = decls
         self.interfaces = interfaces
         self.conformances = conformances
@@ -259,8 +278,11 @@ public struct NOIRGenericParam {
     public let name: String
     public let bounds: [String]
     public let isShared: Bool   // `<shared T>` — codegen's fiber-capture check treats such a T as shareable (M5 5.3.2)
-    public init(name: String, bounds: [String], isShared: Bool = false) {
-        self.name = name; self.bounds = bounds; self.isShared = isShared
+    // Set on a compiled-once copy's parameter that stands for a projection its body uses (`S.Iter`, task 118): the
+    // caller's dictionary fills it with the conformer's binding, as it fills a declared parameter with an argument.
+    public let projection: Type?
+    public init(name: String, bounds: [String], isShared: Bool = false, projection: Type? = nil) {
+        self.name = name; self.bounds = bounds; self.isShared = isShared; self.projection = projection
     }
 }
 
@@ -273,9 +295,14 @@ public struct NOIRFunc {
     public let isMutating: Bool       // inferred: a method that mutates `self` (M4.11); false for free functions
     public let visibility: Visibility // a public generic function is also emitted erased (cross-module witness dispatch); internal generics stay monomorphized-only
     public let span: Span
+    // A generic type's method from a conditional conformance (`extension Box: Equatable where T: Equatable`, task
+    // 118.4.3): the interfaces its type's parameters must meet, by parameter. Monomorphize specializes it for an
+    // instance only on demand; a compiled-once copy's dictionary holds the witness tables. Nil when unconditional.
+    public let condition: [String: [String]]?
 
     public init(name: String, generics: [NOIRGenericParam] = [], params: [NOIRParam], returnType: Type,
-                body: [NOIRStmt], isMutating: Bool, visibility: Visibility = .internal, span: Span) {
+                body: [NOIRStmt], isMutating: Bool, visibility: Visibility = .internal, span: Span,
+                condition: [String: [String]]? = nil) {
         self.name = name
         self.generics = generics
         self.params = params
@@ -284,6 +311,7 @@ public struct NOIRFunc {
         self.isMutating = isMutating
         self.visibility = visibility
         self.span = span
+        self.condition = condition
     }
 }
 
@@ -350,6 +378,10 @@ public struct NOIRExpr {
     public init(type: Type, span: Span, kind: ExprKind) {
         self.type = type; self.span = span; self.kind = kind
     }
+
+    // The builtin marking an index whose bounds the standard library has already tested (`xs.uncheckedElement(at:)`):
+    // `a[__uncheckedIndex(i)]` reads element `i` with no bounds check.
+    public static let uncheckedIndex = "__uncheckedIndex"
 }
 
 public indirect enum ExprKind {
@@ -371,7 +403,7 @@ public indirect enum ExprKind {
     case closure(params: [NOIRParam], body: [NOIRStmt])
     case box(value: NOIRExpr, interfaces: [String])       // M5 A1.4/A1.5b: wrap a conformer as `any I` / `any A & B`
     case arrayLit(elements: [NOIRExpr])                   // [a, b, c] — build an Array<T>; `type` is `.array(T)` (M6)
-    case index(base: NOIRExpr, idx: NOIRExpr)               // a[i] — array subscript read; `type` is the element T (M6)
+    case index(base: NOIRExpr, idx: NOIRExpr)               // a[i] — array subscript read; `type` is the element T (M6); an `idx` that is a call of `NOIRExpr.uncheckedIndex` reads with no bounds check
     // `task f(x)`: `make` builds the `Task`, bound to `binder`. A new fiber runs `call`, binds its result to
     // `binder.v` (unless it is void), then runs `fulfill`, which stores it. The call's arguments and receiver are
     // evaluated at the site. The expression's value is the `Task`.
@@ -397,6 +429,7 @@ public struct NOIRArg {
 // 162. The whole module is Codable, but only the generic decls a `.bir` ships are actually serialized.
 
 extension NOIRModule: Codable {}
+extension NOIRBindings: Codable {}
 extension NOIRComposite: Codable {}
 extension NOIRInterface: Codable {}
 extension NOIRMethodReq: Codable {}

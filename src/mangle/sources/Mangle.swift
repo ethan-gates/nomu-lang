@@ -132,6 +132,8 @@ public enum Mangle {
         case .composition(let is_): return "D" + is_.map { interfacePath($0, home: home) }.joined() + "EL_"
         case .opaque(let ifs, _): return "I" + reserved("some") + ifs.map { "D" + interfacePath($0, home: home) + "EL_" }.joined() + "E"
         case .typeParam(let p): return reserved(p)
+        // An associated type of its base, as a type nested in it (`S.Iter`); only an erased signature keeps one.
+        case .projection(let base, let name): return "Nt" + type(base, home: home) + ident(name)
         case .selfType: return reserved("Self")
         case .error: return reserved("error")
         }

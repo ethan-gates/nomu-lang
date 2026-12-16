@@ -1,0 +1,38 @@
+// Conditional conformance (task 118.4.3): `Box<T>` is `Equatable` where `T` is, and `Describe` where `T` is. Its
+// operator and method are made only for an instance that meets the condition; their compiled-once copies, and these
+// generics', hold the condition's witness tables.
+
+package interface Describe {
+    fun describe() -> String
+}
+
+package struct Box<T> {
+    let v: T
+}
+
+extension Box: Equatable where T: Equatable {
+    static fun ==(lhs: Box<T>, rhs: Box<T>) -> Bool {
+        return lhs.v == rhs.v
+    }
+}
+
+extension Box: Describe where T: Describe {
+    fun describe() -> String {
+        return "box(".concat(v.describe()).concat(")")
+    }
+}
+
+package struct Name: Describe {
+    let s: String
+    fun describe() -> String {
+        return s
+    }
+}
+
+package fun same<T: Equatable>(a: T, b: T) -> Bool {
+    return a == b
+}
+
+package fun show<T: Describe>(x: T) -> String {
+    return x.describe()
+}

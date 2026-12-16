@@ -8,19 +8,33 @@ public final class TypeRef {
     public let name: String
     public let fn: FnType?
     public let existentialOf: [String]?   // set for `any I` / `any A & B` — the interface names (M5 A1.4/A1.5b)
+    // Set for `any Iterator<Element = Int>`: each associated type the existential fixes, in written order (task 118.4.4).
+    public let existentialFixed: [(name: String, type: TypeRef)]?
     public let opaqueOf: [String]?        // set for `some I` / `some A & B` — the interface names (M5 A3)
     public let genericArgs: [TypeRef]?    // set for an applied generic type `Box<Int>` (M5 5.2.1)
     public let qualifier: String?         // set for a module-qualified type `util.Point` (task 100.2.3.2)
+    // The names after `qualifier.name` in a longer dotted path, a projection through associated types
+    // (`S.Iter.Element`: qualifier `S`, name `Iter`, members `[Element]`). A one-dot path is a module qualifier or
+    // a projection, by what its head names (`Sema.resolve`).
+    public let members: [String]
     public let span: Span
 
-    public init(name: String, fn: FnType? = nil, existentialOf: [String]? = nil, opaqueOf: [String]? = nil, genericArgs: [TypeRef]? = nil, qualifier: String? = nil, span: Span) {
+    public init(name: String, fn: FnType? = nil, existentialOf: [String]? = nil, opaqueOf: [String]? = nil, genericArgs: [TypeRef]? = nil, qualifier: String? = nil, members: [String] = [],
+                existentialFixed: [(name: String, type: TypeRef)]? = nil, span: Span) {
         self.name = name
         self.fn = fn
         self.existentialOf = existentialOf
+        self.existentialFixed = existentialFixed
         self.opaqueOf = opaqueOf
         self.genericArgs = genericArgs
         self.qualifier = qualifier
+        self.members = members
         self.span = span
+    }
+
+    // The type as written, with its qualifier and dotted path (`S.Iter.Element`), for diagnostics and dumps.
+    public var written: String {
+        ([qualifier].compactMap { $0 } + [name] + members).joined(separator: ".")
     }
 }
 
@@ -161,17 +175,54 @@ public struct InterfaceDecl {
     public let refines: [Conformance]   // M5 A1.5: base interfaces (`interface B: A`)
     public let methods: [InterfaceMethod]
     public let properties: [InterfacePropertyReq]
+    public let associatedTypes: [AssociatedTypeDecl]   // `type Element`, `type Iter: Iterator` (task 118)
     public let visibility: Visibility
     public let span: Span
     // The module an imported interface comes from; nil for one declared here. An imported interface keeps its bare
     // name, so this names what its producer compiled for it (its defaults).
     public let origin: String?
 
-    public init(name: String, refines: [Conformance], methods: [InterfaceMethod], properties: [InterfacePropertyReq], visibility: Visibility = .internal, span: Span,
+    public init(name: String, refines: [Conformance], methods: [InterfaceMethod], properties: [InterfacePropertyReq],
+                associatedTypes: [AssociatedTypeDecl] = [], visibility: Visibility = .internal, span: Span,
                 origin: String? = nil) {
-        self.name = name; self.refines = refines; self.methods = methods; self.properties = properties; self.visibility = visibility; self.span = span
+        self.name = name; self.refines = refines; self.methods = methods; self.properties = properties
+        self.associatedTypes = associatedTypes; self.visibility = visibility; self.span = span
         self.origin = origin
     }
+}
+
+// An associated type an interface declares: `type Element`, or bounded, `type Iter: Iterator` (`interfaces.md` §8).
+// Each conformer names it with a `TypeBinding`.
+public struct AssociatedTypeDecl {
+    public let name: String
+    public let bounds: [Conformance]
+    // Constraints relating it to the interface's other associated types, `type Iter: Iterator where Iter.Element ==
+    // Element` (task 118.4.2): each conformer's bindings meet them, and generic code over a bound relies on them.
+    public let whereClauses: [WhereClause]
+    public let span: Span
+
+    public init(name: String, bounds: [Conformance], whereClauses: [WhereClause] = [], span: Span) {
+        self.name = name; self.bounds = bounds; self.whereClauses = whereClauses; self.span = span
+    }
+}
+
+// A conformer's binding of an associated type, `type Element = Int`, in its body or in the extension declaring the
+// conformance.
+public struct TypeBinding {
+    public let name: String
+    public let type: TypeRef
+    public let span: Span
+
+    public init(name: String, type: TypeRef, span: Span) {
+        self.name = name; self.type = type; self.span = span
+    }
+}
+
+// A constraint in a `where` clause after a generic signature: a conformance (`S.Iter: Iterator`) or a same type
+// (`S.Iter.Element == Int`).
+public enum WhereClause {
+    case conformance(TypeRef, [Conformance], span: Span)
+    case sameType(TypeRef, TypeRef, span: Span)
 }
 
 public struct InterfaceMethod {
@@ -203,9 +254,12 @@ public struct InterfacePropertyReq {
 public struct Conformance {
     public let name: String
     public let span: Span
+    // A conditional conformance's condition, `extension Box: Equatable where T: Equatable` (task 118.4.3): the
+    // conformance holds for an application whose arguments meet it. Empty for an unconditional one.
+    public let whereClauses: [WhereClause]
 
-    public init(name: String, span: Span) {
-        self.name = name; self.span = span
+    public init(name: String, span: Span, whereClauses: [WhereClause] = []) {
+        self.name = name; self.span = span; self.whereClauses = whereClauses
     }
 }
 
@@ -232,10 +286,13 @@ public struct ExtensionDecl {
     public let conformance: Conformance?   // nil = plain extension; set = `extension T: I`
     public let methods: [FuncDecl]
     public let properties: [ComputedProperty]   // M5: computed properties (get/set); stored fields rejected
+    public let typeBindings: [TypeBinding]      // `type Element = Int` for the conformance's associated types
     public let span: Span
 
-    public init(typeName: String, typeNameSpan: Span, conformance: Conformance?, methods: [FuncDecl], properties: [ComputedProperty], span: Span) {
-        self.typeName = typeName; self.typeNameSpan = typeNameSpan; self.conformance = conformance; self.methods = methods; self.properties = properties; self.span = span
+    public init(typeName: String, typeNameSpan: Span, conformance: Conformance?, methods: [FuncDecl], properties: [ComputedProperty],
+                typeBindings: [TypeBinding] = [], span: Span) {
+        self.typeName = typeName; self.typeNameSpan = typeNameSpan; self.conformance = conformance; self.methods = methods; self.properties = properties
+        self.typeBindings = typeBindings; self.span = span
     }
 }
 
@@ -246,11 +303,15 @@ public struct StructDecl {
     public let properties: [ComputedProperty]   // M5 A1: computed properties (get / get-set)
     public let methods: [FuncDecl]   // T3: read-only instance methods (`fun` members)
     public let conformances: [Conformance]   // M5 A1.3: interfaces this type conforms to
+    public let typeBindings: [TypeBinding]   // its conformances' associated types (`type Element = Int`)
+    public let whereClauses: [WhereClause]   // `where S.Iter.Element: Equatable` after its conformances (task 118)
     public let visibility: Visibility
     public let span: Span
 
-    public init(name: String, generics: [GenericParam], fields: [VarField], properties: [ComputedProperty], methods: [FuncDecl], conformances: [Conformance], visibility: Visibility = .internal, span: Span) {
-        self.name = name; self.generics = generics; self.fields = fields; self.properties = properties; self.methods = methods; self.conformances = conformances; self.visibility = visibility; self.span = span
+    public init(name: String, generics: [GenericParam], fields: [VarField], properties: [ComputedProperty], methods: [FuncDecl], conformances: [Conformance],
+                typeBindings: [TypeBinding] = [], whereClauses: [WhereClause] = [], visibility: Visibility = .internal, span: Span) {
+        self.name = name; self.generics = generics; self.fields = fields; self.properties = properties; self.methods = methods; self.conformances = conformances
+        self.typeBindings = typeBindings; self.whereClauses = whereClauses; self.visibility = visibility; self.span = span
     }
 }
 
@@ -297,10 +358,14 @@ public struct EnumDecl {
     public let properties: [ComputedProperty]   // M5 A1: computed properties (enums store nothing)
     public let methods: [FuncDecl]   // T3: read-only instance methods (`fun` members)
     public let conformances: [Conformance]   // M5 A1.3: interfaces this type conforms to
+    public let typeBindings: [TypeBinding]   // its conformances' associated types (`type Element = Int`)
+    public let whereClauses: [WhereClause]   // after its conformances (task 118)
     public let visibility: Visibility
     public let span: Span
 
-    public init(name: String, generics: [GenericParam], cases: [EnumCaseDecl], properties: [ComputedProperty], methods: [FuncDecl], conformances: [Conformance], visibility: Visibility = .internal, span: Span) {
+    public init(name: String, generics: [GenericParam], cases: [EnumCaseDecl], properties: [ComputedProperty], methods: [FuncDecl], conformances: [Conformance],
+                typeBindings: [TypeBinding] = [], whereClauses: [WhereClause] = [], visibility: Visibility = .internal, span: Span) {
+        self.typeBindings = typeBindings; self.whereClauses = whereClauses
         self.name = name; self.generics = generics; self.cases = cases; self.properties = properties; self.methods = methods; self.conformances = conformances; self.visibility = visibility; self.span = span
     }
 }
@@ -322,10 +387,14 @@ public struct ClassDecl {
     public let properties: [ComputedProperty]   // M5 A1: computed properties (get / get-set)
     public let methods: [FuncDecl]   // T3: read-only instance methods (`fun` members)
     public let conformances: [Conformance]   // M5 A1.3: interfaces this type conforms to
+    public let typeBindings: [TypeBinding]   // its conformances' associated types (`type Element = Int`)
+    public let whereClauses: [WhereClause]   // after its conformances (task 118)
     public let visibility: Visibility
     public let span: Span
 
-    public init(name: String, generics: [GenericParam], fields: [VarField], properties: [ComputedProperty], methods: [FuncDecl], conformances: [Conformance], visibility: Visibility = .internal, span: Span) {
+    public init(name: String, generics: [GenericParam], fields: [VarField], properties: [ComputedProperty], methods: [FuncDecl], conformances: [Conformance],
+                typeBindings: [TypeBinding] = [], whereClauses: [WhereClause] = [], visibility: Visibility = .internal, span: Span) {
+        self.typeBindings = typeBindings; self.whereClauses = whereClauses
         self.name = name; self.generics = generics; self.fields = fields; self.properties = properties; self.methods = methods; self.conformances = conformances; self.visibility = visibility; self.span = span
     }
 }
@@ -373,11 +442,14 @@ public struct FuncDecl {
     public let returnType: TypeRef?
     public let body: Block
     public let isStatic: Bool             // `static fun` — a type-associated function, no `self` receiver
+    public let whereClauses: [WhereClause]   // `where S.Iter.Element == Int` after the signature (task 118)
     public let visibility: Visibility
     public let span: Span
 
-    public init(name: String, generics: [GenericParam], params: [Param], returnType: TypeRef?, body: Block, isStatic: Bool = false, visibility: Visibility = .internal, span: Span) {
-        self.name = name; self.generics = generics; self.params = params; self.returnType = returnType; self.body = body; self.isStatic = isStatic; self.visibility = visibility; self.span = span
+    public init(name: String, generics: [GenericParam], params: [Param], returnType: TypeRef?, body: Block, isStatic: Bool = false,
+                whereClauses: [WhereClause] = [], visibility: Visibility = .internal, span: Span) {
+        self.name = name; self.generics = generics; self.params = params; self.returnType = returnType; self.body = body; self.isStatic = isStatic
+        self.whereClauses = whereClauses; self.visibility = visibility; self.span = span
     }
 }
 

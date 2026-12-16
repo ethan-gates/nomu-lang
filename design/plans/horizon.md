@@ -33,14 +33,20 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
 127  LXR — RC-primary reclamation, on Immix backing; then the GenImmix–LXR comparison   ◀ end goal
 └── benchmark against Go and Swift, on GenImmix (when the language is complete)
     │   Language functionality first, in this order:
+    ├── 117  `for … in` and ranges — 117.1 agreed (`for x in e` over a `Sequence`, `a..<b`); 117.1.1 done (the
+    │        prelude's `Iterator`/`Sequence`, `Array`/`Range`/`Channel` conforming); 117.1.2 `a..<b`  ◀ next
     ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3
     ├── 276  copy-on-write collections — 276.1 agreed, 276.2–276.8 built (value arrays, marking, moves, lending, mutating calls on elements and their window, the collector restoring uniqueness, arrays crossing fibers, the copy lint and the copy report); 276.9–276.10 in the performance phase
     ├── 269  generic language features — done: a method's own type parameters (269.1), operators as requirements
     │   │    (269.3), static type-argument inference (269.4); associated types moved to 118
     │   └── 274  operators as functions — done (274.1–274.6), operators as requirements with it; `Hashable` moved to 124
     │   Then the performance work:
-    ├── 254  scheduler performance — the gaps 235 left: wake churn, the one-carrier cost, fan-in across carriers  ◀ next
-    │        254.4 (switch follow-ups from 250), 254.7 (small jobs spreading, from 237)
+    ├── 254  scheduler performance (paused while the language is built out) — one-carrier cost closed by 237,
+    │        fan-in done (steal patience), one searcher at a time done, zero-work stages done by 281; open: 254.6
+    │        (contended runtime locks), 254.4 (switch follow-ups from 250), 254.7 (small jobs spreading, from 237),
+    │        254.9.3 (fan-in on 2–8 carriers trails Go)
+    ├── 281  actor mailboxes: fewer cache lines per message (from 254.9.2) — done: every actor workload leads Go at
+    │        every carrier count (pipeline on 8 carriers 29 ns against Go's 98, fan-out 73 against 79)
     ├── 268  compiled-once performance — a benchmark set first, then the dictionary, buffers and barriers
     ├── 182  cross-module inlining & inlinable stdlib                    (perf-accuracy)
     │        complements 179 (value-level GC classification)
@@ -62,9 +68,8 @@ language as designed and tuning is not redone after features land. Functionality
 [276](tasks/276-copy-on-write-collections.md) (copy-on-write collections) first, since it changes what assignment
 does for collections; [123](tasks/123-move-semantics.md) (move semantics) ended in a no-go on ownership annotations,
 which led to it. Then [274](tasks/274-operators-as-functions.md) and [269](tasks/269-generic-language-features.md) (both
-done). [118](tasks/118-associated-types.md) (associated types) waits for its first consumer,
-[117](tasks/117-loop-improvements.md).1's iteration protocol, and is designed with it; the benchmark programs use
-neither. Performance: [254](tasks/254-scheduler-performance.md),
+done). [118](tasks/118-associated-types.md) (associated types) is done, every step; [117](tasks/117-loop-improvements.md).1
+(`for … in`) builds on it: its iteration protocol is in the prelude (117.1.1), and `a..<b` is next. Performance: [254](tasks/254-scheduler-performance.md),
 which tunes the paths preemption and 237 changed, then
 [268](tasks/268-compiled-once-performance.md) and
 [182](tasks/182-cross-module-inlining.md). All come before the benchmark against Go and Swift.

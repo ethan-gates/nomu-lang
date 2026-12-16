@@ -1,0 +1,53 @@
+// Exported generics over associated types, called from this module at its own types and the library's: in a debug
+// build through their compiled-once copies, in release specialized here.
+import pkg/lib
+
+struct Evens: Cursor {
+    type Element = Int
+    var at: Int
+    fun next() -> Option<Int> {
+        if at > 6 {
+            return .none
+        }
+        at += 2
+        return .some(value: at - 2)
+    }
+}
+
+struct EvenSeq: Source {
+    type Iter = Evens
+    let start: Int
+    fun iterator() -> Evens {
+        return Evens(at: start)
+    }
+}
+
+class Node {
+    var label: String
+}
+
+fun main() {
+    print(sum(s: Upto(n: 5)))
+    print(" ")
+    print(sum(s: EvenSeq(start: 0)))
+    print(" ")
+    switch firstOf(s: Once(value: "hello")) {
+    case .some(let v): print(v)
+    case .none: print("none")
+    }
+    print(" ")
+    switch firstOf(s: Once(value: Node(label: "node-label-long-enough-for-the-heap"))) {
+    case .some(let n): print(n.label.count)
+    case .none: print(-1)
+    }
+    print(" ")
+    switch firstOf(s: EvenSeq(start: 0)) {
+    case .some(let v): print(v + 40)
+    case .none: print(-1)
+    }
+    print(" ")
+    print(count(it: Evens(at: 2)))
+    print(" ")
+    print(Totaler(seq: EvenSeq(start: 0)).total())
+    print("\n")
+}

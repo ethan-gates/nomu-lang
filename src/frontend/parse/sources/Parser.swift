@@ -136,7 +136,7 @@ public struct Parser {
     // Tokens that introduce a member inside any type body (plus the closing brace) — the
     // resync set when a type-body loop meets a token that starts no member.
     private static let memberBoundary: Set<TokenKind> =
-        [.kwVar, .kwLet, .kwFunc, .kwCase, .kwOn, .rBrace]
+        [.kwVar, .kwLet, .kwFunc, .kwCase, .kwOn, .kwType, .rBrace]
 
     // An optional `: I1, I2` conformance clause following a type name (M5 A1.3).
     private mutating func parseConformanceClause() -> [Conformance] {
@@ -179,10 +179,12 @@ public struct Parser {
         let name = expectIdent()
         let generics = parseGenericParams()
         let conformances = parseConformanceClause()
+        let whereClauses = parseWhereClauses()
         expect(.lBrace)
         var fields: [VarField] = []
         var properties: [ComputedProperty] = []
         var methods: [FuncDecl] = []
+        var bindings: [TypeBinding] = []
         while !check(.rBrace) && !check(.eof) {
             panicking = false
             let before = pos
@@ -194,8 +196,10 @@ public struct Parser {
             } else if check(.kwFunc) || check(.kwStatic) {
                 requireLineStart(check(.kwStatic) ? "static" : "fun")
                 methods.append(parseFuncDecl())
+            } else if check(.kwType) {
+                bindings.append(parseTypeBinding())
             } else {
-                error("expected 'let', 'var', 'fun', or 'static fun' in struct body, got \(currentKind)")
+                error("expected 'let', 'var', 'fun', 'static fun', or 'type' in struct body, got \(currentKind)")
                 recover(to: Self.memberBoundary)
             }
             // A member introducer for a *different* body kind (e.g. `case`/`on` here) is in the
@@ -205,7 +209,7 @@ public struct Parser {
         }
         expect(.rBrace)
         return StructDecl(name: name, generics: generics, fields: fields, properties: properties, methods: methods,
-                          conformances: conformances, visibility: visibility, span: spanFrom(start))
+                          conformances: conformances, typeBindings: bindings, whereClauses: whereClauses, visibility: visibility, span: spanFrom(start))
     }
 
     private mutating func parseEnumDecl(_ visibility: Visibility = .internal) -> EnumDecl {
@@ -214,15 +218,19 @@ public struct Parser {
         let name = expectIdent()
         let generics = parseGenericParams()
         let conformances = parseConformanceClause()
+        let whereClauses = parseWhereClauses()
         expect(.lBrace)
         var cases: [EnumCaseDecl] = []
         var properties: [ComputedProperty] = []
         var methods: [FuncDecl] = []
+        var bindings: [TypeBinding] = []
         while !check(.rBrace) && !check(.eof) {
             panicking = false
             let before = pos
             if check(.kwCase) {
                 cases.append(parseEnumCaseDecl())
+            } else if check(.kwType) {
+                bindings.append(parseTypeBinding())
             } else if check(.kwVar) {
                 // Enums store nothing, so a `var` member must be a computed property.
                 switch parseFieldOrProperty() {
@@ -237,14 +245,14 @@ public struct Parser {
                 requireLineStart(check(.kwStatic) ? "static" : "fun")
                 methods.append(parseFuncDecl())
             } else {
-                error("expected 'case', 'var', 'fun', or 'static fun' in enum body, got \(currentKind)")
+                error("expected 'case', 'var', 'fun', 'static fun', or 'type' in enum body, got \(currentKind)")
                 recover(to: Self.memberBoundary)
             }
             if pos == before { advance() }   // stray boundary token (e.g. `on`): force progress
         }
         expect(.rBrace)
         return EnumDecl(name: name, generics: generics, cases: cases, properties: properties, methods: methods,
-                        conformances: conformances, visibility: visibility, span: spanFrom(start))
+                        conformances: conformances, typeBindings: bindings, whereClauses: whereClauses, visibility: visibility, span: spanFrom(start))
     }
 
     private mutating func parseEnumCaseDecl() -> EnumCaseDecl {
@@ -271,10 +279,12 @@ public struct Parser {
         let name = expectIdent()
         let generics = parseGenericParams()
         let conformances = parseConformanceClause()
+        let whereClauses = parseWhereClauses()
         expect(.lBrace)
         var fields: [VarField] = []
         var properties: [ComputedProperty] = []
         var methods: [FuncDecl] = []
+        var bindings: [TypeBinding] = []
         while !check(.rBrace) && !check(.eof) {
             panicking = false
             let before = pos
@@ -286,15 +296,17 @@ public struct Parser {
             } else if check(.kwFunc) || check(.kwStatic) {
                 requireLineStart(check(.kwStatic) ? "static" : "fun")
                 methods.append(parseFuncDecl())
+            } else if check(.kwType) {
+                bindings.append(parseTypeBinding())
             } else {
-                error("expected 'let', 'var', 'fun', or 'static fun' in class body, got \(currentKind)")
+                error("expected 'let', 'var', 'fun', 'static fun', or 'type' in class body, got \(currentKind)")
                 recover(to: Self.memberBoundary)
             }
             if pos == before { advance() }   // stray boundary token (e.g. `case`/`on`): force progress
         }
         expect(.rBrace)
         return ClassDecl(name: name, generics: generics, fields: fields, properties: properties, methods: methods,
-                         conformances: conformances, visibility: visibility, span: spanFrom(start))
+                         conformances: conformances, typeBindings: bindings, whereClauses: whereClauses, visibility: visibility, span: spanFrom(start))
     }
 
     // An extension `extension T { … }` or `extension T: I { … }`: `fun` and `static fun` members and computed
@@ -308,17 +320,25 @@ public struct Parser {
         var conformance: Conformance? = nil
         if eat(.colon) {
             let ifaceSpan = currentSpan
-            conformance = Conformance(name: expectIdent(), span: ifaceSpan)
+            let iface = expectIdent()
+            // `extension Box: Equatable where T: Equatable` — a conditional conformance (task 118.4.3).
+            conformance = Conformance(name: iface, span: ifaceSpan, whereClauses: parseWhereClauses())
+        } else if check(.kwWhere) {
+            error("a 'where' clause on an extension needs a conformance: 'extension \(name): I where …'")
+            _ = parseWhereClauses()
         }
         expect(.lBrace)
         var methods: [FuncDecl] = []
         var properties: [ComputedProperty] = []
+        var bindings: [TypeBinding] = []
         while !check(.rBrace) && !check(.eof) {
             panicking = false
             let before = pos
             if check(.kwFunc) || check(.kwStatic) {
                 requireLineStart(check(.kwStatic) ? "static" : "fun")
                 methods.append(parseFuncDecl())
+            } else if check(.kwType) {
+                bindings.append(parseTypeBinding())
             } else if check(.kwVar) || check(.kwLet) {
                 // A computed property (`var x: T { … }`) is allowed in an extension; a stored
                 // field is not (Swift's rule — extensions add no storage).
@@ -327,14 +347,64 @@ public struct Parser {
                 case .property(let p): properties.append(p)
                 }
             } else {
-                error("expected 'fun', 'static fun', or a computed property in extension body, got \(currentKind)")
+                error("expected 'fun', 'static fun', 'type', or a computed property in extension body, got \(currentKind)")
                 recover(to: Self.memberBoundary)
             }
             if pos == before { advance() }   // stray boundary token (e.g. `case`/`on`): force progress
         }
         expect(.rBrace)
         return ExtensionDecl(typeName: name, typeNameSpan: nameSpan, conformance: conformance,
-                             methods: methods, properties: properties, span: spanFrom(start))
+                             methods: methods, properties: properties, typeBindings: bindings, span: spanFrom(start))
+    }
+
+    // `type Element = Int` in a conformer's body or its conformance extension: an associated type's binding (task 118).
+    private mutating func parseTypeBinding() -> TypeBinding {
+        let start = currentSpan
+        expect(.kwType)
+        let name = expectIdent()
+        expect(.eq)
+        let type = parseTypeRef()
+        return TypeBinding(name: name, type: type, span: spanFrom(start))
+    }
+
+    // `type Element`, or bounded, `type Iter: Iterator & Sized`, in an interface body (task 118).
+    private mutating func parseAssociatedTypeDecl() -> AssociatedTypeDecl {
+        let start = currentSpan
+        expect(.kwType)
+        let name = expectIdent()
+        var bounds: [Conformance] = []
+        if eat(.colon) {
+            repeat {
+                let bspan = currentSpan
+                bounds.append(Conformance(name: expectIdent(), span: bspan))
+            } while eat(.amp)
+        }
+        let clauses = parseWhereClauses()
+        return AssociatedTypeDecl(name: name, bounds: bounds, whereClauses: clauses, span: spanFrom(start))
+    }
+
+    // `where S.Iter: Iterator, S.Iter.Element == Int` after a generic signature, comma-separated: each constraint a
+    // conformance or a same type (task 118). Empty without `where`.
+    private mutating func parseWhereClauses() -> [WhereClause] {
+        guard eat(.kwWhere) else { return [] }
+        var out: [WhereClause] = []
+        repeat {
+            let start = currentSpan
+            let subject = parseTypeRef()
+            if eat(.eqEq) {
+                let other = parseTypeRef()
+                out.append(.sameType(subject, other, span: spanFrom(start)))
+            } else {
+                expect(.colon)
+                var bounds: [Conformance] = []
+                repeat {
+                    let bspan = currentSpan
+                    bounds.append(Conformance(name: expectIdent(), span: bspan))
+                } while eat(.amp)
+                out.append(.conformance(subject, bounds, span: spanFrom(start)))
+            }
+        } while eat(.comma)
+        return out
     }
 
     // interface I {
@@ -351,6 +421,7 @@ public struct Parser {
         expect(.lBrace)
         var methods: [InterfaceMethod] = []
         var properties: [InterfacePropertyReq] = []
+        var associated: [AssociatedTypeDecl] = []
         while !check(.rBrace) && !check(.eof) {
             panicking = false
             let before = pos
@@ -360,14 +431,17 @@ public struct Parser {
             } else if check(.kwVar) {
                 requireLineStart("var")
                 properties.append(parseInterfacePropertyReq())
+            } else if check(.kwType) {
+                associated.append(parseAssociatedTypeDecl())
             } else {
-                error("expected 'fun', 'static fun', or 'var' requirement in interface body, got \(currentKind)")
+                error("expected 'fun', 'static fun', 'var' requirement, or 'type' in interface body, got \(currentKind)")
                 recover(to: Self.memberBoundary)
             }
             if pos == before { advance() }   // stray boundary token (e.g. `case`/`on`): force progress
         }
         expect(.rBrace)
-        return InterfaceDecl(name: name, refines: refines, methods: methods, properties: properties, visibility: visibility, span: spanFrom(start))
+        return InterfaceDecl(name: name, refines: refines, methods: methods, properties: properties, associatedTypes: associated,
+                             visibility: visibility, span: spanFrom(start))
     }
 
     // A method requirement: a signature, optionally followed by a `{ … }` default body.
@@ -448,8 +522,10 @@ public struct Parser {
         if eat(.arrow) {
             returnType = parseTypeRef()
         }
+        let whereClauses = parseWhereClauses()
         let body = parseBlock()
-        return FuncDecl(name: name, generics: generics, params: params, returnType: returnType, body: body, isStatic: isStatic, visibility: visibility, span: spanFrom(start))
+        return FuncDecl(name: name, generics: generics, params: params, returnType: returnType, body: body, isStatic: isStatic,
+                        whereClauses: whereClauses, visibility: visibility, span: spanFrom(start))
     }
 
     // A function's name: an identifier, or the operator a type defines as a function (`static fun +(…)`). `<<` and
@@ -607,6 +683,19 @@ public struct Parser {
         if case .ident("any") = currentKind, case .ident = peek() {
             advance()   // `any`
             var ifaces = [expectIdent()]
+            // `any Iterator<Element = Int>` fixes the interface's associated types (task 118.4.4).
+            if check(.lt) {
+                advance()
+                var fixed: [(name: String, type: TypeRef)] = []
+                repeat {
+                    let name = expectIdent()
+                    expect(.eq)
+                    fixed.append((name, parseTypeRef()))
+                } while eat(.comma)
+                expect(.gt)
+                let shown = fixed.map { "\($0.name) = \($0.type.written)" }.joined(separator: ", ")
+                return TypeRef(name: "any \(ifaces[0])<\(shown)>", existentialOf: ifaces, existentialFixed: fixed, span: spanFrom(start))
+            }
             while eat(.amp) { ifaces.append(expectIdent()) }
             return TypeRef(name: "any " + ifaces.joined(separator: " & "), existentialOf: ifaces, span: spanFrom(start))
         }
@@ -639,11 +728,17 @@ public struct Parser {
         // Module-qualified type `util.Point` / `alias.Point` (task 100.2.3.2): a `.` then a type name
         // after the head identifier names the module the type comes from. Type positions have no other
         // meaning for `.`, so this is unambiguous.
+        // A longer path names associated types through a projection (`S.Iter.Element`, task 118).
         var qualifier: String? = nil
+        var members: [String] = []
         if check(.dot), case .ident = peek() {
             advance()   // `.`
             qualifier = name
             name = expectIdent()
+            while check(.dot), case .ident = peek() {
+                advance()   // `.`
+                members.append(expectIdent())
+            }
         }
         // Applied generic type `Box<Int>` / `Map<String, Int>` (M5 5.2.1). Angle brackets are
         // generic only in type position (decided, 5.0.6), so a `<` here is unambiguous.
@@ -654,7 +749,7 @@ public struct Parser {
             expect(.gt)
             return TypeRef(name: name, genericArgs: args, qualifier: qualifier, span: spanFrom(start))   // `name` is the base; args carry the arguments
         }
-        return TypeRef(name: name, qualifier: qualifier, span: spanFrom(start))
+        return TypeRef(name: name, qualifier: qualifier, members: members, span: spanFrom(start))
     }
 
     private func renderFnType(_ params: [TypeRef], _ ret: TypeRef?) -> String {

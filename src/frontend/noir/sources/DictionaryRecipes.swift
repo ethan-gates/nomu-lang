@@ -34,9 +34,13 @@ public struct DictionaryRecipe: Codable, Equatable {
     public let bounds: [[String]]                     // per type parameter, name-sorted
     public let needs: [DictionaryNeed]
     public let signature: RecipeSignature?
+    // The projections the trailing `generics` stand for (task 118), in order, each over the ones before it: a caller
+    // computes their arguments from the conformers' bindings. Nil when there are none.
+    public let projections: [Type]?
     public init(symbol: String, generics: [String], bounds: [[String]], needs: [DictionaryNeed],
-                signature: RecipeSignature? = nil) {
+                signature: RecipeSignature? = nil, projections: [Type]? = nil) {
         self.symbol = symbol; self.generics = generics; self.bounds = bounds; self.needs = needs; self.signature = signature
+        self.projections = projections
     }
 }
 
@@ -102,7 +106,8 @@ public struct DictionaryRecipes: Codable, Equatable {
             recipes: recipes.map { DictionaryRecipe(symbol: symbol($0.symbol), generics: $0.generics, bounds: $0.bounds,
                                                     needs: $0.needs.map(need),
                                                     signature: $0.signature.map {
-                                                        RecipeSignature(params: $0.params.map(type), ret: type($0.ret)) }) },
+                                                        RecipeSignature(params: $0.params.map(type), ret: type($0.ret)) },
+                                                    projections: $0.projections) },
             layouts: layouts.map { DictionaryLayout(name: name($0.name), generics: $0.generics, kind: $0.kind,
                                                     fields: $0.fields.map { $0.map(type) }, fieldNames: $0.fieldNames,
                                                     caseNames: $0.caseNames, fromTypeParameter: $0.fromTypeParameter) })
@@ -280,12 +285,17 @@ public func dictionaryRecipes(_ decls: [NOIRDecl], imported: DictionaryRecipes? 
     var recipes: [DictionaryRecipe] = []
     func record(_ symbol: String, _ params: [NOIRGenericParam], _ body: [NOIRStmt], signature: RecipeSignature? = nil) {
         let names = params.map(\.name)
+        let projections = params.compactMap(\.projection)
         recipes.append(DictionaryRecipe(symbol: symbol, generics: names, bounds: params.map { $0.bounds.sorted() },
                                         needs: needs(of: body, params: Set(names), classes: classes, generics: generics),
-                                        signature: signature))
+                                        signature: signature, projections: projections.isEmpty ? nil : projections))
     }
     func method(_ type: String, _ typeParams: [NOIRGenericParam], _ m: NOIRFunc, kind: NamedKind = .struct_) {
         let selfType = typeParams.isEmpty ? Type.named(type, kind) : Type.generic(base: type, args: typeParams.map { .typeParam($0.name) })
+        // A conditional conformance's method holds its condition's witness tables too (task 118.4.3).
+        let typeParams = typeParams.map { g in
+            NOIRGenericParam(name: g.name, bounds: g.bounds + (m.condition?[g.name] ?? []), isShared: g.isShared, projection: g.projection)
+        }
         record("m:\(type):\(m.name)", typeParams + m.generics, m.body,
                signature: RecipeSignature(params: [selfType] + m.params.map(\.type), ret: m.returnType))
     }
@@ -370,7 +380,7 @@ extension DictionaryRecipes {
             let add = (extra[r.symbol] ?? []).filter { !r.needs.contains($0) }
             if add.isEmpty { return r }
             return DictionaryRecipe(symbol: r.symbol, generics: r.generics, bounds: r.bounds, needs: r.needs + add,
-                                    signature: r.signature)
+                                    signature: r.signature, projections: r.projections)
         }
         var all = Dictionary(layouts.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         for l in more { all[l.name] = l }

@@ -1,0 +1,56 @@
+// Constraints between associated types from another module: a conformer declared here, the imported generics
+// called at its type and the library's, and a generic written here against `S.Element`.
+import pkg/lib
+
+struct Odds: Cursor {
+    type Element = Int
+    var at: Int
+    fun next() -> Option<Int> {
+        if at > 7 {
+            return .none
+        }
+        at += 2
+        return .some(value: at - 2)
+    }
+}
+
+struct OddSeq: Source {
+    type Element = Int
+    type Iter = Odds
+    let start: Int
+    fun iterator() -> Odds {
+        return Odds(at: start)
+    }
+}
+
+fun lastOf<S: Source>(s: S) -> Option<S.Element> {
+    var it = s.iterator()
+    var last: Option<S.Element> = .none
+    while true {
+        switch it.next() {
+        case .some(let v): last = .some(value: v)
+        case .none: return last
+        }
+    }
+    return last
+}
+
+fun main() {
+    print(sum(s: Upto(n: 5)))
+    print(" ")
+    print(sum(s: OddSeq(start: 1)))
+    print(" ")
+    switch firstOf(s: Once(value: "hi")) {
+    case .some(let v): print(v)
+    case .none: print("none")
+    }
+    print(" ")
+    switch lastOf(s: OddSeq(start: 1)) {
+    case .some(let v): print(v)
+    case .none: print(-1)
+    }
+    print(" ")
+    // `any Cursor<Element = Int>` from the library, holding its conformer and this module's (task 118.4.4).
+    print(drainAll(its: [CountIter(at: 0, end: 4), Odds(at: 1)]))
+    print("\n")
+}

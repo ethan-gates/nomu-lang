@@ -25,6 +25,10 @@ public indirect enum Type: Equatable, Codable {
     case rawPtr                                     // `RawPtr` — an untyped, byte-addressable unmanaged (addrspace 0) address (task 125). A value type holding one raw word; never a GC root.
     case ptr(Type)                                  // `Ptr<T>` — a typed unmanaged (addrspace 0) pointer to `T`; `T` gives the element stride + load/store type (task 125). A value type; never a GC root.
     case function(params: [Type], ret: Type)       // closures and named functions share this
+    // An associated type projected from a type parameter, `Self`, or another projection: `S.Iter`, `S.Iter.Element`
+    // (task 118). Abstract in a generic body, with the bounds its declaration and `where` clauses give it; a
+    // projection on a concrete type resolves to the conformer's binding, so specialized code never holds one.
+    case projection(base: Type, name: String)
     case error                                     // unresolved / failed typing; suppresses cascades
 }
 
@@ -51,6 +55,7 @@ extension Type: CustomStringConvertible {
         case .ptr(let elem):   return "Ptr<\(elem)>"
         case .function(let params, let ret):
             return "(" + params.map(\.description).joined(separator: ", ") + ") -> \(ret)"
+        case .projection(let base, let name): return "\(base).\(name)"
         }
     }
 }
@@ -102,6 +107,7 @@ extension Type {
         case .composition(let is_): return "any_" + is_.joined(separator: "_")
         case .opaque(let ifs, _): return "some_" + ifs.joined(separator: "_")
         case .typeParam(let p): return p
+        case .projection(let b, let n): return b.specializationKey + "_" + n
         case .selfType: return "Self"
         case .error: return "error"
         }
@@ -115,6 +121,7 @@ extension Type {
         case .generic(_, let args): return args.contains { $0.mentionsError }
         case .array(let e), .ptr(let e): return e.mentionsError
         case .function(let ps, let r): return r.mentionsError || ps.contains { $0.mentionsError }
+        case .projection(let b, _): return b.mentionsError
         default: return false
         }
     }
@@ -126,6 +133,7 @@ extension Type {
         case .generic(_, let args): return args.contains { $0.mentionsSelf }
         case .array(let e), .ptr(let e): return e.mentionsSelf
         case .function(let ps, let r): return r.mentionsSelf || ps.contains { $0.mentionsSelf }
+        case .projection(let b, _): return b.mentionsSelf
         default: return false
         }
     }
@@ -138,6 +146,7 @@ extension Type {
         case .array(let e): return .array(e.replacingSelf(with: t))
         case .ptr(let e): return .ptr(e.replacingSelf(with: t))
         case .function(let ps, let r): return .function(params: ps.map { $0.replacingSelf(with: t) }, ret: r.replacingSelf(with: t))
+        case .projection(let b, let n): return .projection(base: b.replacingSelf(with: t), name: n)
         default: return self
         }
     }
@@ -148,6 +157,7 @@ extension Type {
         case .generic(_, let args): return args.contains { $0.mentionsTypeParameter }
         case .array(let e), .ptr(let e): return e.mentionsTypeParameter
         case .function(let ps, let r): return r.mentionsTypeParameter || ps.contains { $0.mentionsTypeParameter }
+        case .projection(let b, _): return b.mentionsTypeParameter
         default: return false
         }
     }

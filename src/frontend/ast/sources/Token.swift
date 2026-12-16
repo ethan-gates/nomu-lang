@@ -23,6 +23,7 @@ public enum TokenKind: Hashable {
     case kwIf, kwElse
     case kwIn
     case kwWhile, kwBreak, kwContinue
+    case kwType, kwWhere   // associated types and their constraints (task 118)
 
     // Punctuation
     case lBrace, rBrace       // { }
@@ -90,6 +91,8 @@ extension TokenKind {
         case .kwElse: return "else"
         case .kwIn: return "in"
         case .kwWhile: return "while"
+        case .kwType: return "type"
+        case .kwWhere: return "where"
         case .kwBreak: return "break"
         case .kwContinue: return "continue"
         case .boolLit(let b): return b ? "true" : "false"

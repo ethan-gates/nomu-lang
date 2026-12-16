@@ -1,0 +1,123 @@
+// The prelude's iteration protocol (task 117.1.1): `Array`, `Range` and `Channel` conform to `Sequence`, and `Array`
+// to `Equatable` where its element does. Each is iterated directly, through a generic here and through the library's,
+// compiled once there in debug. An array's iterator holds the array as it was when made; one made with an index out of
+// range ends at once. Arrays of strings, of arrays and of a class.
+import pkg/lib
+
+class Node {
+    let label: String
+}
+
+fun sum<S: Sequence>(s: S) -> Int where S.Element == Int {
+    var it = s.iterator()
+    var t = 0
+    while true {
+        switch it.next() {
+        case .some(let v): t += v
+        case .none: return t
+        }
+    }
+    return t
+}
+
+fun labels<S: Sequence>(s: S) -> String where S.Element == Node {
+    var it = s.iterator()
+    var out = ""
+    while true {
+        switch it.next() {
+        case .some(let n): out = out.concat(n.label)
+        case .none: return out
+        }
+    }
+    return out
+}
+
+fun drain(it: ArrayIterator<Int>) -> Int {
+    var i = it
+    var c = 0
+    while true {
+        switch i.next() {
+        case .some(let v): c += 1
+        case .none: return c
+        }
+    }
+    return c
+}
+
+fun produce(ch: Channel<Int>, n: Int) {
+    var i = 1
+    while i <= n {
+        ch.send(i)
+        i += 1
+    }
+    ch.close()
+}
+
+fun show(b: Bool) {
+    if b {
+        print("t")
+    } else {
+        print("f")
+    }
+}
+
+fun main() {
+    let xs = [1, 2, 3, 4]
+    var it = xs.iterator()
+    switch it.next() {
+    case .some(let v): print(v)
+    case .none: print(-1)
+    }
+    print(" ")
+    print(sum(xs))
+    print(" ")
+    print(lib.total(xs))
+    print(" ")
+    print(lib.count(["a", "b", "c"]))
+    print(" ")
+    print(lib.count([[1], [2, 3]]))
+    print(" ")
+    switch lib.first(["x", "y"]) {
+    case .some(let s): print(s)
+    case .none: print("-")
+    }
+    print(" ")
+    print(labels([Node(label: "p"), Node(label: "q")]))
+    print(" ")
+
+    // The array as it was when the iterator was made.
+    var ys = [1, 2, 3]
+    let before = ys.iterator()
+    ys.append(4)
+    print(drain(before))
+    print(" ")
+    print(drain(ArrayIterator(items: ys, index: -1)))
+    print(drain(ArrayIterator(items: ys, index: 9)))
+    print(" ")
+
+    let r = Range(start: 2, end: 6)
+    print(sum(r))
+    print(" ")
+    print(lib.total(r))
+    print(" ")
+    print(lib.count(Range(start: 5, end: 1)))
+    print(" ")
+
+    let ch = Channel<Int>.make(capacity: 2)
+    fiber produce(ch, 5)
+    print(lib.total(ch))
+    print(" ")
+    let ch2 = Channel<Int>.make(capacity: 0)
+    fiber produce(ch2, 3)
+    print(sum(ch2))
+    print(" ")
+
+    show(xs == [1, 2, 3, 4])
+    show(xs != [1, 2, 3])
+    show([[1], [2]] == [[1], [2]])
+    show([["a"], ["b"]] == [["a"], ["c"]])
+    show(lib.same([1, 2], [1, 2]))
+    show(lib.same([[1], [2]], [[1], [3]]))
+    show(lib.differ(["x"], ["y"]))
+    print("\n")
+}

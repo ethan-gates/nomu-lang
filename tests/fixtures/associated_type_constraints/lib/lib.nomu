@@ -1,0 +1,96 @@
+// Constraints between associated types across a module boundary (task 118.4.2): `Source` ties its `Iter`'s
+// `Element` to its own, so generic code writes `S.Element`; the exported generics are compiled once here.
+
+package interface Cursor {
+    type Element
+    fun next() -> Option<Element>
+}
+
+package interface Source {
+    type Element
+    type Iter: Cursor where Iter.Element == Element
+    fun iterator() -> Iter
+}
+
+package struct CountIter: Cursor {
+    type Element = Int
+    var at: Int
+    let end: Int
+    fun next() -> Option<Int> {
+        if at == end {
+            return .none
+        }
+        at += 1
+        return .some(value: at - 1)
+    }
+}
+
+package struct Upto: Source {
+    type Element = Int
+    type Iter = CountIter
+    let n: Int
+    fun iterator() -> CountIter {
+        return CountIter(at: 0, end: n)
+    }
+}
+
+package struct OnceIter<T>: Cursor {
+    type Element = T
+    var item: Option<T>
+    fun next() -> Option<T> {
+        let out = item
+        item = .none
+        return out
+    }
+}
+
+package struct Once<T>: Source {
+    type Element = T
+    type Iter = OnceIter<T>
+    let value: T
+    fun iterator() -> OnceIter<T> {
+        return OnceIter(item: .some(value: value))
+    }
+}
+
+package fun sum<S: Source>(s: S) -> Int where S.Element == Int {
+    var it = s.iterator()
+    var total = 0
+    while true {
+        switch it.next() {
+        case .some(let v): total += v
+        case .none: return total
+        }
+    }
+    return total
+}
+
+package fun firstOf<S: Source>(s: S) -> Option<S.Element> {
+    var it = s.iterator()
+    let x: Option<S.Element> = it.next()
+    return x
+}
+
+
+// Existentials with a fixed associated type across the boundary (task 118.4.4).
+package fun drainOne(it: any Cursor<Element = Int>) -> Int {
+    var i = it
+    var t = 0
+    while true {
+        switch i.next() {
+        case .some(let v): t += v
+        case .none: return t
+        }
+    }
+    return t
+}
+
+package fun drainAll(its: Array<any Cursor<Element = Int>>) -> Int {
+    var total = 0
+    var k = 0
+    while k < its.count {
+        total += drainOne(it: its[k])
+        k += 1
+    }
+    return total
+}

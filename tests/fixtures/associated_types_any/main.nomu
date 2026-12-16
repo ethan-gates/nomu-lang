@@ -1,0 +1,59 @@
+// Existentials with fixed associated types (task 118.4.4): `any Cursor<Element = Int>` holding conformers, one
+// generic, in a parameter, an array and a binding; each requirement's `Element` is `Int` there.
+
+interface Cursor {
+    type Element
+    fun next() -> Option<Element>
+}
+
+struct CountIter: Cursor {
+    type Element = Int
+    var at: Int
+    let end: Int
+    fun next() -> Option<Int> {
+        if at == end {
+            return .none
+        }
+        at += 1
+        return .some(value: at - 1)
+    }
+}
+
+struct OnceIter<T>: Cursor {
+    type Element = T
+    var item: Option<T>
+    fun next() -> Option<T> {
+        let out = item
+        item = .none
+        return out
+    }
+}
+
+fun drain(it: any Cursor<Element = Int>) -> Int {
+    var i = it
+    var t = 0
+    while true {
+        switch i.next() {
+        case .some(let v): t += v
+        case .none: return t
+        }
+    }
+    return t
+}
+
+fun main() {
+    print(drain(it: CountIter(at: 0, end: 5)))
+    print(" ")
+    let its: Array<any Cursor<Element = Int>> = [CountIter(at: 1, end: 3), OnceIter<Int>(item: .some(value: 7))]
+    var total = 0
+    var k = 0
+    while k < its.count {
+        total += drain(it: its[k])
+        k += 1
+    }
+    print(total)
+    print(" ")
+    let one: any Cursor<Element = Int> = CountIter(at: 0, end: 4)
+    print(drain(it: one))
+    print("\n")
+}

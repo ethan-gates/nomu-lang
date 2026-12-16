@@ -1,0 +1,32 @@
+// Conditional conformance from another module: the operator and method called directly and through the library's
+// generics, at instances that meet the condition, nested; an instance that does not is used without them.
+import pkg/lib
+
+struct Tag: Describe {
+    let n: Int
+    fun describe() -> String {
+        return "tag"
+    }
+}
+
+class Plain {
+    var n: Int
+}
+
+fun main() {
+    print(Box(v: 3) == Box(v: 3))
+    print(" ")
+    print(same(a: Box(v: Box(v: 2)), b: Box(v: Box(v: 5))))
+    print(" ")
+    print(same(a: Box(v: "a"), b: Box(v: "a")))
+    print(" ")
+    print(show(x: Box(v: Name(s: "n"))))
+    print(" ")
+    print(show(x: Box(v: Box(v: Tag(n: 1)))))
+    print(" ")
+    print(Box(v: Name(s: "q")).describe())
+    print(" ")
+    let p = Box(v: Plain(n: 4))
+    print(p.v.n)
+    print("\n")
+}

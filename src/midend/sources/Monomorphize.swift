@@ -54,6 +54,8 @@ private final class Monomorphizer {
     var doneFuncs = Set<String>(), doneTypes = Set<String>()
     var reqFuncs  = Set<String>(), reqTypes  = Set<String>()
     var funcWork: [(base: String, args: [Type])] = []
+    // The projections the compiled-once copy being made uses, each as a parameter (`eraseFunc`, task 118).
+    private var projectionParams: [(name: String, type: Type)] = []
     var typeWork: [(base: String, args: [Type])] = []
     // A method's own type parameters (`fun map<U>`): each call names a specialization of the method, made in the
     // receiver's type for the call's arguments (`map<String>`), which joins that type's methods once all are made.
@@ -135,7 +137,7 @@ private final class Monomorphizer {
         }
         func keep(_ name: String) {
             guard keptTypes.insert(name).inserted else { return }
-            pending += erasedMethods(name, methodsOf(name)).map { eraseFunc($0).body }
+            pending += erasedMethods(name, methodsOf(name)).map { eraseFunc($0, typeGenerics: genericsOf(name)).body }
         }
         // The erased bodies are rewritten like a concrete one, except that what mentions a type parameter is kept: a
         // concrete `Option<Node>` there is the specialized enum a concrete caller or field hands it, held by value.
@@ -188,19 +190,19 @@ private final class Monomorphizer {
         // individually marked public here, so the type is the unit, 100.4.3.5.3.)
         for (name, s) in genericStructs.sorted(by: { $0.key < $1.key }) {
             out.append(.structDecl(NOIRStruct(name: name, generics: s.generics, fields: s.fields.map { rewriteField($0, [:]) },
-                                              methods: erasedMethods(name, s.methods).map(eraseFunc), span: s.span)))
+                                              methods: erasedMethods(name, s.methods).map { eraseFunc($0, typeGenerics: s.generics) }, span: s.span)))
         }
         for (name, e) in genericEnums.sorted(by: { $0.key < $1.key }) {
             let cases = e.cases.map { c in NOIREnumCase(name: c.name, fields: c.fields.map { rewriteField($0, [:]) }, span: c.span) }
             out.append(.enumDecl(NOIREnum(name: name, generics: e.generics, cases: cases,
-                                          methods: erasedMethods(name, e.methods).map(eraseFunc), span: e.span)))
+                                          methods: erasedMethods(name, e.methods).map { eraseFunc($0, typeGenerics: e.generics) }, span: e.span)))
         }
         // A generic **class** template, for the erased method path on a reference receiver (task 100.4.3.9):
         // like structs/enums, retain the template so codegen has the field layout; its methods lower erased
         // with `self` a managed object pointer and fields indexed by VWT-derived offset past the header.
         for (name, c) in genericClasses.sorted(by: { $0.key < $1.key }) {
             out.append(.classDecl(NOIRClass(name: name, generics: c.generics, fields: c.fields.map { rewriteField($0, [:]) },
-                                            methods: erasedMethods(name, c.methods).map(eraseFunc), span: c.span)))
+                                            methods: erasedMethods(name, c.methods).map { eraseFunc($0, typeGenerics: c.generics) }, span: c.span)))
         }
         // The specializations the erased bodies and templates reach.
         drainWork()
@@ -208,7 +210,9 @@ private final class Monomorphizer {
         var result = NOIRModule(decls: out, interfaces: module.interfaces, conformances: module.conformances,
                         composites: module.composites, opaqueUnderlyings: module.opaqueUnderlyings,
                         externalMutatingMethods: module.externalMutatingMethods, monoTypeArgs: monoTypeArgs,
-                        staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers)
+                        staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers,
+                        associatedBindings: module.associatedBindings,
+                        associatedTypeBounds: module.associatedTypeBounds)
         result.recipes = dictionaryRecipes(out, imported: imported)
         result.dictionaries = dictionaries
         return result
@@ -265,7 +269,14 @@ private final class Monomorphizer {
     private func requestDictionary(_ symbol: String, _ typeArgs: [Type]) {
         let key = dictionaryKey(symbol, typeArgs)
         guard requestedDictionaries.insert(key).inserted, let recipe = importedRecipes[symbol] else { return }
-        let subst = Dictionary(uniqueKeysWithValues: zip(recipe.generics, typeArgs))
+        // A projection parameter's argument is the binding its projection names at these arguments (task 118).
+        var subst = Dictionary(uniqueKeysWithValues: zip(recipe.generics, typeArgs))
+        var typeArgs = typeArgs
+        for (name, projected) in zip(recipe.generics.dropFirst(typeArgs.count), recipe.projections ?? []) {
+            let arg = resolveType(projected, subst)
+            subst[name] = arg
+            typeArgs.append(arg)
+        }
         let needs: [DictionaryInstance.Need] = recipe.needs.map { need in
             switch need {
             case .object(let t): return .object(resolveType(t, subst))
@@ -289,15 +300,36 @@ private final class Monomorphizer {
     // Likewise a static requirement on a generic conformer calls a specialization of the type's static method, or,
     // for an imported type, the producer's compiled-once one with its dictionary.
     private func specializeRequirementTypes(_ conformer: Type, _ bounds: [String]) {
+        if case .array(let elem) = conformer, let decl = module.arrayDecl {
+            specializeArrayWitnesses(decl, elem, bounds)
+            return
+        }
         guard case .named(let name, _) = conformer else { return }
         for iface in module.interfaces where bounds.contains(iface.name) {
             let types = iface.methods.flatMap { $0.selfParams + [$0.selfRet] } + iface.properties.map(\.selfType)
             for t in types where t.mentionsSelf && t != .selfType { _ = resolveType(t.replacingSelf(with: conformer), [:]) }
+            for m in iface.methods where !m.isStatic && hasConditionalMethod(name, m.name) { enqueueMethod(name, m.name, []) }
             guard let inst = instances[name] else { continue }
             for m in iface.methods where m.isStatic {
                 let fn = staticFunction(inst.base, m.name)
                 if genericFuncs[fn] != nil { enqueueFunc(fn, inst.args) }
                 else if importedRecipes[fn] != nil { requestDictionary(fn, inst.args) }
+            }
+        }
+    }
+
+    // An array's witness table names it as an instance of `Array`'s declaration (`Array<Int>`, its element recorded
+    // as an instance's arguments are), and its thunks call the declaration's functions at the element: each
+    // specialized here, or for an imported declaration, the producer's compiled-once copy with its dictionary.
+    private func specializeArrayWitnesses(_ decl: String, _ elem: Type, _ bounds: [String]) {
+        monoTypeArgs[specName(decl, [elem])] = [elem]
+        for iface in module.interfaces where bounds.contains(iface.name) {
+            let types = iface.methods.flatMap { $0.selfParams + [$0.selfRet] } + iface.properties.map(\.selfType)
+            for t in types where t.mentionsSelf && t != .selfType { _ = resolveType(t.replacingSelf(with: .array(elem)), [:]) }
+            for m in iface.methods {
+                let fn = m.isStatic ? staticFunction(decl, m.name) : "\(decl).\(m.name)"
+                if genericFuncs[fn] != nil { enqueueFunc(fn, [elem]) }
+                else if importedRecipes[fn] != nil { requestDictionary(fn, [elem]) }
             }
         }
     }
@@ -332,7 +364,8 @@ private final class Monomorphizer {
         } else {
             templates = plainMethods[owner] ?? []
         }
-        guard let tmpl = templates.first(where: { $0.name == method && !$0.generics.isEmpty }) else { return }
+        guard let tmpl = templates.first(where: { $0.name == method && (args.isEmpty ? $0.condition != nil : !$0.generics.isEmpty) })
+        else { return }
         let name = specName(method, args)
         guard !overDepth(name, at: tmpl.span) else { return }
         let subst = ownerSubst.merging(zip(tmpl.generics.map(\.name), args), uniquingKeysWith: { $1 })
@@ -348,6 +381,13 @@ private final class Monomorphizer {
             methods = plainMethods[owner] ?? []
         }
         return methods.contains { $0.name == method && !$0.generics.isEmpty && !$0.body.isEmpty }
+    }
+
+    // Whether `owner`, an instance of a generic type, has `method` from a conditional conformance (task 118.4.3).
+    private func hasConditionalMethod(_ owner: String, _ method: String) -> Bool {
+        guard let inst = instances[owner] else { return false }
+        let methods = genericStructs[inst.base]?.methods ?? genericEnums[inst.base]?.methods ?? genericClasses[inst.base]?.methods ?? []
+        return methods.contains { $0.name == method && $0.generics.isEmpty && $0.condition != nil }
     }
 
     private func enqueueMethod(_ owner: String, _ method: String, _ args: [Type]) {
@@ -387,27 +427,37 @@ private final class Monomorphizer {
         // An imported generic type's methods are compiled once in its producer. A method may be reached here with
         // no call naming it, through a bound on a specialized generic or a witness table built for this instance,
         // so each gets its dictionary.
-        for symbol in importedRecipes.keys.sorted() where symbol.hasPrefix("m:\(base):") { requestDictionary(symbol, args) }
+        // A conditional conformance's method (task 118.4.3) waits for a call: this instance may not meet its condition.
+        let conditional = Set((genericStructs[base]?.methods ?? genericEnums[base]?.methods ?? genericClasses[base]?.methods ?? [])
+            .filter { $0.condition != nil }.map { "m:\(base):\($0.name)" })
+        for symbol in importedRecipes.keys.sorted() where symbol.hasPrefix("m:\(base):") && !conditional.contains(symbol) {
+            requestDictionary(symbol, args)
+        }
         if let s = genericStructs[base] {
             guard !overDepth(name, at: s.span) else { return }
             let subst = Dictionary(uniqueKeysWithValues: zip(s.generics.map(\.name), args))
             out.append(.structDecl(NOIRStruct(name: name, generics: [],
                 fields: s.fields.map { rewriteField($0, subst) },
-                methods: s.methods.filter(\.generics.isEmpty).map { rewriteFunc($0, subst, name: $0.name) }, span: s.span)))
+                methods: s.methods.filter(eager).map { rewriteFunc($0, subst, name: $0.name) }, span: s.span)))
         } else if let e = genericEnums[base] {
             guard !overDepth(name, at: e.span) else { return }
             let subst = Dictionary(uniqueKeysWithValues: zip(e.generics.map(\.name), args))
             out.append(.enumDecl(NOIREnum(name: name, generics: [],
                 cases: e.cases.map { c in NOIREnumCase(name: c.name, fields: c.fields.map { rewriteField($0, subst) }, span: c.span) },
-                methods: e.methods.filter(\.generics.isEmpty).map { rewriteFunc($0, subst, name: $0.name) }, span: e.span)))
+                methods: e.methods.filter(eager).map { rewriteFunc($0, subst, name: $0.name) }, span: e.span)))
         } else if let c = genericClasses[base] {
             guard !overDepth(name, at: c.span) else { return }
             let subst = Dictionary(uniqueKeysWithValues: zip(c.generics.map(\.name), args))
             out.append(.classDecl(NOIRClass(name: name, generics: [],
                 fields: c.fields.map { rewriteField($0, subst) },
-                methods: c.methods.filter(\.generics.isEmpty).map { rewriteFunc($0, subst, name: $0.name) }, span: c.span)))
+                methods: c.methods.filter(eager).map { rewriteFunc($0, subst, name: $0.name) }, span: c.span)))
         }
     }
+
+    // A method every instance of its type gets: one with no type parameters of its own and no condition. A conditional
+    // conformance's method (task 118.4.3) is made only for an instance that calls it or whose witness table needs it,
+    // since another instance may not meet its condition.
+    private func eager(_ m: NOIRFunc) -> Bool { m.generics.isEmpty && m.condition == nil }
 
     private func overDepth(_ name: String, at span: Span) -> Bool {
         guard name.lazy.filter({ $0 == "<" }).count > depthCap else { return false }
@@ -495,10 +545,38 @@ private final class Monomorphizer {
     }
 
     // A body compiled once, under `erasing`: its own type parameters kept, its concrete types specialized.
-    private func eraseFunc(_ f: NOIRFunc) -> NOIRFunc {
+    // `typeGenerics`: a generic type's parameters, for one of its methods, whose projections may start from them.
+    private func eraseFunc(_ f: NOIRFunc, typeGenerics: [NOIRGenericParam] = []) -> NOIRFunc {
+        let saved = projectionParams
+        projectionParams = []
+        defer { projectionParams = saved }
         let r = rewriteFunc(f, [:], name: f.name)
-        return NOIRFunc(name: f.name, generics: f.generics, params: r.params, returnType: r.returnType, body: r.body,
-                        isMutating: f.isMutating, span: f.span)
+        return NOIRFunc(name: f.name, generics: f.generics + projectionGenerics(typeGenerics + f.generics), params: r.params,
+                        returnType: r.returnType, body: r.body, isMutating: f.isMutating, span: f.span, condition: f.condition)
+    }
+
+    private func genericsOf(_ type: String) -> [NOIRGenericParam] {
+        genericStructs[type]?.generics ?? genericEnums[type]?.generics ?? genericClasses[type]?.generics ?? []
+    }
+
+    // The parameters a compiled-once copy adds for the projections its signature and body use (task 118), in order of
+    // first use, so each one's base comes before it. Each is bounded by what its associated type declares, found in
+    // the first interface bounding its base that declares it.
+    private func projectionGenerics(_ declared: [NOIRGenericParam]) -> [NOIRGenericParam] {
+        var out: [NOIRGenericParam] = []
+        func bounds(of t: Type) -> [String] {
+            guard case .typeParam(let n) = t else { return [] }
+            return (declared + out).first(where: { $0.name == n })?.bounds ?? []
+        }
+        func withBases(_ iface: String) -> [String] {
+            [iface] + (module.interfaces.first(where: { $0.name == iface })?.bases ?? [])
+        }
+        for (name, projected) in projectionParams {
+            guard case .projection(let base, let assoc) = projected else { continue }
+            let own = bounds(of: base).flatMap(withBases).lazy.compactMap { self.module.associatedTypeBounds[$0]?[assoc] }.first ?? []
+            out.append(NOIRGenericParam(name: name, bounds: own, projection: projected))
+        }
+        return out
     }
 
     private func rewriteField(_ f: NOIRField, _ s: [String: Type]) -> NOIRField {
@@ -564,6 +642,14 @@ private final class Monomorphizer {
                 requestDictionary("m:\(base):\(method)", mArgs)
             }
             let r = rewriteExpr(recv, s)
+            // On an array (a receiver a type parameter stood for), the method is a free function of the prelude's
+            // declaration of `Array`, generic over the element, the array its first argument.
+            if case .array(let elem) = r.type, let decl = module.arrayDecl {
+                let callee = NOIRExpr(type: .void, span: e.span, kind: .varRef("\(decl).\(method)"))
+                let callArgs = [NOIRArg(label: nil, value: r)] + args.map { NOIRArg(label: nil, value: rewriteExpr($0, s)) }
+                return rewriteExpr(NOIRExpr(type: newType, span: e.span,
+                                            kind: .call(callee: callee, args: callArgs, typeArgs: [elem] + mArgs)), [:])
+            }
             // A generic method's call names its specialization for these arguments, made in the receiver's type when
             // it has the method's template; an imported type's without one is called compiled once.
             if !mArgs.isEmpty, !mArgs.contains(where: \.mentionsTypeParameter), let owner = namedName(r.type),
@@ -571,6 +657,9 @@ private final class Monomorphizer {
                 enqueueMethod(owner, method, mArgs)
                 kind = .methodCall(receiver: r, method: specName(method, mArgs), args: args.map { rewriteExpr($0, s) })
             } else {
+                if mArgs.isEmpty, let owner = namedName(r.type), hasConditionalMethod(owner, method) {
+                    enqueueMethod(owner, method, [])
+                }
                 kind = .methodCall(receiver: r, method: method, args: args.map { rewriteExpr($0, s) }, typeArgs: mArgs)
             }
         case .call(let callee, let args, let typeArgs):
@@ -619,8 +708,14 @@ private final class Monomorphizer {
                 return NOIRExpr(type: resolveType(e.type, s), span: e.span,
                                 kind: .call(callee: callee, args: operands.map { NOIRArg(label: nil, value: $0) }, typeArgs: []))
             }
-            let tn = namedName(rty) ?? "<unresolved>"
             let rArgs = args.map { NOIRArg(label: nil, value: rewriteExpr($0, s)) }
+            // An array's static functions are generic over its element, as a generic type's are.
+            if case .array(let elem) = rty, let decl = module.arrayDecl {
+                let callee = NOIRExpr(type: .void, span: e.span, kind: .varRef(staticFunction(decl, method)))
+                return rewriteExpr(NOIRExpr(type: resolveType(e.type, s), span: e.span,
+                                            kind: .call(callee: callee, args: rArgs, typeArgs: [elem])), [:])
+            }
+            let tn = namedName(rty) ?? "<unresolved>"
             // A generic type's static method is a generic function over the type's parameters (`Box.make`).
             if let inst = instances[tn] {
                 let callee = NOIRExpr(type: .void, span: e.span, kind: .varRef(staticFunction(inst.base, method)))
@@ -658,8 +753,54 @@ private final class Monomorphizer {
             return .function(params: ps.map { resolveType($0, s) }, ret: resolveType(r, s))
         case .array(let e):
             return .array(resolveType(e, s))
+        // A projection on a specialized base is that type's binding (task 118). In a compiled-once copy, one that
+        // stays abstract is a parameter of its own, which the caller's dictionary fills (`projectionParams`).
+        case .projection(let base, let name):
+            let rbase = resolveType(base, s)
+            if let bound = binding(of: rbase, name) { return resolveType(bound, [:]) }
+            let projected = Type.projection(base: rbase, name: name)
+            if erasing && rbase.mentionsTypeParameter {
+                let param = projected.description
+                if !projectionParams.contains(where: { $0.name == param }) { projectionParams.append((param, projected)) }
+                return .typeParam(param)
+            }
+            return projected
         default:
             return t
+        }
+    }
+
+    // A specialized type's binding of the associated type `name`: a generic type's, from its template with this
+    // instance's arguments; a scalar's, from its declaration's.
+    private func binding(of t: Type, _ name: String) -> Type? {
+        let declName: String
+        var args: [Type] = []
+        switch t {
+        case .named(let n, _):
+            if let inst = instances[n] { declName = inst.base; args = inst.args } else { declName = n }
+        case .generic(let base, let a):
+            declName = base; args = a
+        case .array(let e):
+            guard let decl = module.arrayDecl else { return nil }
+            declName = decl; args = [e]
+        default:
+            guard let decl = module.scalarConformers[t.specializationKey] else { return nil }
+            declName = decl
+        }
+        guard let b = module.associatedBindings[declName], let bound = b.types[name] else { return nil }
+        guard !b.generics.isEmpty, b.generics.count == args.count else { return bound }
+        return substituted(bound, Dictionary(uniqueKeysWithValues: zip(b.generics, args)))
+    }
+
+    private func substituted(_ t: Type, _ s: [String: Type]) -> Type {
+        switch t {
+        case .typeParam(let p): return s[p] ?? t
+        case .generic(let b, let a): return .generic(base: b, args: a.map { substituted($0, s) })
+        case .array(let e): return .array(substituted(e, s))
+        case .ptr(let e): return .ptr(substituted(e, s))
+        case .function(let ps, let r): return .function(params: ps.map { substituted($0, s) }, ret: substituted(r, s))
+        case .projection(let b, let n): return .projection(base: substituted(b, s), name: n)
+        default: return t
         }
     }
 

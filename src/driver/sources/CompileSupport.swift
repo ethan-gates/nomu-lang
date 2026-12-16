@@ -87,14 +87,29 @@ let runtimePrependFileNames = EmbeddedSources.runtimeFiles.map { "runtime/" + $0
 // type reference inside it that names one of the module's own exported types to that type's identity.
 func encodeExternalDecl(_ decl: TopDecl, origin: String, ownTypes: Set<String>,
                                 foreign: [String: String] = [:]) -> TopDecl {
-    func encT(_ r: TypeRef?) -> TypeRef? {
+    // `bare` names an interface's associated types, which its requirements write bare and which name no type (task
+    // 118); a dotted reference here is a projection through them, since a `.nmi` drops a module qualifier.
+    func encT(_ r: TypeRef?, bare: Set<String> = []) -> TypeRef? {
         guard let r = r else { return nil }
+        if r.qualifier != nil || bare.contains(r.name) {
+            return TypeRef(name: r.name, qualifier: r.qualifier, members: r.members, span: r.span)
+        }
         let nm = ownTypes.contains(r.name) ? ExternalName.encode(origin: origin, name: r.name)
                : foreign[r.name].map { ExternalName.encode(origin: $0, name: r.name) } ?? r.name
-        let fn = r.fn.map { FnType(params: $0.params.compactMap { encT($0) }, ret: encT($0.ret)) }
+        let fn = r.fn.map { FnType(params: $0.params.compactMap { encT($0, bare: bare) }, ret: encT($0.ret, bare: bare)) }
         return TypeRef(name: nm, fn: fn, existentialOf: r.existentialOf, opaqueOf: r.opaqueOf,
-                       genericArgs: r.genericArgs?.compactMap { encT($0) }, qualifier: r.qualifier, span: r.span)
+                       genericArgs: r.genericArgs?.compactMap { encT($0, bare: bare) }, qualifier: r.qualifier,
+                       existentialFixed: r.existentialFixed?.map { ($0.name, encT($0.type, bare: bare)!) }, span: r.span)
     }
+    func encW(_ cs: [WhereClause]) -> [WhereClause] {
+        cs.map { c in
+            switch c {
+            case .sameType(let l, let r, let span): return .sameType(encT(l)!, encT(r)!, span: span)
+            case .conformance(let t, let b, let span): return .conformance(encT(t)!, b, span: span)
+            }
+        }
+    }
+    func encB(_ bs: [TypeBinding]) -> [TypeBinding] { bs.map { TypeBinding(name: $0.name, type: encT($0.type)!, span: $0.span) } }
     // A reconstructed computed property's declared type references an imported type by its bare name;
     // origin-encode it like a field's (task 100.4.3.5.4). The accessor bodies are empty placeholders.
     func encP(_ p: ComputedProperty) -> ComputedProperty {
@@ -107,39 +122,44 @@ func encodeExternalDecl(_ decl: TopDecl, origin: String, ownTypes: Set<String>,
         FuncDecl(name: m.name, generics: m.generics,
                  params: m.params.map { Param(label: $0.label, name: $0.name, type: encT($0.type)!, span: $0.span) },
                  returnType: encT(m.returnType), body: m.body, isStatic: m.isStatic,
-                 visibility: m.visibility, span: m.span)
+                 whereClauses: encW(m.whereClauses), visibility: m.visibility, span: m.span)
     }
     let key = { ExternalName.encode(origin: origin, name: $0) }
     switch decl {
     case .funcDecl(let f):
         return .funcDecl(FuncDecl(name: key(f.name), generics: f.generics,
             params: f.params.map { Param(label: $0.label, name: $0.name, type: encT($0.type)!, span: $0.span) },
-            returnType: encT(f.returnType), body: f.body, isStatic: f.isStatic, visibility: f.visibility, span: f.span))
+            returnType: encT(f.returnType), body: f.body, isStatic: f.isStatic, whereClauses: encW(f.whereClauses),
+            visibility: f.visibility, span: f.span))
     case .structDecl(let s):
         return .structDecl(StructDecl(name: key(s.name), generics: s.generics,
             fields: s.fields.map { VarField(name: $0.name, type: encT($0.type)!, isMutable: $0.isMutable, span: $0.span) },
-            properties: s.properties.map(encP), methods: s.methods.map(encM), conformances: s.conformances, visibility: s.visibility, span: s.span))
+            properties: s.properties.map(encP), methods: s.methods.map(encM), conformances: s.conformances,
+            typeBindings: encB(s.typeBindings), whereClauses: encW(s.whereClauses), visibility: s.visibility, span: s.span))
     case .classDecl(let c):
         return .classDecl(ClassDecl(name: key(c.name), generics: c.generics,
             fields: c.fields.map { VarField(name: $0.name, type: encT($0.type)!, isMutable: $0.isMutable, span: $0.span) },
-            properties: c.properties.map(encP), methods: c.methods.map(encM), conformances: c.conformances, visibility: c.visibility, span: c.span))
+            properties: c.properties.map(encP), methods: c.methods.map(encM), conformances: c.conformances,
+            typeBindings: encB(c.typeBindings), whereClauses: encW(c.whereClauses), visibility: c.visibility, span: c.span))
     case .enumDecl(let e):
         return .enumDecl(EnumDecl(name: key(e.name), generics: e.generics,
             cases: e.cases.map { EnumCaseDecl(name: $0.name,
                 fields: $0.fields.map { VarField(name: $0.name, type: encT($0.type)!, isMutable: $0.isMutable, span: $0.span) },
                 span: $0.span) },
-            properties: e.properties.map(encP), methods: e.methods.map(encM), conformances: e.conformances, visibility: e.visibility, span: e.span))
+            properties: e.properties.map(encP), methods: e.methods.map(encM), conformances: e.conformances,
+            typeBindings: encB(e.typeBindings), whereClauses: encW(e.whereClauses), visibility: e.visibility, span: e.span))
     // An interface keeps its bare name; its requirements' types are encoded like a method's, so a requirement naming
     // a type from another module (`-> String`) resolves.
     case .interfaceDecl(let i):
+        let bare = Set(i.associatedTypes.map(\.name))
         return .interfaceDecl(InterfaceDecl(name: i.name, refines: i.refines,
             methods: i.methods.map { m in
                 InterfaceMethod(name: m.name,
-                                params: m.params.map { Param(label: $0.label, name: $0.name, type: encT($0.type)!, span: $0.span) },
-                                returnType: encT(m.returnType), defaultBody: m.defaultBody, isStatic: m.isStatic, span: m.span)
+                                params: m.params.map { Param(label: $0.label, name: $0.name, type: encT($0.type, bare: bare)!, span: $0.span) },
+                                returnType: encT(m.returnType, bare: bare), defaultBody: m.defaultBody, isStatic: m.isStatic, span: m.span)
             },
-            properties: i.properties.map { InterfacePropertyReq(name: $0.name, type: encT($0.type)!, isSettable: $0.isSettable, span: $0.span) },
-            visibility: i.visibility, span: i.span, origin: origin))
+            properties: i.properties.map { InterfacePropertyReq(name: $0.name, type: encT($0.type, bare: bare)!, isSettable: $0.isSettable, span: $0.span) },
+            associatedTypes: i.associatedTypes, visibility: i.visibility, span: i.span, origin: origin))
     default:
         return decl
     }
@@ -319,8 +339,14 @@ func shippedTemplates(_ module: NOIRModule, ownNames: Set<String>, privateTypes:
         worklist.append(decl)
         for s in statics[name] ?? [] { ship(s) }
     }
-    // Seed: every exported (`public`/`package`) generic function and type.
+    // Seed: every exported (`public`/`package`) generic function and type. A type with no decl of its own (`Array`'s
+    // declaration, which lays out nothing) has its exported generic functions seeded alone.
     for (name, decl) in own.sorted(by: { $0.key < $1.key }) where isPublic(decl) && isGeneric(decl) { ship(name) }
+    for (owner, names) in statics.sorted(by: { $0.key < $1.key }) where own[owner] == nil {
+        for name in names {
+            if case .funcDecl(let f)? = own[name], f.visibility >= .package, !f.generics.isEmpty { ship(name) }
+        }
+    }
     // Close over the non-public functions and types the shipped decls reach, transitively.
     while let decl = worklist.popLast() {
         for ref in collectReferencedNames(decl) {

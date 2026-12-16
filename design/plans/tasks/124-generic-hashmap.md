@@ -16,6 +16,11 @@ real generic map recreates the **category-3 FCA** case in two ways:
 The **D6 spill** (`c-types.md` §3.4) — whole-aggregate value reads. Same blocker as
 [tuples](109-tuples.md).
 
+Checked with the compiler after 281: a generic function reading whole elements of an
+`Array<Entry<String, Tag>>` by value (`let e = entries[i]`, a struct mixing a `String`, a class reference and an
+`Int`), and a copy of the array written through such an element, print the right values, also under
+`NOMU_GC_STRESS=1`. The blocker looks cleared; confirm with suite cases when 124 starts.
+
 ## Open (beyond the blocker)
 
 The eventual map's algorithm (swiss-table or otherwise) and whether it lives in the C `core` floor or

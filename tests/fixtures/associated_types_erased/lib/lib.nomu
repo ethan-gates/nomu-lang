@@ -1,0 +1,98 @@
+// Associated types compiled once (task 118.3): exported generics over imported interfaces, called from another module.
+// generic), and a generic function with a projection in its signature and a `where` clause.
+
+package interface Cursor {
+    type Element
+    fun next() -> Option<Element>
+}
+
+package interface Source {
+    type Iter: Cursor
+    fun iterator() -> Iter
+}
+
+package struct CountIter: Cursor {
+    type Element = Int
+    var at: Int
+    let end: Int
+    fun next() -> Option<Int> {
+        if at == end {
+            return .none
+        }
+        at += 1
+        return .some(value: at - 1)
+    }
+}
+
+package struct Upto: Source {
+    type Iter = CountIter
+    let n: Int
+    fun iterator() -> CountIter {
+        return CountIter(at: 0, end: n)
+    }
+}
+
+package struct OnceIter<T>: Cursor {
+    type Element = T
+    var item: Option<T>
+    fun next() -> Option<T> {
+        let out = item
+        item = .none
+        return out
+    }
+}
+
+package struct Once<T>: Source {
+    type Iter = OnceIter<T>
+    let value: T
+    fun iterator() -> OnceIter<T> {
+        return OnceIter(item: .some(value: value))
+    }
+}
+
+// Exported generics over the interfaces, compiled once here: their bodies use projections (`S.Iter`, its `Element`),
+// each a parameter of the compiled-once copy that the caller's dictionary fills (task 118.3).
+package fun sum<S: Source>(s: S) -> Int where S.Iter.Element == Int {
+    var it = s.iterator()
+    var total = 0
+    while true {
+        switch it.next() {
+        case .some(let v): total += v
+        case .none: return total
+        }
+    }
+    return total
+}
+
+package fun firstOf<S: Source>(s: S) -> Option<S.Iter.Element> {
+    var it = s.iterator()
+    return it.next()
+}
+
+package fun count<I: Cursor>(it: I) -> Int {
+    var i = it
+    var c = 0
+    while true {
+        switch i.next() {
+        case .some(let v): c += 1
+        case .none: return c
+        }
+    }
+    return c
+}
+
+// A generic type with a `where` clause (118.4.1), its method compiled once here and called from another module.
+package struct Totaler<S: Source> where S.Iter.Element == Int {
+    let seq: S
+    fun total() -> Int {
+        var it = seq.iterator()
+        var t = 0
+        while true {
+            switch it.next() {
+            case .some(let v): t += v
+            case .none: return t
+            }
+        }
+        return t
+    }
+}

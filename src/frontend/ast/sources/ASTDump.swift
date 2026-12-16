@@ -28,11 +28,13 @@ private func appendTopDecl(_ decl: TopDecl, ind: String, into lines: inout [Stri
     switch decl {
     case .structDecl(let s):
         lines.append("\(ind)StructDecl '\(s.name)'\(conformanceSuffix(s.conformances))")
+        appendBindings(s.typeBindings, ind: ind + "  ", into: &lines)
         for f in s.fields { lines.append("\(ind)  \(f.isMutable ? "var" : "let") \(f.name): \(f.type.name)") }
         for p in s.properties { appendProperty(p, ind: ind + "  ", into: &lines) }
         for m in s.methods { appendMethod(m, ind: ind + "  ", into: &lines) }
     case .enumDecl(let e):
         lines.append("\(ind)EnumDecl '\(e.name)'\(conformanceSuffix(e.conformances))")
+        appendBindings(e.typeBindings, ind: ind + "  ", into: &lines)
         for c in e.cases {
             let fields = c.fields.map { "\($0.name): \($0.type.name)" }.joined(separator: ", ")
             lines.append("\(ind)  Case '\(c.name)'(\(fields))")
@@ -41,6 +43,7 @@ private func appendTopDecl(_ decl: TopDecl, ind: String, into lines: inout [Stri
         for m in e.methods { appendMethod(m, ind: ind + "  ", into: &lines) }
     case .classDecl(let c):
         lines.append("\(ind)ClassDecl '\(c.name)'\(conformanceSuffix(c.conformances))")
+        appendBindings(c.typeBindings, ind: ind + "  ", into: &lines)
         for f in c.fields { lines.append("\(ind)  \(f.isMutable ? "var" : "let") \(f.name): \(f.type.name)") }
         for p in c.properties { appendProperty(p, ind: ind + "  ", into: &lines) }
         for m in c.methods { appendMethod(m, ind: ind + "  ", into: &lines) }
@@ -61,6 +64,9 @@ private func appendTopDecl(_ decl: TopDecl, ind: String, into lines: inout [Stri
         lines.append("\(ind)GlobalDecl \(g.isMutable ? "var" : "let") '\(g.name)'\(type) = \(describeExpr(g.value))")
     case .interfaceDecl(let i):
         lines.append("\(ind)InterfaceDecl '\(i.name)'\(conformanceSuffix(i.refines))")
+        for a in i.associatedTypes {
+            lines.append("\(ind)  AssociatedType '\(a.name)'\(conformanceSuffix(a.bounds))\(whereSuffix(a.whereClauses))")
+        }
         for m in i.methods {
             let params = m.params.map { "\($0.label): \($0.type.name)" }.joined(separator: ", ")
             let ret = m.returnType.map { " -> \($0.name)" } ?? ""
@@ -74,10 +80,11 @@ private func appendTopDecl(_ decl: TopDecl, ind: String, into lines: inout [Stri
     case .funcDecl(let f):
         let params = f.params.map { "\($0.label): \($0.type.name)" }.joined(separator: ", ")
         let ret = f.returnType.map { " -> \($0.name)" } ?? ""
-        lines.append("\(ind)FuncDecl '\(f.name)'(\(params))\(ret)")
+        lines.append("\(ind)FuncDecl '\(f.name)'(\(params))\(ret)\(whereSuffix(f.whereClauses))")
         appendBlock(f.body, ind: ind + "  ", into: &lines)
     case .extensionDecl(let x):
-        lines.append("\(ind)ExtensionDecl '\(x.typeName)'")
+        lines.append("\(ind)ExtensionDecl '\(x.typeName)'\(conformanceSuffix(x.conformance.map { [$0] } ?? []))")
+        appendBindings(x.typeBindings, ind: ind + "  ", into: &lines)
         for m in x.methods { appendMethod(m, ind: ind + "  ", into: &lines) }
     }
 }
@@ -87,8 +94,25 @@ private func appendMethod(_ m: FuncDecl, ind: String, into lines: inout [String]
     let params = m.params.map { "\($0.label): \($0.type.name)" }.joined(separator: ", ")
     let ret = m.returnType.map { " -> \($0.name)" } ?? ""
     let kind = m.isStatic ? "StaticMethod" : "Method"
-    lines.append("\(ind)\(kind) '\(m.name)'(\(params))\(ret)")
+    lines.append("\(ind)\(kind) '\(m.name)'(\(params))\(ret)\(whereSuffix(m.whereClauses))")
     appendBlock(m.body, ind: ind + "  ", into: &lines)
+}
+
+// A conformer's associated-type bindings, `type Element = Int` (task 118).
+private func appendBindings(_ bs: [TypeBinding], ind: String, into lines: inout [String]) {
+    for b in bs { lines.append("\(ind)TypeBinding '\(b.name)' = \(b.type.written)") }
+}
+
+// A signature's `where` clause, as written (task 118).
+private func whereSuffix(_ cs: [WhereClause]) -> String {
+    guard !cs.isEmpty else { return "" }
+    let parts: [String] = cs.map { c in
+        switch c {
+        case .conformance(let t, let bounds, _): return "\(t.written): " + bounds.map(\.name).joined(separator: " & ")
+        case .sameType(let a, let b, _): return "\(a.written) == \(b.written)"
+        }
+    }
+    return " where " + parts.joined(separator: ", ")
 }
 
 private func conformanceSuffix(_ cs: [Conformance]) -> String {

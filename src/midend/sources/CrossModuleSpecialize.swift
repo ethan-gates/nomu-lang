@@ -79,7 +79,9 @@ public func injectImportedTemplates(into module: NOIRModule, templates: [Importe
                             opaqueUnderlyings: module.opaqueUnderlyings,
                             externalMutatingMethods: module.externalMutatingMethods,
                             monoTypeArgs: module.monoTypeArgs, staticWitnesses: module.staticWitnesses,
-                            scalarConformers: module.scalarConformers)
+                            scalarConformers: module.scalarConformers,
+                        associatedBindings: module.associatedBindings,
+                        associatedTypeBounds: module.associatedTypeBounds)
     return SpecializeInjection(module: merged, localizedNames: localized)
 }
 
@@ -101,7 +103,8 @@ private func renamedInternal(_ d: NOIRDecl, to key: String) -> NOIRDecl {
     switch d {
     case .funcDecl(let f):
         return .funcDecl(NOIRFunc(name: key, generics: f.generics, params: f.params, returnType: f.returnType,
-                                  body: f.body, isMutating: f.isMutating, visibility: .internal, span: f.span))
+                                  body: f.body, isMutating: f.isMutating, visibility: .internal, span: f.span,
+                                  condition: f.condition))
     case .structDecl(let s):
         return .structDecl(NOIRStruct(name: key, generics: s.generics, fields: s.fields, methods: s.methods, span: s.span))
     case .classDecl(let c):

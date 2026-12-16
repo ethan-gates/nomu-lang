@@ -58,10 +58,30 @@ enum GenericInference {
                 s.diags.error("type '\(inferred)' is not shareable, but type parameter '\(g.name)' of '\(name)' is declared 'shared'", at: span)
             }
         }
+        dischargeWhere(&s, sig.whereClauses, subst, owner: name, at: span)
         let typeArgs = sig.generics.map { subst[$0.name] ?? .error }
         let calleeType = Type.function(params: sig.params, ret: sig.ret)
         return NOIRExpr(type: s.substitute(sig.ret, subst), span: span,
                       kind: .call(callee: NOIRGen.irVar(callee, calleeType, span), args: args, typeArgs: typeArgs))
+    }
+
+    // A generic call's `where` clause, with the inferred type arguments in place (task 118): each same-type
+    // constraint's two sides are one type, and each constrained projection conforms to its interfaces.
+    static func dischargeWhere(_ s: inout Sema, _ env: Sema.WhereEnv, _ subst: [String: Type], owner: String, at span: Span) {
+        guard !env.isEmpty, !subst.values.contains(.error) else { return }
+        for c in env.sameTypes {
+            // In a generic body, the body's own clause may already make the two sides one.
+            let l = s.whereApplied(s.substitute(c.lhs, subst)), r = s.whereApplied(s.substitute(c.rhs, subst))
+            if l != r, !l.mentionsError, !r.mentionsError {
+                s.diags.error("'\(OperatorCalls.shown(l))' is not '\(OperatorCalls.shown(r))', required by the 'where' clause of '\(owner)' ('\(c.written)')", at: span)
+            }
+        }
+        for b in env.bounds {
+            let t = s.substitute(b.type, subst)
+            for i in b.interfaces where !t.mentionsError && !typeConforms(&s, t, to: i) {
+                s.diags.error("type '\(OperatorCalls.shown(t))' does not conform to '\(i)', required by the 'where' clause of '\(owner)' ('\(b.written)')", at: span)
+            }
+        }
     }
 
     // A generic call's arguments, each checked against its parameter as far as it is known: the type parameters the
@@ -147,14 +167,36 @@ enum GenericInference {
     // specializes to a concrete `T` — no witness required (M5 5.6).
     static func typeConforms(_ s: inout Sema, _ t: Type, to iface: String) -> Bool {
         if case .named(let tn, _) = t { return s.allConformsTo[tn]?.contains(iface) == true }
+        // An array conforms through the prelude's declaration of `Array`, as that generic type's application.
+        if case .array(let e) = t, let decl = s.arrayDecl { return typeConforms(&s, .generic(base: decl, args: [e]), to: iface) }
         // A scalar conforms through its declaration.
         if let decl = s.scalarDecl(t) { return s.allConformsTo[decl]?.contains(iface) == true }
-        // A generic type's conformance is declared on its template and holds for every application of it.
-        if case .generic(let base, _) = t { return s.allConformsTo[base]?.contains(iface) == true }
+        // A generic type's conformance is declared on its template and holds for every application of it, or, when
+        // conditional, for each whose arguments meet its condition (task 118.4.3).
+        if case .generic(let base, let args) = t {
+            guard s.allConformsTo[base]?.contains(iface) == true else { return false }
+            guard let condition = s.conditionalConformances[base]?[iface] else { return true }
+            let params = genericParamsOf(&s, base).map(\.name)
+            guard params.count == args.count else { return false }
+            let subst = Dictionary(uniqueKeysWithValues: zip(params, args))
+            for b in condition.bounds {
+                let bt = s.whereApplied(s.substitute(b.type, subst))
+                if b.interfaces.contains(where: { !typeConforms(&s, bt, to: $0) }) { return false }
+            }
+            for c in condition.sameTypes where s.whereApplied(s.substitute(c.lhs, subst)) != s.whereApplied(s.substitute(c.rhs, subst)) {
+                return false
+            }
+            return true
+        }
         // A bound type parameter satisfies a bound it declares, directly or by refinement — so a
         // `K: Hashable` in scope can be passed as the argument of a `<K2: Hashable>` type (`Entry<K>`).
         if case .typeParam(let n) = t {
-            let bounds = s.genericBounds[n] ?? []
+            let bounds = s.paramBounds(n)
+            return bounds.contains(iface) || bounds.contains { s.transitiveBases($0).contains(iface) }
+        }
+        // A projection satisfies the bounds its associated type declares (task 118).
+        if case .projection = t {
+            let bounds = AssociatedTypes.bounds(s, of: t)
             return bounds.contains(iface) || bounds.contains { s.transitiveBases($0).contains(iface) }
         }
         return false
@@ -254,6 +296,10 @@ enum GenericInference {
                 s.diags.error("type '\(inferred)' is not shareable, but type parameter '\(g.name)' of '\(name)' is declared 'shared'", at: span)
             }
         }
+        // The type's `where` clause, at these arguments (task 118).
+        if let env = s.typeWhere[owner] {
+            dischargeWhere(&s, env, subst, owner: ExternalName.decode(owner)?.name ?? owner, at: span)
+        }
         return generics.map { subst[$0.name] ?? .error }
     }
 
@@ -274,29 +320,51 @@ enum GenericInference {
     // resolved with the type's own generic params in scope (so a bare `T` becomes `.typeParam`), then
     // substituted to the concrete arguments. Mirrors `genericMemberType` for fields (task 151).
     // A method's own type parameters stay type parameters, for the call to infer.
-    static func genericMethodSig(_ s: inout Sema, _ base: String, _ args: [Type], _ m: FuncDecl) -> (params: [Type], ret: Type) {
+    // Its `where` clause too, the type's arguments in place, for the call to discharge (task 118).
+    static func genericMethodSig(_ s: inout Sema, _ base: String, _ args: [Type], _ m: FuncDecl)
+        -> (params: [Type], ret: Type, whereClauses: Sema.WhereEnv) {
         let gens = genericParamsOf(&s, base)
-        let saved = s.genericScope, savedCheck = s.checksSharedArgs
+        let saved = (s.genericScope, s.genericBounds, s.whereEnv), savedCheck = s.checksSharedArgs
         s.genericScope = Set(gens.map(\.name) + m.generics.map(\.name)); s.checksSharedArgs = false
-        defer { s.genericScope = saved; s.checksSharedArgs = savedCheck }
+        for g in gens + m.generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
+        // The type's clause holds in its members' signatures; the method's own is what a call discharges.
+        s.whereEnv = s.typeWhere[base] ?? Sema.WhereEnv()
+        let own = s.resolveWhere(m.whereClauses, reporting: false)
+        s.whereEnv = s.whereEnv.merged(own)
+        defer { (s.genericScope, s.genericBounds, s.whereEnv) = saved; s.checksSharedArgs = savedCheck }
         let subst = genericSubst(&s, base, args)
-        return (m.params.map { s.substitute(s.resolve($0.type), subst) }, s.substitute(s.resolve(m.returnType), subst))
+        return (m.params.map { s.substitute(s.resolve($0.type), subst) }, s.substitute(s.resolve(m.returnType), subst),
+                substituted(&s, own, subst))
     }
 
-    // A non-generic type's method with its own type parameters: its signature, those parameters in scope.
-    static func ownGenericSig(_ s: inout Sema, _ m: FuncDecl) -> (params: [Type], ret: Type) {
-        let saved = s.genericScope, savedCheck = s.checksSharedArgs
+    // A non-generic type's method with its own type parameters: its signature and `where` clause, those parameters in
+    // scope.
+    static func ownGenericSig(_ s: inout Sema, _ m: FuncDecl) -> (params: [Type], ret: Type, whereClauses: Sema.WhereEnv) {
+        let saved = (s.genericScope, s.genericBounds, s.whereEnv), savedCheck = s.checksSharedArgs
         s.genericScope = s.genericScope.union(m.generics.map(\.name)); s.checksSharedArgs = false
-        defer { s.genericScope = saved; s.checksSharedArgs = savedCheck }
-        return (m.params.map { s.resolve($0.type) }, s.resolve(m.returnType))
+        for g in m.generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
+        s.whereEnv = s.resolveWhere(m.whereClauses, reporting: false)
+        defer { (s.genericScope, s.genericBounds, s.whereEnv) = saved; s.checksSharedArgs = savedCheck }
+        return (m.params.map { s.resolve($0.type) }, s.resolve(m.returnType), s.whereEnv)
+    }
+
+    // A `where` clause with type arguments in place of type parameters.
+    static func substituted(_ s: inout Sema, _ env: Sema.WhereEnv, _ subst: [String: Type]) -> Sema.WhereEnv {
+        guard !subst.isEmpty else { return env }
+        var out = Sema.WhereEnv()
+        out.sameTypes = env.sameTypes.map { .init(lhs: s.substitute($0.lhs, subst), rhs: s.substitute($0.rhs, subst), written: $0.written) }
+        out.bounds = env.bounds.map { .init(type: s.substitute($0.type, subst), interfaces: $0.interfaces, written: $0.written) }
+        return out
     }
 
     // A call of method `m` with its own type parameters on `recv`, `params` and `ret` its signature with the
     // receiver's type arguments substituted: the method's are inferred as a generic function's are, from the
     // arguments and then the expected type, and ride on the call for monomorphization to name its specialization.
     static func genericMethodCall(_ s: inout Sema, _ recv: NOIRExpr, _ m: FuncDecl, params: [Type], ret: Type,
+                                  whereClauses: Sema.WhereEnv = Sema.WhereEnv(),
                                   _ args: [Arg], expected: Type?, at span: Span) -> NOIRExpr {
-        let sig = Sema.FnSig(params: params, ret: ret, generics: m.generics)
+        var sig = Sema.FnSig(params: params, ret: ret, generics: m.generics)
+        sig.whereClauses = whereClauses
         let irArgs = checkGenericCallArgs(&s, sig, args, expected: expected, at: span)
         let call = checkGenericCall(&s, m.name, sig, irArgs, at: span, expected: expected)
         guard case .call(_, let callArgs, let typeArgs) = call.kind else { return call }
@@ -325,8 +393,11 @@ enum GenericInference {
             s.diags.error("type '\(base)' has no field '\(field)'", at: span)
             return .error
         }
-        let saved = s.genericScope, savedCheck = s.checksSharedArgs; s.genericScope = Set(shape.generics.map(\.name)); s.checksSharedArgs = false
-        defer { s.genericScope = saved; s.checksSharedArgs = savedCheck }
+        let saved = (s.genericScope, s.genericBounds, s.whereEnv), savedCheck = s.checksSharedArgs
+        s.genericScope = Set(shape.generics.map(\.name)); s.checksSharedArgs = false
+        for g in shape.generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
+        s.whereEnv = s.typeWhere[base] ?? Sema.WhereEnv()   // the type's clause holds in its fields' types (task 118)
+        defer { (s.genericScope, s.genericBounds, s.whereEnv) = saved; s.checksSharedArgs = savedCheck }
         var subst: [String: Type] = [:]
         for (p, a) in zip(shape.generics, args) { subst[p.name] = a }
         return s.substitute(s.resolve(f.type), subst)

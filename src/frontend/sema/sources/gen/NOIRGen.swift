@@ -487,6 +487,34 @@ enum NOIRGen {
         }
         // Already this existential/composition.
         if e.type == expected { return e }
+        // An array conforms through the prelude's declaration of `Array`, and has no `any` witness table yet.
+        if case .array = e.type {
+            let shown = target.map { t in s.interfaceStore.constrained.first { $0.name == t }.map { "\($0.base)<…>" } ?? t }
+            s.diags.error("cannot convert '\(OperatorCalls.shown(e.type))' to 'any \(shown.joined(separator: " & "))': an array cannot be boxed as 'any' yet", at: e.span)
+            return NOIRExpr(type: .error, span: e.span, kind: e.kind)
+        }
+        // `any I<A = T>` (task 118.4.4): a type conforming to `I` with those bindings conforms to it.
+        if target.count == 1, let c = s.interfaceStore.constrained.first(where: { $0.name == target[0] }) {
+            let meets: Bool = {
+                switch e.type {
+                case .named, .generic: break
+                default: return false
+                }
+                guard GenericInference.typeConforms(&s, e.type, to: c.base) else { return false }
+                return c.fixed.allSatisfy { AssociatedTypes.binding(s, of: e.type, $0.key) == $0.value }
+            }()
+            guard meets else {
+                s.diags.error("type '\(OperatorCalls.shown(e.type))' does not conform to '\(c.base)' with \(c.fixed.keys.sorted().map { "'\($0) = \(OperatorCalls.shown(c.fixed[$0]!))'" }.joined(separator: ", "))", at: e.span)
+                return e
+            }
+            if case .named(let t, let kind) = e.type {
+                s.conformsTo[t, default: []].insert(target[0])
+                if s.conformancePairs.insert("\(t):\(target[0])").inserted {
+                    s.conformanceList.append(NOIRConformance(typeName: t, typeKind: kind, interfaceName: target[0]))
+                }
+            }
+            return NOIRExpr(type: expected!, span: e.span, kind: .box(value: e, interfaces: target))
+        }
         switch e.type {
         case .named(let t, let kind):
             let missing = target.filter { s.conformsTo[t]?.contains($0) != true }
@@ -732,7 +760,7 @@ enum NOIRGen {
             // A property-requirement read through a bounded type parameter `T: I` — via the
             // bound's witness getter slot (M5 5.2.2).
             if case .typeParam(let t) = b.type,
-               let iface = (s.genericBounds[t] ?? []).first(where: { s.aggregatedProperties($0).contains { $0.name == field } }),
+               let iface = s.paramBounds(t).first(where: { s.aggregatedProperties($0).contains { $0.name == field } }),
                let prop = s.aggregatedProperties(iface).first(where: { $0.name == field }) {
                 return NOIRExpr(type: s.resolve(prop.type, selfAs: b.type), span: span,
                               kind: .methodCall(receiver: b, method: "\(field).get", args: []))
@@ -937,7 +965,7 @@ enum NOIRGen {
         // `.staticCall` is resolved by monomorphization to the concrete conformer's static method.
         if case .member(let base, let name, _) = callee, case .ident(let tp, _) = base,
            s.genericScope.contains(tp),
-           let iface = (s.genericBounds[tp] ?? []).first(where: { s.aggregatedMethods($0).contains { $0.name == name && $0.isStatic } }),
+           let iface = s.paramBounds(tp).first(where: { s.aggregatedMethods($0).contains { $0.name == name && $0.isStatic } }),
            let req = s.aggregatedMethods(iface).first(where: { $0.name == name && $0.isStatic }) {
             let selfT = Type.typeParam(tp)
             let irArgs = args.map { checkExpr(&s, $0.value) }
@@ -961,10 +989,13 @@ enum NOIRGen {
                 guard let targs = explicit else {
                     // The type's parameters and the method's own, all inferred.
                     let gens = GenericInference.genericParamsOf(&s, tn) + m.generics
-                    let saved = s.genericScope, savedCheck = s.checksSharedArgs
+                    let saved = (s.genericScope, s.genericBounds, s.whereEnv), savedCheck = s.checksSharedArgs
                     s.genericScope = Set(gens.map(\.name)); s.checksSharedArgs = false
-                    let sig = Sema.FnSig(params: m.params.map { s.resolve($0.type) }, ret: s.resolve(m.returnType), generics: gens)
-                    s.genericScope = saved; s.checksSharedArgs = savedCheck
+                    for g in gens { s.genericBounds[g.name] = g.bounds.map(\.name) }
+                    s.whereEnv = s.resolveWhere(m.whereClauses, reporting: false)
+                    var sig = Sema.FnSig(params: m.params.map { s.resolve($0.type) }, ret: s.resolve(m.returnType), generics: gens)
+                    sig.whereClauses = s.whereEnv
+                    (s.genericScope, s.genericBounds, s.whereEnv) = saved; s.checksSharedArgs = savedCheck
                     return GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)", sig, args,
                                                             expected: expected, at: span)
                 }
@@ -972,10 +1003,11 @@ enum NOIRGen {
                     s.diags.error("generic type '\(rawTn)' expects \(arity) type argument(s), got \(targs.count)", at: span)
                     return NOIRExpr(type: .error, span: span, kind: .intLit(0))
                 }
-                let (paramTypes, ret) = GenericInference.genericMethodSig(&s, tn, targs, m)
+                let (paramTypes, ret, whereClauses) = GenericInference.genericMethodSig(&s, tn, targs, m)
                 if !m.generics.isEmpty {
                     // The type's arguments written, the method's own inferred; the free function takes both.
-                    let sig = Sema.FnSig(params: paramTypes, ret: ret, generics: m.generics)
+                    var sig = Sema.FnSig(params: paramTypes, ret: ret, generics: m.generics)
+                    sig.whereClauses = whereClauses
                     let call = GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)", sig, args,
                                                                 expected: expected, at: span)
                     guard case .call(let callee, let callArgs, let own) = call.kind else { return call }
@@ -983,14 +1015,16 @@ enum NOIRGen {
                 }
                 let irArgs = checkArgs(&s, args, expectedParams: paramTypes)
                 checkArgTypes(s, irArgs.map(\.value), against: paramTypes, at: span)
+                GenericInference.dischargeWhere(&s, whereClauses, [:], owner: "\(rawTn).\(name)", at: span)
                 let calleeType = Type.function(params: paramTypes, ret: ret)
                 return NOIRExpr(type: ret, span: span,
                               kind: .call(callee: irVar("\(tn).\(name)", calleeType, span), args: irArgs, typeArgs: targs))
             }
             if !m.generics.isEmpty {
-                let (params, ret) = GenericInference.ownGenericSig(&s, m)
-                return GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)",
-                                                        Sema.FnSig(params: params, ret: ret, generics: m.generics), args,
+                let (params, ret, whereClauses) = GenericInference.ownGenericSig(&s, m)
+                var sig = Sema.FnSig(params: params, ret: ret, generics: m.generics)
+                sig.whereClauses = whereClauses
+                return GenericInference.inferStaticCall(&s, "\(tn).\(name)", shown: "\(rawTn).\(name)", sig, args,
                                                         expected: expected, at: span)
             }
             let paramTypes = m.params.map { s.resolve($0.type) }
@@ -1056,7 +1090,11 @@ enum NOIRGen {
                     let ac = NOIRExpr(type: .void, span: span, kind: .varRef("__arrayAppend"))
                     return NOIRExpr(type: .void, span: span, kind: .call(callee: ac,
                         args: [NOIRArg(label: nil, value: recv), NOIRArg(label: nil, value: value)], typeArgs: []))
+                case "uncheckedElement":
+                    return checkUncheckedElement(&s, recv, elem: elem, args, at: span)
                 default:
+                    // The prelude's declaration of `Array` holds the rest.
+                    if let call = checkArrayMethodCall(&s, recv, elem: elem, name, args, at: span) { return call }
                     s.diags.error("value of type '\(recv.type)' has no method '\(name)'", at: span)
                     return NOIRExpr(type: .error, span: span, kind: .intLit(0))
                 }
@@ -1107,7 +1145,14 @@ enum NOIRGen {
             // A requirement call through a bounded type parameter `T: I` — dispatched via the
             // witness passed for that bound (M5 5.2.2). `Self` binds to `T`.
             if case .typeParam(let t) = recv.type,
-               let iface = (s.genericBounds[t] ?? []).first(where: { s.aggregatedMethods($0).contains { $0.name == name } }),
+               let iface = s.paramBounds(t).first(where: { s.aggregatedMethods($0).contains { $0.name == name } }),
+               let req = s.aggregatedMethods(iface).first(where: { $0.name == name }) {
+                return requirementCall(&s, receiver: recv, req, method: name, selfAs: recv.type, args, at: span)
+            }
+            // Through a projection (`S.Iter`, task 118): the bounds its associated type declares. `Self` binds to the
+            // projection, so the requirement's own associated types project from it again (`S.Iter.Element`).
+            if case .projection = recv.type,
+               let iface = AssociatedTypes.bounds(s, of: recv.type).first(where: { s.aggregatedMethods($0).contains { $0.name == name } }),
                let req = s.aggregatedMethods(iface).first(where: { $0.name == name }) {
                 return requirementCall(&s, receiver: recv, req, method: name, selfAs: recv.type, args, at: span)
             }
@@ -1117,17 +1162,21 @@ enum NOIRGen {
             if case .generic(let gbase, let gargs) = recv.type,
                let gkind = s.kindOf(gbase),
                let method = s.methodDecl(gbase, gkind, name) {
-                let (paramTypes, ret) = GenericInference.genericMethodSig(&s, gbase, gargs, method)
+                let (paramTypes, ret, whereClauses) = GenericInference.genericMethodSig(&s, gbase, gargs, method)
                 if gkind != .class_ {
                     s.methodCallSites.append(Sema.CallSite(callee: "\(gbase).\(name)",
                                                     receiverMutable: isMutablePlace(s, recv), span: span))
                 }
                 if !method.generics.isEmpty {
-                    return GenericInference.genericMethodCall(&s, recv, method, params: paramTypes, ret: ret, args,
-                                                              expected: expected, at: span)
+                    return GenericInference.genericMethodCall(&s, recv, method, params: paramTypes, ret: ret,
+                                                              whereClauses: whereClauses, args, expected: expected, at: span)
                 }
                 let irArgs = args.map { checkExpr(&s, $0.value) }
                 checkArgTypes(s, irArgs, against: paramTypes, at: span)
+                // Only where the receiver is concrete: inside the type's own generic body its clause is assumed.
+                if !recv.type.mentionsTypeParameter {
+                    GenericInference.dischargeWhere(&s, whereClauses, [:], owner: name, at: span)
+                }
                 return NOIRExpr(type: ret, span: span, kind: .methodCall(receiver: recv, method: name, args: irArgs))
             }
             // A default requirement an applied generic type inherits, synthesized on its template.
@@ -1161,9 +1210,9 @@ enum NOIRGen {
                                                         receiverMutable: isMutablePlace(s, recv), span: span))
                     }
                     if !method.generics.isEmpty {
-                        let (params, ret) = GenericInference.ownGenericSig(&s, method)
-                        return GenericInference.genericMethodCall(&s, recv, method, params: params, ret: ret, args,
-                                                                  expected: expected, at: span)
+                        let (params, ret, whereClauses) = GenericInference.ownGenericSig(&s, method)
+                        return GenericInference.genericMethodCall(&s, recv, method, params: params, ret: ret,
+                                                                  whereClauses: whereClauses, args, expected: expected, at: span)
                     }
                     let irArgs = args.map { checkExpr(&s, $0.value) }
                     checkArgTypes(s, irArgs, against: method.params.map { s.resolve($0.type) }, at: span)
@@ -1402,7 +1451,7 @@ enum NOIRGen {
     static func isMutablePlace(_ s: borrowing Sema, _ e: NOIRExpr) -> Bool {
         switch e.kind {
         case .varRef(let name):
-            return name == "self" || s.lookupMutablePlace(name)
+            return (name == "self" && !s.immutableSelf) || s.lookupMutablePlace(name)
         case .fieldAccess(let base, let field):
             let typeName: String
             switch base.type {
@@ -1620,17 +1669,21 @@ enum NOIRGen {
     // computed properties on a generic type are deferred — rejected with a clear message.
     static func lowerGenericDecl(_ s: inout Sema, _ decl: TopDecl) -> NOIRDecl {
         let generics: [GenericParam]
+        let clauses: [WhereClause]
         switch decl {
-        case .structDecl(let sd): generics = sd.generics
-        case .enumDecl(let e):   generics = e.generics
-        case .classDecl(let c):  generics = c.generics
+        case .structDecl(let sd): generics = sd.generics; clauses = sd.whereClauses
+        case .enumDecl(let e):   generics = e.generics; clauses = e.whereClauses
+        case .classDecl(let c):  generics = c.generics; clauses = c.whereClauses
         default: preconditionFailure("lowerGenericDecl on a non-generic-capable decl")
         }
-        let savedScope = s.genericScope; let savedBounds = s.genericBounds, savedShared = s.sharedParams
+        let savedScope = s.genericScope; let savedBounds = s.genericBounds, savedShared = s.sharedParams, savedWhere = s.whereEnv
         s.genericScope = Set(generics.map(\.name))
         for g in generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
         s.sharedParams = Set(generics.filter(\.isShared).map(\.name))
-        defer { s.genericScope = savedScope; s.genericBounds = savedBounds; s.sharedParams = savedShared }
+        // Its `where` clause holds in its members (task 118); reported here, once.
+        s.whereEnv = Sema.WhereEnv()
+        s.whereEnv = s.resolveWhere(clauses, reporting: true)
+        defer { s.genericScope = savedScope; s.genericBounds = savedBounds; s.sharedParams = savedShared; s.whereEnv = savedWhere }
         validateBounds(s, generics)
         let irGenerics = generics.map { NOIRGenericParam(name: $0.name, bounds: $0.bounds.map(\.name), isShared: $0.isShared) }
         switch decl {
@@ -1709,18 +1762,31 @@ enum NOIRGen {
             }
         }()
         for m in methods where !m.isStatic {
-            let saved = (s.genericScope, s.genericBounds, s.sharedParams)
-            defer { (s.genericScope, s.genericBounds, s.sharedParams) = saved }
+            let saved = (s.genericScope, s.genericBounds, s.sharedParams, s.whereEnv)
+            defer { (s.genericScope, s.genericBounds, s.sharedParams, s.whereEnv) = saved }
+            let typeParams = s.genericScope
             let own = enterMethodGenerics(&s, m)
+            let methodWhere = s.resolveWhere(m.whereClauses, reporting: true)
+            s.whereEnv = s.whereEnv.merged(methodWhere)
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type), span: $0.span) }
             // A `some I` method return keys its opaque identity by "m:Type.method" — the same
             // key the call site uses when it resolves the method's return type (M5 A3).
             let ret = s.resolve(m.returnType, opaqueOwner: ownerType.map { "m:\($0).\(m.name)" })
             let body = withMethodScope(&s, selfType: selfType, fields: fields, params: params, returnType: ret, m.body)
             out.append(NOIRFunc(name: m.name, generics: own, params: params, returnType: ret, body: body, isMutating: false,
-                                span: m.span))
+                                span: m.span, condition: condition(methodWhere, on: typeParams)))
         }
         return out
+    }
+
+    // The interfaces a method's `where` clause requires of type parameters among `params`, a conditional conformance's
+    // condition (task 118.4.3); nil when it requires none.
+    static func condition(_ env: Sema.WhereEnv, on params: Set<String>) -> [String: [String]]? {
+        var out: [String: [String]] = [:]
+        for b in env.bounds {
+            if case .typeParam(let n) = b.type, params.contains(n) { out[n, default: []] += b.interfaces }
+        }
+        return out.isEmpty ? nil : out
     }
 
     // A method's own type parameters (`fun map<U>`), in scope after its type's for its signature and body, with their
@@ -1748,10 +1814,18 @@ enum NOIRGen {
         for (m, operatorSymbol) in zip(methods, operatorSymbols) where m.isStatic {
             // An operator function with type parameters of its own is reported where it is registered.
             if OperatorFunction.isOperator(m.name), !m.generics.isEmpty { continue }
-            let saved = (s.genericScope, s.genericBounds, s.sharedParams)
-            defer { (s.genericScope, s.genericBounds, s.sharedParams) = saved }
+            let saved = (s.genericScope, s.genericBounds, s.sharedParams, s.whereEnv)
+            defer { (s.genericScope, s.genericBounds, s.sharedParams, s.whereEnv) = saved }
             // A static method's own type parameters follow its type's: the free function takes both.
-            let generics = generics + enterMethodGenerics(&s, m)
+            var generics = generics + enterMethodGenerics(&s, m)
+            let methodWhere = s.resolveWhere(m.whereClauses, reporting: true)
+            s.whereEnv = s.whereEnv.merged(methodWhere)
+            // A conditional conformance's static method takes its condition as bounds (task 118.4.3): it is specialized
+            // only where called, and its compiled-once copy's dictionary holds the witness tables.
+            if let extra = condition(methodWhere, on: Set(generics.map(\.name))) {
+                generics = generics.map { NOIRGenericParam(name: $0.name, bounds: $0.bounds + (extra[$0.name] ?? []),
+                                                           isShared: $0.isShared, projection: $0.projection) }
+            }
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type), span: $0.span) }
             let ret = s.resolve(m.returnType)
             let body = withMethodScope(&s, selfType: nil, fields: [], params: params, returnType: ret, m.body)
@@ -1830,11 +1904,13 @@ enum NOIRGen {
     static func lowerFunc(_ s: inout Sema, _ f: FuncDecl) -> NOIRFunc {
         // A generic function's type parameters + bounds are in scope while lowering its body,
         // so `x: T` typechecks and `x.req()` dispatches through the bound's witness (M5 5.2.2).
-        let savedScope = s.genericScope, savedBounds = s.genericBounds, savedShared = s.sharedParams
+        let savedScope = s.genericScope, savedBounds = s.genericBounds, savedShared = s.sharedParams, savedWhere = s.whereEnv
         s.genericScope = Set(f.generics.map(\.name))
         s.genericBounds = Dictionary(f.generics.map { ($0.name, $0.bounds.map(\.name)) }, uniquingKeysWith: { a, _ in a })
         s.sharedParams = Set(f.generics.filter(\.isShared).map(\.name))
-        defer { s.genericScope = savedScope; s.genericBounds = savedBounds; s.sharedParams = savedShared }
+        s.whereEnv = Sema.WhereEnv()
+        s.whereEnv = s.resolveWhere(f.whereClauses, reporting: true)
+        defer { s.genericScope = savedScope; s.genericBounds = savedBounds; s.sharedParams = savedShared; s.whereEnv = savedWhere }
         validateBounds(s, f.generics)
         let params = f.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type), span: $0.span) }
         let ret = s.resolve(f.returnType, opaqueOwner: "fn:\(f.name)")

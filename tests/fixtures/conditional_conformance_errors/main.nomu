@@ -1,0 +1,47 @@
+// Conditional conformance diagnostics (task 118.4.3): an instance that misses the condition, passed to a bound, its
+// conditional method called, and its conditional operator used. Each suite case finds one.
+
+interface Describe {
+    fun describe() -> String
+}
+
+struct Box<T> {
+    let v: T
+}
+
+extension Box: Equatable where T: Equatable {
+    static fun ==(lhs: Box<T>, rhs: Box<T>) -> Bool {
+        return lhs.v == rhs.v
+    }
+}
+
+extension Box: Describe where T: Describe {
+    fun describe() -> String {
+        return "box(".concat(v.describe()).concat(")")
+    }
+}
+
+struct Name: Describe {
+    let s: String
+    fun describe() -> String {
+        return s
+    }
+}
+
+class Plain {
+    var n: Int
+}
+
+fun same<T: Equatable>(a: T, b: T) -> Bool {
+    return a == b
+}
+
+fun show<T: Describe>(x: T) -> String {
+    return x.describe()
+}
+
+fun main() {
+    print(same(a: Box(v: Plain(n: 1)), b: Box(v: Plain(n: 2))))
+    print(Box(v: Plain(n: 1)).describe())
+    print(Box(v: Plain(n: 1)) == Box(v: Plain(n: 1)))
+}

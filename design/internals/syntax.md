@@ -89,6 +89,14 @@ Surface decisions that belong to a subsystem live with that subsystem, so the sy
     fit. Checking stays linear in the expression's size (`plans/tasks/274-operators-as-functions.md`, Q2). —
     **Decided.**
   - Open: grouping parentheses `(a + b)` do not parse yet (`plans/tasks/114-grouping-parens.md`).
+- **Iteration and associated types** — agreed: `for x in e { … }` over a `Sequence` and the range operator `a..<b`
+  (`loops.md`, `plans/tasks/117-loop-improvements.md` 117.1; the prelude's `Iterator` and `Sequence` are built,
+  117.1.1); `type` declarations and bindings and `where` clauses (built, `plans/tasks/118-associated-types.md`).
+  Keywords `for`, `type`, `where`; `..<` sits between comparison and `|` in precedence, non-associative. A `where`
+  clause also follows a generic type's conformance
+  clause, an associated type (`type Iter: Iterator where Iter.Element == Element`) and a conformance extension
+  (`extension Box: Equatable where T: Equatable`); an existential fixes associated types, `any Iterator<Element =
+  Int>` (118.4). — **Decided.**
 - **Identifiers and source text** — identifiers are ASCII, `[A-Za-z_][A-Za-z0-9_]*`. Comments and string
   literals take any UTF-8; a non-ASCII character anywhere else is a lexical error. Unicode identifiers would
   bring normalization, confusable-character policy and non-ASCII symbol mangling; ASCII names with

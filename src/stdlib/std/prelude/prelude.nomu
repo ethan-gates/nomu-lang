@@ -50,6 +50,96 @@ public interface Comparable: Equatable {
     }
 }
 
+// Iteration, the protocol a `for` loop runs on (design/plans/tasks/117-loop-improvements.md). An iterator hands out
+// its elements one at a time: `next` returns the next one, or `.none` once there are no more.
+public interface Iterator {
+    type Element
+    fun next() -> Option<Element>
+}
+
+// A sequence makes an iterator over its elements each time `iterator()` is called. A type that is its own iterator
+// (a channel) returns itself.
+public interface Sequence {
+    type Element
+    type Iter: Iterator where Iter.Element == Element
+    fun iterator() -> Iter
+}
+
+// The integers from `start` up to `end`, `end` excluded; empty when `end <= start`.
+public struct Range: Sequence {
+    type Element = Int
+    type Iter = RangeIterator
+    let start: Int
+    let end: Int
+
+    fun iterator() -> RangeIterator {
+        return RangeIterator(current: start, end: end)
+    }
+}
+
+// A range's iterator: the next value, and the bound it stops at.
+public struct RangeIterator: Iterator {
+    type Element = Int
+    var current: Int
+    let end: Int
+
+    fun next() -> Option<Int> {
+        if current >= end {
+            return .none
+        }
+        current += 1
+        return .some(value: current - 1)
+    }
+}
+
+// The declaration of the builtin `Array`: `T` is the element type, and its conformances and methods are every array's.
+// It lays out nothing, an array being one reference to its copy-on-write buffer; `count`, `append` and the subscript
+// are the compiler's. A method here cannot change the array.
+public struct Array<T>: Sequence {
+    type Element = T
+    type Iter = ArrayIterator<T>
+
+    fun iterator() -> ArrayIterator<T> {
+        return ArrayIterator(items: self, index: 0)
+    }
+}
+
+// Arrays are equal when they hold equal elements in the same order.
+extension Array: Equatable where T: Equatable {
+    static fun ==(lhs: Array<T>, rhs: Array<T>) -> Bool {
+        let n = lhs.count
+        if n != rhs.count {
+            return false
+        }
+        var i = 0
+        while i < n {
+            if lhs.uncheckedElement(at: i) != rhs.uncheckedElement(at: i) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+// An array's iterator: the array as it was when the iterator was made, and the index of the next element. The one
+// unsigned comparison is both the end test and the bounds check, so the read needs no check of its own, whatever
+// index the iterator was made with.
+public struct ArrayIterator<T>: Iterator {
+    type Element = T
+    let items: Array<T>
+    var index: Int
+
+    fun next() -> Option<T> {
+        if index.uint64 >= items.count.uint64 {
+            return .none
+        }
+        let item = items.uncheckedElement(at: index)
+        index += 1
+        return .some(value: item)
+    }
+}
+
 // The scalars. Each struct is the declaration of a builtin scalar: its one field the machine value the scalar is, so
 // it lays out nothing more, and its conformances are the scalar's. Its operator functions are the machine operations
 // (each body is the operator on two scalars, which compiles to the operation itself); generic code calls them through
@@ -274,8 +364,11 @@ public struct String: Comparable {
 // `capacity` values; 0 makes a rendezvous, where each send waits for a receiver. `send` blocks while the buffer is
 // full; `receive` blocks while it is empty, and returns `.none` once the channel is closed and drained.
 // Sending on a closed channel, or closing one twice, is a fault. The values cross between fibers, so `T` must
-// be shareable. The channel is one buffer object the runtime's core works on (`runtime/channel.nomu`).
-public struct Channel<shared T> {
+// be shareable. The channel is one buffer object the runtime's core works on (`runtime/channel.nomu`). It is its
+// own iterator: `next` receives, so a `for` loop over a channel runs until it is closed and drained.
+public struct Channel<shared T>: Iterator, Sequence {
+    type Element = T
+    type Iter = Channel<T>
     let buf: ManagedBuffer<ChannelState, ChannelSlot<T>>
 
     static fun make(capacity: Int) -> Channel<T> {
@@ -292,6 +385,14 @@ public struct Channel<shared T> {
 
     fun close() {
         self.buf.channelClose()
+    }
+
+    fun next() -> Option<T> {
+        return self.receive()
+    }
+
+    fun iterator() -> Channel<T> {
+        return self
     }
 }
 

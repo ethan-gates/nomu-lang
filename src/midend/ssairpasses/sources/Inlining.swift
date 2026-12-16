@@ -117,6 +117,10 @@ public struct Inline: SSAPass {
                     guard case .call(let c) = inst.kind, case .direct(let name) = c.kind,
                           name != fn.name, let callee = callees[name],
                           callee.params.count == c.args.count else { continue }
+                    // A runtime-subset loop stays a call from code that polls: every loop header of the caller
+                    // gets a poll, and a poll inside the callee's loop could stop where the callee may not (a
+                    // wait loop that has just taken the scheduler lock, whose preemption yield takes it again).
+                    if callee.noSafepoint && !fn.noSafepoint && hasLoop(callee) { continue }
                     let size = callee.blocks.reduce(0) { $0 + $1.insts.count }
                     guard size <= budget else { continue }
                     target = (bi, k, c, inst.result, inst.span, callee)
@@ -204,6 +208,39 @@ public struct Inline: SSAPass {
             }
         }
         fn.blocks = newBlocks
+    }
+
+    // Whether `f` has a cycle: an edge to a block on the depth-first search's stack.
+    private func hasLoop(_ f: SSAFunction) -> Bool {
+        var succ: [Int: [Int]] = [:]
+        for b in f.blocks { succ[b.id] = targets(b.terminator.kind) }
+        guard let entry = f.blocks.first?.id else { return false }
+        var state: [Int: Int] = [entry: 1]      // 1 on the stack, 2 done
+        var stack: [(node: Int, next: Int)] = [(entry, 0)]
+        while let top = stack.last {
+            let s = succ[top.node] ?? []
+            if top.next < s.count {
+                stack[stack.count - 1].next += 1
+                switch state[s[top.next]] ?? 0 {
+                case 0: state[s[top.next]] = 1; stack.append((s[top.next], 0))
+                case 1: return true
+                default: break
+                }
+            } else {
+                state[top.node] = 2
+                stack.removeLast()
+            }
+        }
+        return false
+    }
+
+    private func targets(_ kind: SSATermKind) -> [Int] {
+        switch kind {
+        case .br(let t, _): return [t]
+        case .condBr(_, let t, _, let e, _): return [t, e]
+        case .switchOn(_, let cases, let d, _): return cases.map { $0.target } + [d]
+        case .ret, .unreachable: return []
+        }
     }
 
     // Rename a terminator's edge targets under a block-id map (values are left to `remapOperands`).

@@ -58,18 +58,18 @@ private struct ExtensionMerger {
             switch decl {
             case .structDecl(let s):
                 let methods = OperatorFunction.namingCompoundOperators(merged(s.methods, into: s.name))
-                out.append(.structDecl(StructDecl(name: s.name, generics: s.generics, fields: s.fields, properties: mergedProperties(s.properties, into: s.name), methods: methods, conformances: s.conformances + extConformances(s.name), visibility: s.visibility, span: s.span)))
+                out.append(.structDecl(StructDecl(name: s.name, generics: s.generics, fields: s.fields, properties: mergedProperties(s.properties, into: s.name), methods: methods, conformances: s.conformances + extConformances(s.name), typeBindings: s.typeBindings + extBindings(s.name), whereClauses: s.whereClauses, visibility: s.visibility, span: s.span)))
             case .enumDecl(let e):
                 let methods = OperatorFunction.namingCompoundOperators(merged(e.methods, into: e.name))
-                out.append(.enumDecl(EnumDecl(name: e.name, generics: e.generics, cases: e.cases, properties: mergedProperties(e.properties, into: e.name), methods: methods, conformances: e.conformances + extConformances(e.name), visibility: e.visibility, span: e.span)))
+                out.append(.enumDecl(EnumDecl(name: e.name, generics: e.generics, cases: e.cases, properties: mergedProperties(e.properties, into: e.name), methods: methods, conformances: e.conformances + extConformances(e.name), typeBindings: e.typeBindings + extBindings(e.name), whereClauses: e.whereClauses, visibility: e.visibility, span: e.span)))
             case .classDecl(let c):
                 let methods = OperatorFunction.namingCompoundOperators(merged(c.methods, into: c.name))
-                out.append(.classDecl(ClassDecl(name: c.name, generics: c.generics, fields: c.fields, properties: mergedProperties(c.properties, into: c.name), methods: methods, conformances: c.conformances + extConformances(c.name), visibility: c.visibility, span: c.span)))
+                out.append(.classDecl(ClassDecl(name: c.name, generics: c.generics, fields: c.fields, properties: mergedProperties(c.properties, into: c.name), methods: methods, conformances: c.conformances + extConformances(c.name), typeBindings: c.typeBindings + extBindings(c.name), whereClauses: c.whereClauses, visibility: c.visibility, span: c.span)))
             case .interfaceDecl(let i):
                 out.append(.interfaceDecl(InterfaceDecl(name: i.name, refines: i.refines,
                                                         methods: OperatorFunction.namingOperatorRequirements(i.methods),
-                                                        properties: i.properties, visibility: i.visibility, span: i.span,
-                                                        origin: i.origin)))
+                                                        properties: i.properties, associatedTypes: i.associatedTypes,
+                                                        visibility: i.visibility, span: i.span, origin: i.origin)))
             case .actorDecl, .funcDecl, .globalDecl:
                 out.append(decl)
             case .extensionDecl:
@@ -117,7 +117,12 @@ private struct ExtensionMerger {
                     continue
                 }
                 seen.insert(sig)
-                result.append(m)
+                // A conditional conformance's methods hold only where its condition does (task 118.4.3).
+                let condition = ext.conformance?.whereClauses ?? []
+                result.append(condition.isEmpty ? m : FuncDecl(name: m.name, generics: m.generics, params: m.params,
+                                                               returnType: m.returnType, body: m.body, isStatic: m.isStatic,
+                                                               whereClauses: condition + m.whereClauses,
+                                                               visibility: m.visibility, span: m.span))
             }
         }
         return result
@@ -150,5 +155,10 @@ private struct ExtensionMerger {
     // Conformances contributed by `extension T: I` forms targeting `typeName` (M5 A1.3).
     private func extConformances(_ typeName: String) -> [Conformance] {
         (byType[typeName] ?? []).compactMap { $0.conformance }
+    }
+
+    // Associated-type bindings contributed by `extension T: I { type Element = … }` forms (task 118).
+    private func extBindings(_ typeName: String) -> [TypeBinding] {
+        (byType[typeName] ?? []).flatMap { $0.typeBindings }
     }
 }

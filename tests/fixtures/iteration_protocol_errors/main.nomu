@@ -1,0 +1,30 @@
+// The iteration protocol's errors (task 117.1.1), each a suite case of its own.
+
+// An interface's name is shared across modules, and the prelude declares `Iterator`.
+interface Iterator {
+    fun step() -> Int
+}
+
+// `Array` is the builtin's; only the standard library declares it.
+struct Array<T> {
+}
+
+struct Plain {
+    let x: Int
+}
+
+fun total<S: Sequence>(s: S) -> Int where S.Element == Int {
+    return 0
+}
+
+fun bare(xs: Array) {
+}
+
+fun main() {
+    let xs = [1, 2]
+    print(xs.uncheckedElement(at: 0))
+    print([Plain(x: 1)] == [Plain(x: 1)])
+    let boxed: any Sequence<Element = Int, Iter = ArrayIterator<Int>> = xs
+    print(total(["a"]))
+    xs.missing()
+}

@@ -244,11 +244,13 @@ public struct Lexer {
             if eq(lo, "else") { return .kwElse }
             if eq(lo, "true") { return .boolLit(true) }
             if eq(lo, "task") { return .kwTask }
+            if eq(lo, "type") { return .kwType }
         case 5:
             if eq(lo, "class") { return .kwClass }
             if eq(lo, "actor") { return .kwActor }
             if eq(lo, "fiber") { return .kwFiber }
             if eq(lo, "while") { return .kwWhile }
+            if eq(lo, "where") { return .kwWhere }
             if eq(lo, "break") { return .kwBreak }
             if eq(lo, "false") { return .boolLit(false) }
         case 6:

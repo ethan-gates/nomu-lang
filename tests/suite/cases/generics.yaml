@@ -510,3 +510,283 @@ cases:
     expect:
       stdout_file: tests/fixtures/method_generics_modules/expected.txt
     carriers: []
+
+  # Associated types (task 118): interfaces declaring them, conformers binding them (one generic), projections through a
+  # type parameter and another projection, a same-type `where` clause; specialized for Int, String and class elements.
+  - name: associated-types
+    fixture: tests/fixtures/associated_types
+    expect:
+      stdout: "7 10 hello 35 40 1 6 106 7 10 3\n"
+    carriers: []
+  - name: associated-types-release
+    fixture: tests/fixtures/associated_types
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "7 10 hello 35 40 1 6 106 7 10 3\n"
+    carriers: []
+  - name: associated-types-stress
+    fixture: tests/fixtures/associated_types
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "7 10 hello 35 40 1 6 106 7 10 3\n"
+    carriers: []
+
+  # Associated-type diagnostics end to end: one fixture holds them all, each case finds one.
+  - name: associated-type-error-unknown-projection
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'I' has no associated type 'Foo': none of its bounds declares one"
+  - name: associated-type-error-unbounded-projection
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'T' has no associated type 'Element': none of its bounds declares one"
+  - name: associated-type-error-any
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "interface 'Cursor' declares an associated type and is constraint-only"
+  - name: associated-type-error-missing-binding
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'NoBinding' does not conform to 'Cursor': missing 'type Element = …'"
+  - name: associated-type-error-bound
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'WrongBound' does not conform to 'Source': its 'type Iter = Int' does not conform to 'Cursor'"
+  - name: associated-type-error-witness
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'BadWitness' does not conform to 'Cursor': method 'next' has the wrong signature"
+  - name: associated-type-error-unused-binding
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'type Other' binds no associated type of an interface 'Extra' conforms to"
+  - name: associated-type-error-binding-twice
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'Twice' binds associated type 'Element' twice"
+  - name: associated-type-error-where-no-projection
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "a 'where' clause's '==' relates an associated type ('T.Name') to a type; 'T' and 'Int' are neither"
+  - name: associated-type-error-where-unmet
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'String' is not 'Int', required by the 'where' clause of 'sum' ('S.Iter.Element == Int')"
+  - name: associated-type-error-type-where-unmet
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'String' is not 'Int', required by the 'where' clause of 'Totaler' ('S.Iter.Element == Int')"
+  - name: associated-type-error-type-where-conformance
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'Plain' does not conform to 'Comparable', required by the 'where' clause of 'Smallest' ('I.Element: Comparable')"
+  - name: associated-type-error-method-where-unmet
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'String' is not 'Int', required by the 'where' clause of 'total' ('I.Element == Int')"
+
+  # Associated types from another module (task 118.1.6): imported interfaces and conformers (one generic) with their
+  # bindings, a generic function and a conformer written in the importing module.
+  - name: associated-types-modules
+    fixture: tests/fixtures/associated_types_modules
+    expect:
+      stdout: "hello 40 10 12\n"
+    carriers: []
+  - name: associated-types-modules-release
+    fixture: tests/fixtures/associated_types_modules
+    compile_args:
+      - "--config=release"
+    expect:
+      stdout: "hello 40 10 12\n"
+    carriers: []
+
+  # Associated types compiled once (task 118.3): exported generics whose bodies use projections, each a parameter
+  # of the compiled-once copy that the caller's dictionary fills from the conformers' bindings; a same-type `where`
+  # clause makes a slot's result concrete. Debug calls the compiled-once copies; release specializes them.
+  - name: associated-types-erased
+    fixture: tests/fixtures/associated_types_erased
+    expect:
+      stdout: "10 12 hello 35 40 3 12\n"
+    carriers: []
+  - name: associated-types-erased-stress
+    fixture: tests/fixtures/associated_types_erased
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "10 12 hello 35 40 3 12\n"
+    carriers: []
+  - name: associated-types-erased-release
+    fixture: tests/fixtures/associated_types_erased
+    compile_args:
+      - "--config=release"
+    expect:
+      stdout: "10 12 hello 35 40 3 12\n"
+    carriers: []
+  - name: associated-type-error-constraint-same
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'BadSeq' does not conform to 'Seq2': 'Int' is not 'String', as 'Iter.Element == Element' requires"
+  - name: associated-type-error-constraint-conformance
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'BadSorted' does not conform to 'Sorted': 'Plain' does not conform to 'Comparable', as 'Iter.Element: Comparable' requires"
+
+  # Constraints between associated types (task 118.4.2), across a module boundary: `Source` ties its `Iter`'s
+  # `Element` to its own; generics written against `S.Element`, compiled once in the library in debug.
+  - name: associated-type-constraints
+    fixture: tests/fixtures/associated_type_constraints
+    expect:
+      stdout: "10 16 hi 7 22\n"
+    carriers: []
+  - name: associated-type-constraints-stress
+    fixture: tests/fixtures/associated_type_constraints
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "10 16 hi 7 22\n"
+    carriers: []
+  - name: associated-type-constraints-release
+    fixture: tests/fixtures/associated_type_constraints
+    compile_args:
+      - "--config=release"
+    expect:
+      stdout: "10 16 hi 7 22\n"
+    carriers: []
+
+  # Conditional conformance (task 118.4.3), across a module boundary: `Box<T>` is `Equatable` and `Describe` where `T`
+  # is; its operator and method made only for instances that meet the condition, called directly and through the
+  # library's generics (compiled once in debug), nested.
+  - name: conditional-conformance
+    fixture: tests/fixtures/conditional_conformance
+    expect:
+      stdout: "1 0 1 box(n) box(box(tag)) box(q) 4\n"
+    carriers: []
+  - name: conditional-conformance-stress
+    fixture: tests/fixtures/conditional_conformance
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "1 0 1 box(n) box(box(tag)) box(q) 4\n"
+    carriers: []
+  - name: conditional-conformance-release
+    fixture: tests/fixtures/conditional_conformance
+    compile_args:
+      - "--config=release"
+    expect:
+      stdout: "1 0 1 box(n) box(box(tag)) box(q) 4\n"
+    carriers: []
+  - name: conditional-conformance-error-bound
+    fixture: tests/fixtures/conditional_conformance_errors
+    compile:
+      expect_error: "type 'Box<Plain>' does not conform to 'Equatable', required by type parameter 'T' of 'same'"
+  - name: conditional-conformance-error-method
+    fixture: tests/fixtures/conditional_conformance_errors
+    compile:
+      expect_error: "type 'Plain' does not conform to 'Describe', required by the 'where' clause of 'describe' ('T: Describe')"
+  - name: conditional-conformance-error-operator
+    fixture: tests/fixtures/conditional_conformance_errors
+    compile:
+      expect_error: "type 'Plain' does not conform to 'Equatable', required by the 'where' clause of 'Box.==' ('T: Equatable')"
+
+  # Existentials with fixed associated types (task 118.4.4): `any Cursor<Element = Int>` in a parameter, an array and
+  # a binding, holding conformers, one generic.
+  - name: associated-types-any
+    fixture: tests/fixtures/associated_types_any
+    expect:
+      stdout: "10 10 6\n"
+    carriers: []
+  - name: associated-types-any-stress
+    fixture: tests/fixtures/associated_types_any
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "10 10 6\n"
+    carriers: []
+  - name: associated-types-any-release
+    fixture: tests/fixtures/associated_types_any
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "10 10 6\n"
+    carriers: []
+  - name: associated-type-error-any-unknown
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "interface 'Cursor' has no associated type 'Elem'"
+  - name: associated-type-error-any-missing
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "'any Seq2<…>' fixes each associated type of 'Seq2'; missing: Iter"
+  - name: associated-type-error-any-binding
+    fixture: tests/fixtures/associated_type_errors
+    compile:
+      expect_error: "type 'Strs' does not conform to 'Cursor' with 'Element = Int'"
+
+  # The prelude's iteration protocol (task 117.1.1): `Array`, `Range` and `Channel` as `Sequence`s, `Array` as `Equatable`
+  # where its element is; directly, through generics here, and through the library's (compiled once there in debug and
+  # in `-erased`, called at the edge in `-edge`).
+  - name: iteration-protocol
+    fixture: tests/fixtures/iteration_protocol
+    expect:
+      stdout: "1 10 10 3 2 x pq 3 00 14 14 0 15 6 tttftft\n"
+    carriers:
+      - 1
+      - 4
+  - name: iteration-protocol-stress
+    fixture: tests/fixtures/iteration_protocol
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "1 10 10 3 2 x pq 3 00 14 14 0 15 6 tttftft\n"
+  - name: iteration-protocol-release
+    fixture: tests/fixtures/iteration_protocol
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "1 10 10 3 2 x pq 3 00 14 14 0 15 6 tttftft\n"
+    carriers:
+      - 1
+      - 4
+  - name: iteration-protocol-erased
+    fixture: tests/fixtures/iteration_protocol
+    compile_settings:
+      optimize: true
+      mono: none
+    expect:
+      stdout: "1 10 10 3 2 x pq 3 00 14 14 0 15 6 tttftft\n"
+  - name: iteration-protocol-edge
+    fixture: tests/fixtures/iteration_protocol
+    compile_settings:
+      mono: edge
+    expect:
+      stdout: "1 10 10 3 2 x pq 3 00 14 14 0 15 6 tttftft\n"
+  - name: iteration-protocol-error-interface
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "interface 'Iterator' is already declared by the imported module 'nomu/nomu/std/prelude'"
+  - name: iteration-protocol-error-array-decl
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "'Array' is a builtin type; a struct cannot take its name"
+  - name: iteration-protocol-error-bare-array
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "generic type 'Array' expects 1 type argument, got 0"
+  - name: iteration-protocol-error-unchecked
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "'uncheckedElement(at:)' is the standard library's"
+  - name: iteration-protocol-error-condition
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "type 'Plain' does not conform to 'Equatable', required by the 'where' clause of 'Array.==' ('T: Equatable')"
+  - name: iteration-protocol-error-any
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "cannot convert 'Array<Int>' to 'any Sequence<…>': an array cannot be boxed as 'any' yet"
+  - name: iteration-protocol-error-where
+    fixture: tests/fixtures/iteration_protocol_errors
+    compile:
+      expect_error: "'String' is not 'Int', required by the 'where' clause of 'total' ('S.Element == Int')"

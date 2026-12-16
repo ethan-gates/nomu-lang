@@ -41,13 +41,41 @@ public struct Sema {
     var scalarDecls: [String: Type] = [:]
     // The declaration of scalar `t`, when this module sees it.
     func scalarDecl(_ t: Type) -> String? { scalarDecls.first { $0.value == t }?.key }
+    // The prelude's declaration of the builtin `Array` (`struct Array<T>`), by the name this module sees it under
+    // (`Array`, or an imported one's `origin@Array`). Like a scalar's, it lays out nothing: its methods, conformances
+    // and bindings are those of every `[T]`, its instance methods free functions taking the array first
+    // (`NOIRGen.lowerArrayDecl`).
+    var arrayDecl: String?
+    // While lowering the methods of `Array`'s declaration, whose `self` is a parameter: no mutation writes it back.
+    var immutableSelf = false
+    // The declaration a concrete type's members, conformances and bindings are on, with its type arguments: a named
+    // type's own, a generic application's template, an array's or a scalar's prelude declaration.
+    func nominal(_ t: Type) -> (decl: String, args: [Type])? {
+        switch t {
+        case .named(let n, _): return (n, [])
+        case .generic(let b, let a): return (b, a)
+        case .array(let e): return arrayDecl.map { ($0, [e]) }
+        default: return scalarDecl(t).map { ($0, []) }
+        }
+    }
 
     // Global declarations, by name.
     var structs: [String: StructDecl] = [:]
     var enums:   [String: EnumDecl]   = [:]
     var classes: [String: ClassDecl]  = [:]
     var actors:  [String: ActorDecl]  = [:]
-    var interfaces: [String: InterfaceDecl] = [:]   // M5 A1
+    // Interfaces (M5 A1), in a store `resolve` can add to: a constrained existential (`any Iterator<Element = Int>`, task
+    // 118.4.4) is an interface of its own, made where its type is first resolved.
+    final class InterfaceStore {
+        var decls: [String: InterfaceDecl] = [:]
+        // Each constrained existential's interface, by name: the interface it fixes, and the types fixed, in order made.
+        var constrained: [(name: String, base: String, fixed: [String: Type])] = []
+    }
+    let interfaceStore = InterfaceStore()
+    var interfaces: [String: InterfaceDecl] {
+        get { interfaceStore.decls }
+        set { interfaceStore.decls = newValue }
+    }
 
     // `static fun` members lowered to free functions (named `Type.method`, no `self`), collected
     // during declaration lowering and appended to the module's decls after the main pass.
@@ -55,7 +83,10 @@ public struct Sema {
 
     // The operator functions each type declares (`static fun +(lhs: Vec, rhs: Vec) -> Vec`), by the type's name,
     // in declaration order: the operator, the signature, and the free function it lowers to.
-    struct OperatorFunc { let op: String; let params: [Type]; let ret: Type; let symbol: String }
+    struct OperatorFunc {
+        let op: String; let params: [Type]; let ret: Type; let symbol: String
+        var whereClauses = WhereEnv()   // a conditional conformance's condition (task 118.4.3), over the type's parameters
+    }
     var operatorFuncs: [String: [OperatorFunc]] = [:]
     // The compound assignment operator functions each type declares (`fun +=(rhs: Vec)`), by the type's name: the
     // operator, the right operand's type, and the method's name (`$addAssign`, `OperatorFunction`).
@@ -108,6 +139,47 @@ public struct Sema {
     // decl's signatures — a bare name here resolves to `.typeParam`, not an unknown type.
     var genericScope: Set<String> = []
 
+    // Associated types (task 118): each type's bindings (`type Element = Int`), resolved once all types are known, by
+    // the type's name then the associated type's; a generic type's mention its parameters, named in
+    // `bindingGenerics` (`AssociatedTypes.binding` substitutes an application's arguments).
+    var resolvedBindings: [String: [String: Type]] = [:]
+    var bindingGenerics: [String: [String]] = [:]
+
+    // The `where` clause of the generic declaration being resolved or lowered (task 118): a projection named by a
+    // same-type constraint is its partner (`resolve`), and a conformance constraint adds to a projection's bounds
+    // (`AssociatedTypes.bounds`).
+    struct WhereEnv {
+        // Each carries the constraint as written, for diagnostics after its types are substituted.
+        struct SameType { let lhs: Type; let rhs: Type; var written = "" }
+        struct Bound { let type: Type; let interfaces: [String]; var written = "" }
+        var sameTypes: [SameType] = []
+        var bounds: [Bound] = []
+        var isEmpty: Bool { sameTypes.isEmpty && bounds.isEmpty }
+        // A member's clause inside its type's: both hold there.
+        func merged(_ other: WhereEnv) -> WhereEnv {
+            WhereEnv(sameTypes: sameTypes + other.sameTypes, bounds: bounds + other.bounds)
+        }
+    }
+    var whereEnv = WhereEnv()
+    // Each generic type's `where` clause (task 118), resolved with its parameters in scope: discharged where a value of
+    // it is constructed (`GenericInference.inferredTypeArgs`), and in force inside its members.
+    var typeWhere: [String: WhereEnv] = [:]
+    // Each interface's constraints on its associated types (`type Iter: Iterator where Iter.Element == Element`, task
+    // 118.4.2), over `Self`: conformers' bindings meet them, and a projection through a bound follows them.
+    var interfaceConstraints: [String: WhereEnv] = [:]
+    // Conditional conformances (`extension Box: Equatable where T: Equatable`, task 118.4.3), by the type then the
+    // interface (and each interface it refines): the condition over the type's parameters.
+    var conditionalConformances: [String: [String: WhereEnv]] = [:]
+
+    // A type parameter's interfaces: its declared bounds, and a `where` clause's in scope (`where T: Equatable`).
+    func paramBounds(_ n: String) -> [String] {
+        (genericBounds[n] ?? []) + whereEnv.bounds.filter { $0.type == .typeParam(n) }.flatMap(\.interfaces)
+    }
+    // The interface whose default body is being lowered, and what stands for `Self` there (the interface, `Self` as a
+    // type parameter, or a conformer): its body names the interface's associated types bare, as its requirements do,
+    // and may write `Self` (task 118).
+    var defaultContext: (interface: String, selfType: Type)? = nil
+
     // Lexical scope stack for locals/params (name → type + mutability).
     private var scopes: [[String: Local]] = []
     private struct Local {
@@ -131,6 +203,7 @@ public struct Sema {
     // the `.internal` default, so a cross-file check never fires on them.
     struct FnSig {
         let params: [Type]; let ret: Type; var generics: [GenericParam] = []
+        var whereClauses = WhereEnv()   // its `where` clause, resolved; discharged at each call (task 118)
         var visibility: Visibility = .internal
         var declFile: String = ""
         var isExternal: Bool = false   // imported from a dependency's `.nmi`; reached by external linkage
@@ -213,7 +286,9 @@ public struct Sema {
         for decl in program.decls {
             // Interfaces are abstract: validate them, but emit no IR (conformance in a
             // later slice generates the concrete witnesses that carry the defaults).
-            if case .interfaceDecl(let i) = decl {
+            if case .interfaceDecl(let declared) = decl {
+                // As registered: its requirements name its associated types `Self.Name` (task 118).
+                let i = interfaces[declared.name] ?? declared
                 InterfaceModel.checkInterface(&self, i)
                 decls += InterfaceModel.lowerExportedDefaults(&self, i)
                 continue
@@ -227,6 +302,10 @@ public struct Sema {
                 NOIRGen.lowerScalarDecl(&self, d, scalar)
                 continue
             }
+            if case .structDecl(let d) = decl, d.name == arrayDecl {
+                NOIRGen.lowerArrayDecl(&self, d)
+                continue
+            }
             if isGenericType(decl) { decls.append(NOIRGen.lowerGenericDecl(&self, decl)); continue }
             if case .funcDecl(let f) = decl, OperatorFunction.isOperator(f.name) { continue }
             decls.append(NOIRGen.lowerDecl(&self, decl))
@@ -238,7 +317,7 @@ public struct Sema {
         // the producer, so they are stripped before lowering here — codegen must emit no definition for
         // them; a call links to the producer's symbol instead (task 100.4.3.5).
         for decl in externalDecls {
-            if case .structDecl(let d) = decl, scalarDecls[d.name] != nil { continue }   // a scalar lays out nothing
+            if case .structDecl(let d) = decl, scalarDecls[d.name] != nil || d.name == arrayDecl { continue }   // these lay out nothing
             switch decl {
             case .structDecl, .enumDecl, .classDecl:
                 let d = strippingMethodBodies(decl)
@@ -262,6 +341,13 @@ public struct Sema {
                                externalMutatingMethods: externalMutatingMethods,
                                staticWitnesses: staticWitnesses)
         module0.scalarConformers = Dictionary(uniqueKeysWithValues: scalarDecls.map { ($0.value.specializationKey, $0.key) })
+        if let arrayDecl { module0.scalarConformers["Array"] = arrayDecl }
+        for (name, types) in resolvedBindings {
+            module0.associatedBindings[name] = NOIRBindings(generics: bindingGenerics[name] ?? [], types: types)
+        }
+        for (name, i) in interfaces where !i.associatedTypes.isEmpty {
+            module0.associatedTypeBounds[name] = Dictionary(uniqueKeysWithValues: i.associatedTypes.map { ($0.name, $0.bounds.map(\.name)) })
+        }
         let mutation = analyzeMutation(module0, into: diags)
         // A mutating value method needs a `var` receiver — whether its mutating-ness was inferred in this
         // module or imported across a boundary (task 100.4.3.5.2; the imported set is keyed the same
@@ -288,17 +374,144 @@ public struct Sema {
         case .structDecl(let s):
             return .structDecl(StructDecl(name: s.name, generics: s.generics, fields: s.fields,
                                           properties: [], methods: [], conformances: s.conformances,
-                                          visibility: s.visibility, span: s.span))
+                                          typeBindings: s.typeBindings, whereClauses: s.whereClauses, visibility: s.visibility, span: s.span))
         case .classDecl(let c):
             return .classDecl(ClassDecl(name: c.name, generics: c.generics, fields: c.fields,
                                         properties: [], methods: [], conformances: c.conformances,
-                                        visibility: c.visibility, span: c.span))
+                                        typeBindings: c.typeBindings, whereClauses: c.whereClauses, visibility: c.visibility, span: c.span))
         case .enumDecl(let e):
             return .enumDecl(EnumDecl(name: e.name, generics: e.generics, cases: e.cases,
                                       properties: [], methods: [], conformances: e.conformances,
-                                      visibility: e.visibility, span: e.span))
+                                      typeBindings: e.typeBindings, whereClauses: e.whereClauses, visibility: e.visibility, span: e.span))
         default:
             return decl
+        }
+    }
+
+    // A declaration's `where` clause, resolved with its type parameters and bounds in scope (task 118). A same-type
+    // constraint relates a projection to a type (its partner); one that relates no projection is reported, as is an
+    // unknown interface in a conformance constraint, when `reporting` (once, where the body is lowered).
+    func resolveWhere(_ clauses: [WhereClause], reporting: Bool) -> WhereEnv {
+        var env = WhereEnv()
+        for c in clauses {
+            switch c {
+            case .sameType(let l, let r, let span):
+                let lt = resolve(l), rt = resolve(r)
+                let written = "\(l.written) == \(r.written)"
+                if case .projection = lt {
+                    env.sameTypes.append(.init(lhs: lt, rhs: rt, written: written))
+                } else if case .projection = rt {
+                    env.sameTypes.append(.init(lhs: rt, rhs: lt, written: written))
+                } else if reporting, lt != .error, rt != .error {
+                    diags.error("a 'where' clause's '==' relates an associated type ('T.Name') to a type; '\(lt)' and '\(rt)' are neither", at: span)
+                }
+            case .conformance(let t, let bounds, let span):
+                for b in bounds where interfaces[b.name] == nil && reporting {
+                    diags.error("unknown interface '\(b.name)' in a 'where' clause", at: b.span)
+                }
+                let resolved = resolve(t)
+                switch resolved {
+                case .projection, .typeParam:   // an associated type, or a type parameter (`where T: Equatable`)
+                    env.bounds.append(.init(type: resolved, interfaces: bounds.map(\.name).filter { interfaces[$0] != nil },
+                                            written: "\(t.written): " + bounds.map(\.name).joined(separator: " & ")))
+                default:
+                    if reporting, resolved != .error {
+                        diags.error("a 'where' clause's ':' constrains a type parameter or an associated type ('T.Name'), not '\(resolved)'", at: span)
+                    }
+                }
+            }
+        }
+        return env
+    }
+
+    // A projection a same-type constraint in scope names is its partner (task 118).
+    func whereApplied(_ t: Type) -> Type {
+        guard case .projection = t else { return t }
+        var out = t
+        for _ in 0..<8 {   // a chain of constraints; a cycle stops here
+            if let same = whereEnv.sameTypes.first(where: { $0.lhs == out }) { out = same.rhs; continue }
+            // An interface's own constraint, through a bound (task 118.4.2).
+            if let implied = AssociatedTypes.impliedSameType(self, out) { out = implied; continue }
+            break
+        }
+        return out
+    }
+
+    // Associated types (task 118), once every type and interface is registered: each interface's requirements name
+    // its associated types `Self.Name` (`AssociatedTypes.qualifyingAssociatedNames`), and each type's bindings are
+    // resolved with its type parameters in scope.
+    private mutating func registerAssociatedTypes() {
+        for name in interfaces.keys.sorted() {
+            let names = Set(AssociatedTypes.declared(self, name).map(\.name))
+            if let i = interfaces[name] { interfaces[name] = AssociatedTypes.qualifyingAssociatedNames(i, names) }
+        }
+        // A constraint as its interface writes it, its names bare (registration wrote them `Self.Name`).
+        func asWritten(_ r: TypeRef) -> String {
+            r.qualifier == "Self" ? ([r.name] + r.members).joined(separator: ".") : r.written
+        }
+        for name in interfaces.keys.sorted() {
+            var env = WhereEnv()
+            for a in interfaces[name]?.associatedTypes ?? [] {
+                for c in a.whereClauses {
+                    switch c {
+                    case .sameType(let l, let r, let span):
+                        let lt = resolve(l, selfAs: .selfType), rt = resolve(r, selfAs: .selfType)
+                        let written = "\(asWritten(l)) == \(asWritten(r))"
+                        if case .projection = lt { env.sameTypes.append(.init(lhs: lt, rhs: rt, written: written)) }
+                        else if case .projection = rt { env.sameTypes.append(.init(lhs: rt, rhs: lt, written: written)) }
+                        else if lt != .error, rt != .error {
+                            diags.error("an associated type's 'where' clause relates its interface's associated types; '\(lt)' and '\(rt)' are neither", at: span)
+                        }
+                    case .conformance(let t, let bounds, let span):
+                        let rt = resolve(t, selfAs: .selfType)
+                        for b in bounds where interfaces[b.name] == nil { diags.error("unknown interface '\(b.name)' in a 'where' clause", at: b.span) }
+                        if case .projection = rt {
+                            env.bounds.append(.init(type: rt, interfaces: bounds.map(\.name).filter { interfaces[$0] != nil },
+                                                    written: "\(asWritten(t)): " + bounds.map(\.name).joined(separator: " & ")))
+                        } else if rt != .error {
+                            diags.error("an associated type's 'where' clause constrains its interface's associated types, not '\(rt)'", at: span)
+                        }
+                    }
+                }
+            }
+            if !env.isEmpty { interfaceConstraints[name] = env }
+        }
+        for decl in program.decls + externalDecls {
+            let (name, generics, bindings): (String, [GenericParam], [TypeBinding])
+            switch decl {
+            case .structDecl(let d): (name, generics, bindings) = (d.name, d.generics, d.typeBindings)
+            case .enumDecl(let d):   (name, generics, bindings) = (d.name, d.generics, d.typeBindings)
+            case .classDecl(let d):  (name, generics, bindings) = (d.name, d.generics, d.typeBindings)
+            default: continue
+            }
+            guard !bindings.isEmpty else { continue }
+            let saved = genericScope; genericScope = Set(generics.map(\.name))
+            defer { genericScope = saved }
+            var resolved: [String: Type] = [:]
+            for b in bindings {
+                if resolved[b.name] != nil {
+                    diags.error("type '\(name)' binds associated type '\(b.name)' twice", at: b.span)
+                    continue
+                }
+                resolved[b.name] = resolve(b.type)
+            }
+            resolvedBindings[name] = resolved
+            if !generics.isEmpty { bindingGenerics[name] = generics.map(\.name) }
+        }
+        for decl in program.decls + externalDecls {
+            let (name, generics, clauses): (String, [GenericParam], [WhereClause])
+            switch decl {
+            case .structDecl(let d): (name, generics, clauses) = (d.name, d.generics, d.whereClauses)
+            case .enumDecl(let d):   (name, generics, clauses) = (d.name, d.generics, d.whereClauses)
+            case .classDecl(let d):  (name, generics, clauses) = (d.name, d.generics, d.whereClauses)
+            default: continue
+            }
+            guard !clauses.isEmpty else { continue }
+            let saved = (genericScope, genericBounds)
+            genericScope = Set(generics.map(\.name))
+            genericBounds = Dictionary(generics.map { ($0.name, $0.bounds.map(\.name)) }, uniquingKeysWith: { a, _ in a })
+            typeWhere[name] = resolveWhere(clauses, reporting: false)
+            (genericScope, genericBounds) = saved
         }
     }
 
@@ -310,6 +523,10 @@ public struct Sema {
             if case .structDecl(let d) = decl, let scalar = Sema.scalarNames[d.name] {
                 if builtinTier { scalarDecls[d.name] = scalar }
                 else { diags.error("'\(d.name)' is a builtin type; a struct cannot take its name", at: d.span) }
+            }
+            if case .structDecl(let d) = decl, d.name == "Array" {
+                if builtinTier { arrayDecl = d.name }
+                else { diags.error("'Array' is a builtin type; a struct cannot take its name", at: d.span) }
             }
             switch decl {
             case .structDecl(let s): structs[s.name] = s
@@ -328,15 +545,23 @@ public struct Sema {
             if case .structDecl(let d) = decl, let bare = ExternalName.decode(d.name)?.name, let scalar = Sema.scalarNames[bare] {
                 scalarDecls[d.name] = scalar
             }
+            if case .structDecl(let d) = decl, ExternalName.decode(d.name)?.name == "Array" { arrayDecl = d.name }
             switch decl {
             case .structDecl(let s): structs[s.name] = s
             case .enumDecl(let e):   enums[e.name]   = e
             case .classDecl(let c):  classes[c.name] = c
             case .actorDecl(let a):  actors[a.name]  = a
-            case .interfaceDecl(let i): interfaces[i.name] = i; interfaceBases[i.name] = i.refines
+            case .interfaceDecl(let i):
+                // An interface keeps its bare name across modules: this module's own one of the same name gives way to
+                // the imported one, which the imported types conform to.
+                if let own = interfaces[i.name], own.origin == nil {
+                    diags.error("interface '\(i.name)' is already declared by the imported module '\(i.origin ?? "?")'; interface names are shared across modules", at: own.span)
+                }
+                interfaces[i.name] = i; interfaceBases[i.name] = i.refines
             default: break
             }
         }
+        registerAssociatedTypes()
         // Phase 2 — resolve function signatures against the now-complete type table.
         for decl in program.decls {
             guard case .funcDecl(let f) = decl else { continue }
@@ -344,12 +569,17 @@ public struct Sema {
                 diags.error("operator function '\(f.name)' must be declared in a type or an extension of one", at: f.span)
                 continue
             }
-            let saved = genericScope; genericScope = Set(f.generics.map(\.name))
-            funcs[f.name] = FnSig(params: f.params.map { resolve($0.type) },
-                                  ret: resolve(f.returnType, opaqueOwner: "fn:\(f.name)"),
-                                  generics: f.generics,
-                                  visibility: f.visibility, declFile: f.span.file)
-            genericScope = saved
+            let saved = (genericScope, genericBounds, whereEnv)
+            genericScope = Set(f.generics.map(\.name))
+            genericBounds = Dictionary(f.generics.map { ($0.name, $0.bounds.map(\.name)) }, uniquingKeysWith: { a, _ in a })
+            whereEnv = resolveWhere(f.whereClauses, reporting: false)
+            var sig = FnSig(params: f.params.map { resolve($0.type) },
+                            ret: resolve(f.returnType, opaqueOwner: "fn:\(f.name)"),
+                            generics: f.generics,
+                            visibility: f.visibility, declFile: f.span.file)
+            sig.whereClauses = whereEnv
+            funcs[f.name] = sig
+            (genericScope, genericBounds, whereEnv) = saved
         }
         // Imported (external) functions: register the signature so calls resolve, and mark them
         // external so codegen emits a declaration rather than a definition (linked from the dependency).
@@ -416,8 +646,26 @@ public struct Sema {
                 }
             }
         }
+        // Imported `Array` methods: the producer's free functions generic over the element, the array first
+        // (`NOIRGen.lowerArrayDecl`), a conditional conformance's condition among the element's bounds.
+        func registerArrayMethods(_ d: StructDecl) {
+            guard let t = d.generics.first else { return }
+            let saved = genericScope; genericScope = [t.name]; defer { genericScope = saved }
+            for m in d.methods where !m.isStatic && m.generics.isEmpty {
+                let condition = m.whereClauses.flatMap { c -> [String] in
+                    guard case .conformance(let ty, let bounds, _) = c, ty.name == t.name, ty.genericArgs == nil else { return [] }
+                    return bounds.map(\.name)
+                }
+                let sym = NOIRGen.arrayMethodSymbol(d.name, m.name)
+                externalGenericSigs[sym] = ExternalGenericSig(
+                    generics: [t.name], bounds: [t.bounds.map(\.name) + condition],
+                    params: [.array(.typeParam(t.name))] + m.params.map { resolve($0.type) }, ret: resolve(m.returnType))
+                externalFuncNames.insert(sym)
+            }
+        }
         for decl in externalDecls {
             switch decl {
+            case .structDecl(let s) where s.name == arrayDecl: registerArrayMethods(s)
             case .structDecl(let s): registerGenericMethods(s.name, s.generics, s.methods); registerGenericAccessors(s.name, s.generics, s.properties)
             case .classDecl(let c):  registerGenericMethods(c.name, c.generics, c.methods, kind: .class_); registerGenericAccessors(c.name, c.generics, c.properties)
             case .enumDecl(let e):   registerGenericMethods(e.name, e.generics, e.methods, kind: .enum_); registerGenericAccessors(e.name, e.generics, e.properties)
@@ -537,6 +785,7 @@ public struct Sema {
                 let ownsType = params.contains { p in
                     switch p {
                     case .named(let n, _), .generic(let n, _): return n == typeName
+                    case .array: return typeName == arrayDecl
                     default: return scalarDecls[typeName] == p   // a scalar's declaration: the scalar
                     }
                 }
@@ -554,7 +803,14 @@ public struct Sema {
                     continue
                 }
             }
-            operatorFuncs[typeName, default: []].append(OperatorFunc(op: m.name, params: params, ret: ret, symbol: symbol))
+            var entry = OperatorFunc(op: m.name, params: params, ret: ret, symbol: symbol)
+            if !m.whereClauses.isEmpty {
+                let savedBounds = genericBounds
+                for g in typeGenerics { genericBounds[g.name] = g.bounds.map(\.name) }
+                entry.whereClauses = resolveWhere(m.whereClauses, reporting: false)
+                genericBounds = savedBounds
+            }
+            operatorFuncs[typeName, default: []].append(entry)
             // An imported type's operator function is defined where the type is, so a call links to that symbol, as a
             // static method's does; on a generic type, through the compiled-once copy.
             if !checked {
@@ -657,6 +913,23 @@ public struct Sema {
             diags.error("unknown builtin type 'Builtin.\(ref.name)'", at: ref.span)
             return .error
         }
+        // A projection through associated types (task 118): `T.Element` on a type parameter, `Self.Element` in an
+        // interface requirement (its bare names are written so at registration), each further name projecting again.
+        if selfAs == nil, let t = AssociatedTypes.resolveInDefault(self, ref) { return t }
+        if let q = ref.qualifier, q == "Self" || genericScope.contains(q) {
+            var t: Type
+            if q == "Self" {
+                guard let base = selfAs ?? defaultContext?.selfType ?? (genericScope.contains("Self") ? .typeParam("Self") : nil) else {
+                    diags.error("'Self' can only be used in an interface requirement", at: ref.span)
+                    return .error
+                }
+                t = base
+            } else {
+                t = .typeParam(q)
+            }
+            for name in [ref.name] + ref.members { t = whereApplied(AssociatedTypes.project(self, t, name, at: ref.span)) }
+            return t
+        }
         if let q = ref.qualifier {
             switch resolveExternal(ref.name, qualifier: q, kind: .type, at: ref.span) {
             case .notExternal: diags.error("'\(q)' is not an imported module in this file", at: ref.span); return .error
@@ -666,6 +939,9 @@ public struct Sema {
             }
         }
         if let ifaces = ref.existentialOf {   // `any I` / `any A & B` (M5 A1.4/A1.5b)
+            if let fixed = ref.existentialFixed {   // `any I<A = T>` (task 118.4.4)
+                return TypeResolution.resolveConstrainedExistential(self, ifaces[0], fixed, at: ref.span)
+            }
             return TypeResolution.resolveExistential(self, ifaces, at: ref.span)
         }
         if let ifaces = ref.opaqueOf {        // `some I` / `some A & B` (M5 A3)
@@ -692,6 +968,7 @@ public struct Sema {
         }
         if ref.name == "Self" {
             if let selfAs { return selfAs }
+            if let ctx = defaultContext { return ctx.selfType }
             diags.error("'Self' can only be used in an interface requirement", at: ref.span)
             return .error
         }
@@ -710,6 +987,11 @@ public struct Sema {
         default:
             // A scalar's declaration, by the name an imported declaration gives it (`origin@Bool`), is the scalar.
             if let scalar = scalarDecls[ref.name] { return scalar }
+            if ref.name == "Array" || ref.name == arrayDecl {
+                // A signature is resolved where it is registered and again where its body is lowered.
+                AssociatedTypes.report(self, "generic type 'Array' expects 1 type argument, got 0", at: ref.span)
+                return .error
+            }
             // A bare name that resolves to an imported type → its per-origin identity, resolved
             // concretely (task 100.2.3.2). `notExternal` = same-module type or builtin — fall through.
             switch resolveExternal(ref.name, qualifier: nil, kind: .type, at: ref.span) {
@@ -1012,7 +1294,13 @@ public struct Sema {
     // An interface usable as a generic bound / `some I` but not `any I` (M5 5.6): a non-covariant
     // `Self`, or a static requirement.
     func isConstraintOnly(_ iface: String) -> Bool {
-        hasNonCovariantSelf(iface) || hasStaticRequirement(iface)
+        hasNonCovariantSelf(iface) || hasStaticRequirement(iface) || hasAssociatedTypes(iface)
+    }
+
+    // An interface that declares or inherits an associated type (task 118). It is constraint-only in the first cut:
+    // `any I` would need the associated type fixed (`any Sequence<…>`, 118.4).
+    func hasAssociatedTypes(_ iface: String) -> Bool {
+        !AssociatedTypes.declared(self, iface).isEmpty
     }
 
     // The full method-requirement set of `iface` = its own plus every inherited one,
@@ -1110,6 +1398,11 @@ public struct Sema {
         case .generic(let b, let a):   return .generic(base: b, args: a.map { substitute($0, subst) })
         case .array(let e):            return .array(substitute(e, subst))
         case .function(let p, let r):  return .function(params: p.map { substitute($0, subst) }, ret: substitute(r, subst))
+        // A projection whose base became concrete is the conformer's binding (task 118).
+        case .projection(let b, let n):
+            let base = substitute(b, subst)
+            if !base.mentionsTypeParameter, let bound = AssociatedTypes.binding(self, of: base, n) { return bound }
+            return .projection(base: base, name: n)
         default:                        return t
         }
     }

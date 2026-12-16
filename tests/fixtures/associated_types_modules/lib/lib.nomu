@@ -1,0 +1,51 @@
+// Associated types across a module boundary (task 118): interfaces declaring them, conformers binding them (one
+// generic), and a generic function with a projection in its signature and a `where` clause.
+
+package interface Cursor {
+    type Element
+    fun next() -> Option<Element>
+}
+
+package interface Source {
+    type Iter: Cursor
+    fun iterator() -> Iter
+}
+
+package struct CountIter: Cursor {
+    type Element = Int
+    var at: Int
+    let end: Int
+    fun next() -> Option<Int> {
+        if at == end {
+            return .none
+        }
+        at += 1
+        return .some(value: at - 1)
+    }
+}
+
+package struct Upto: Source {
+    type Iter = CountIter
+    let n: Int
+    fun iterator() -> CountIter {
+        return CountIter(at: 0, end: n)
+    }
+}
+
+package struct OnceIter<T>: Cursor {
+    type Element = T
+    var item: Option<T>
+    fun next() -> Option<T> {
+        let out = item
+        item = .none
+        return out
+    }
+}
+
+package struct Once<T>: Source {
+    type Iter = OnceIter<T>
+    let value: T
+    fun iterator() -> OnceIter<T> {
+        return OnceIter(item: .some(value: value))
+    }
+}

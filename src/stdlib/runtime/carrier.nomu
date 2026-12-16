@@ -40,7 +40,11 @@
 //       left (0 for none), above them how many readyings wake at once
 //   256 the first-seen word (rtSlotSeen): the switch count's low 16 bits, and above them when an observer first
 //       saw that count, in ticks; written by observers, never by this carrier's switches
-// 320 bytes, so the first-seen word's line, which observers write, holds nothing else. The TLAB sits at offset 0, so a record is its own TLAB pointer, and it fills the first cache line alone.
+//   320 when this carrier took its last stolen fiber, in ticks, until its run is timed (rtStealSettle), else 0
+//   328 until when this carrier is patient, leaving other carriers' queues alone, in ticks (rtStealPatient), else 0
+// 384 bytes, so the first-seen word's line, which observers write, holds nothing else, and the steal words, which
+// only this carrier reads, sit on a line of their own. The TLAB sits at offset 0, so a record is its own TLAB
+// pointer, and it fills the first cache line alone.
 // A record lives for the whole process. The registry is a list of every record, pushed with one CAS at bind
 // and walked under stop-the-world, and by searching carriers looking at slots (records are never removed,
 // so that walk needs no lock).
@@ -64,7 +68,7 @@ fun rtCarrierRandom() -> Int {
 // Create this thread's carrier record, register it, and store it in the carrier-local slot. Every carrier
 // binds on entry to its loop; the allocation and barrier slow paths bind a thread that has no record.
 fun rtCarrierBind() -> RawPtr {
-  let rec = RawPtr.alloc(bytes: 320, align: 64)
+  let rec = RawPtr.alloc(bytes: 384, align: 64)
   rec.store(-1, toByteOffset: 16)            // no current block: the first allocation refills
   let cap = 4096
   rec.store(cap, toByteOffset: 80)
@@ -85,6 +89,8 @@ fun rtCarrierBind() -> RawPtr {
   rec.store(0, toByteOffset: 248)
   rec.store(65535, toByteOffset: 256)                      // a count no switch has made yet
   rec.store(0, toByteOffset: 264)
+  rec.store(0, toByteOffset: 320)
+  rec.store(0, toByteOffset: 328)
   var done = false
   while !done {
     let old: Int = rtCarriers.atomicLoad(fromByteOffset: 0)

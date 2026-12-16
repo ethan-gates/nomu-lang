@@ -102,6 +102,57 @@ final class InliningTests: XCTestCase {
         XCTAssertEqual(verifySSAIR(m), [], "the two returns join cleanly through the continuation φ")
     }
 
+    // `spin(x)`: a runtime-subset callee whose loop waits until `x` is 0 (`while x != 0 {}`), the shape of a
+    // lock's wait loop.
+    private func subsetLoopCallee(_ name: String) -> SSAFunction {
+        let x = v(0, .int), zero = v(1, .int), ne = v(2, .bool)
+        return SSAFunction(name: name, params: [x], returnType: .int, blocks: [
+            SSABlock(id: 0, params: [], insts: [SSAInst(result: zero, kind: .constInt(0), span: sp)],
+                     terminator: SSATerm(kind: .br(target: 1, args: []), span: sp)),
+            SSABlock(id: 1, params: [], insts: [SSAInst(result: ne, kind: .binary(.neq, x, zero), span: sp)],
+                     terminator: SSATerm(kind: .condBr(cond: ne, then: 1, thenArgs: [], else: 2, elseArgs: []),
+                                         span: sp)),
+            SSABlock(id: 2, params: [], insts: [], terminator: SSATerm(kind: .ret(zero), span: sp)),
+        ], isMutating: false, span: sp, noSafepoint: true)
+    }
+
+    private func caller(calling name: String, noSafepoint: Bool) -> SSAFunction {
+        let a = v(10, .int), r = v(11, .int)
+        return SSAFunction(name: "f", params: [a], returnType: .int, blocks: [
+            SSABlock(id: 0, params: [], insts: [
+                SSAInst(result: r, kind: .call(SSACall(kind: .direct(name), args: [a])), span: sp),
+            ], terminator: SSATerm(kind: .ret(r), span: sp))
+        ], isMutating: false, span: sp, noSafepoint: noSafepoint)
+    }
+
+    // A runtime-subset callee with a loop stays a call from a caller that polls: the caller's loop headers get
+    // polls, so inlining would put a stop inside the callee's loop.
+    func testSubsetLoopStaysCallFromPollingCaller() {
+        var m = SSAModule(functions: [caller(calling: "spin", noSafepoint: false), subsetLoopCallee("spin")])
+        Inline().run(&m)
+        XCTAssertEqual(directCallCount(m.functions[0]), 1, "a subset loop must not inline into polled code")
+    }
+
+    // The same callee inlines into runtime-subset code, which gets no polls.
+    func testSubsetLoopInlinesIntoSubsetCaller() {
+        var m = SSAModule(functions: [caller(calling: "spin", noSafepoint: true), subsetLoopCallee("spin")])
+        Inline().run(&m)
+        XCTAssertEqual(directCallCount(m.functions[0]), 0, "subset code inlines into subset code")
+        XCTAssertEqual(verifySSAIR(m), [], "inlined module verifies clean")
+    }
+
+    // A loop-free runtime-subset callee still inlines into code that polls.
+    func testLoopFreeSubsetCalleeInlines() {
+        let x = v(0, .int)
+        let callee = SSAFunction(name: "two", params: [x], returnType: .int, blocks: [
+            SSABlock(id: 0, params: [], insts: [], terminator: SSATerm(kind: .br(target: 1, args: []), span: sp)),
+            SSABlock(id: 1, params: [], insts: [], terminator: SSATerm(kind: .ret(x), span: sp)),
+        ], isMutating: false, span: sp, noSafepoint: true)
+        var m = SSAModule(functions: [caller(calling: "two", noSafepoint: false), callee])
+        Inline().run(&m)
+        XCTAssertEqual(directCallCount(m.functions[0]), 0, "a loop-free subset callee inlines")
+    }
+
     // A direct self-call is not inlined (would be unbounded).
     func testSelfCallNotInlined() {
         let x = v(0, .int), r = v(1, .int)

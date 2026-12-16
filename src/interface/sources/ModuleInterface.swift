@@ -41,7 +41,18 @@ public func interfaceToDecls(_ iface: ModuleInterface) -> [TopDecl] {
                         generics: generics(m.generics),
                         params: m.params.map { Param(label: $0.label, name: $0.name, type: typeRef($0.type), span: zeroSpan) },
                         returnType: m.ret.map(typeRef), body: [], isStatic: false,
-                        visibility: .public, span: zeroSpan)
+                        whereClauses: whereClauses(m.whereClauses), visibility: .public, span: zeroSpan)
+    }
+
+    // Associated types (task 118): a signature's `where` clause, a type's bindings.
+    func whereClauses(_ ws: [InterfaceWhere]?) -> [WhereClause] {
+        (ws ?? []).map { w in
+            if let rhs = w.rhs { return .sameType(typeRef(w.lhs), typeRef(rhs), span: zeroSpan) }
+            return .conformance(typeRef(w.lhs), (w.bounds ?? []).map { Conformance(name: $0, span: zeroSpan) }, span: zeroSpan)
+        }
+    }
+    func bindings(_ bs: [InterfaceBinding]?) -> [TypeBinding] {
+        (bs ?? []).map { TypeBinding(name: $0.name, type: typeRef($0.type), span: zeroSpan) }
     }
 
     // Reconstruct a `static fun` member on an imported type (task 100.4.3.5.4) as a body-free static
@@ -55,7 +66,7 @@ public func interfaceToDecls(_ iface: ModuleInterface) -> [TopDecl] {
                         generics: generics(m.generics),
                         params: m.params.map { Param(label: $0.label, name: $0.name, type: typeRef($0.type), span: zeroSpan) },
                         returnType: m.ret.map(typeRef), body: [], isStatic: true,
-                        visibility: .public, span: zeroSpan)
+                        whereClauses: whereClauses(m.whereClauses), visibility: .public, span: zeroSpan)
     }
 
     // Reconstruct a computed property on an imported type (task 100.4.3.5.4) as a body-free
@@ -80,26 +91,39 @@ public func interfaceToDecls(_ iface: ModuleInterface) -> [TopDecl] {
                             isStatic: m.isStatic, span: zeroSpan)
         }
         let props = p.properties.map { InterfacePropertyReq(name: $0.name, type: typeRef($0.type), isSettable: $0.isSettable, span: zeroSpan) }
+        let associated = (p.associatedTypes ?? []).map {
+            AssociatedTypeDecl(name: $0.name, bounds: $0.bounds.map { Conformance(name: $0, span: zeroSpan) },
+                               whereClauses: whereClauses($0.whereClauses), span: zeroSpan)
+        }
         out.append(.interfaceDecl(InterfaceDecl(name: p.name, refines: p.refines.map { Conformance(name: $0, span: zeroSpan) },
-                                                methods: methods, properties: props, visibility: .public, span: zeroSpan)))
+                                                methods: methods, properties: props, associatedTypes: associated,
+                                                visibility: .public, span: zeroSpan)))
     }
-    func conformances(_ names: [String]) -> [Conformance] { names.map { Conformance(name: $0, span: zeroSpan) } }
+    func conformances(_ names: [String], _ conditions: [String: [InterfaceWhere]]? = nil) -> [Conformance] {
+        names.map { Conformance(name: $0, span: zeroSpan, whereClauses: whereClauses(conditions?[$0])) }
+    }
     for t in iface.types {
         let fields = t.fields.map(field)
         let methods = t.methods.compactMap(method) + t.methods.compactMap(staticMethod)
         let properties = t.properties.map(property)
         if t.keyword == "class" {
             out.append(.classDecl(ClassDecl(name: t.name, generics: generics(t.generics), fields: fields, properties: properties,
-                                            methods: methods, conformances: conformances(t.conformances), visibility: .public, span: zeroSpan)))
+                                            methods: methods, conformances: conformances(t.conformances, t.conditions),
+                                            typeBindings: bindings(t.typeBindings), whereClauses: whereClauses(t.whereClauses),
+                                            visibility: .public, span: zeroSpan)))
         } else {
             out.append(.structDecl(StructDecl(name: t.name, generics: generics(t.generics), fields: fields, properties: properties,
-                                              methods: methods, conformances: conformances(t.conformances), visibility: .public, span: zeroSpan)))
+                                              methods: methods, conformances: conformances(t.conformances, t.conditions),
+                                              typeBindings: bindings(t.typeBindings), whereClauses: whereClauses(t.whereClauses),
+                                              visibility: .public, span: zeroSpan)))
         }
     }
     for e in iface.enums {
         let cases = e.cases.map { EnumCaseDecl(name: $0.name, fields: $0.fields.map(field), span: zeroSpan) }
         out.append(.enumDecl(EnumDecl(name: e.name, generics: generics(e.generics), cases: cases, properties: e.properties.map(property),
-                                      methods: e.methods.compactMap(method) + e.methods.compactMap(staticMethod), conformances: conformances(e.conformances), visibility: .public, span: zeroSpan)))
+                                      methods: e.methods.compactMap(method) + e.methods.compactMap(staticMethod), conformances: conformances(e.conformances, e.conditions),
+                                      typeBindings: bindings(e.typeBindings), whereClauses: whereClauses(e.whereClauses),
+                                      visibility: .public, span: zeroSpan)))
     }
     // Free functions, generic included. A generic function reconstructs with its type parameters +
     // bounds so a consumer's call type-checks; it stays external (Sema marks it, never lowering its
@@ -109,7 +133,7 @@ public func interfaceToDecls(_ iface: ModuleInterface) -> [TopDecl] {
         let params = f.params.map { Param(label: $0.label, name: $0.name, type: typeRef($0.type), span: zeroSpan) }
         out.append(.funcDecl(FuncDecl(name: f.name, generics: generics(f.generics), params: params,
                                       returnType: f.ret.map(typeRef), body: [], isStatic: false,
-                                      visibility: .public, span: zeroSpan)))
+                                      whereClauses: whereClauses(f.whereClauses), visibility: .public, span: zeroSpan)))
     }
     return out
 }
@@ -161,12 +185,18 @@ public func signatureTypeNames(_ iface: ModuleInterface) -> Set<String> {
     var names = Set<String>()
     func walk(_ t: TypeRef?) {
         guard let t else { return }
+        // A dotted path in a `.nmi` is a projection through associated types (task 118), naming no type.
+        if t.qualifier != nil { return }
+        t.existentialFixed?.forEach { walk($0.type) }   // `any I<A = T>`'s fixed types
         if t.existentialOf == nil && t.opaqueOf == nil && t.fn == nil { names.insert(t.name) }
         t.genericArgs?.forEach(walk)
         if let fn = t.fn { fn.params.forEach(walk); walk(fn.ret) }
     }
     func text(_ s: String?) { if let s, let t = parseTypeText(s) { walk(t) } }
-    func fn(_ f: InterfaceFunc) { f.params.forEach { text($0.type) }; text(f.ret) }
+    func fn(_ f: InterfaceFunc) {
+        f.params.forEach { text($0.type) }; text(f.ret)
+        f.whereClauses?.forEach { text($0.lhs); text($0.rhs) }
+    }
     var generics = Set<String>()
     for f in iface.functions { fn(f); generics.formUnion(f.generics.map(\.name)) }
     for t in iface.types {
@@ -182,6 +212,13 @@ public func signatureTypeNames(_ iface: ModuleInterface) -> Set<String> {
     for p in iface.interfaces {
         p.methods.forEach { m in m.params.forEach { text($0.type) }; text(m.ret) }
         p.properties.forEach { text($0.type) }
+        generics.formUnion((p.associatedTypes ?? []).map(\.name))   // an associated type named bare
+    }
+    for t in iface.types {
+        t.typeBindings?.forEach { text($0.type) }; t.whereClauses?.forEach { text($0.lhs); text($0.rhs) }
+    }
+    for e in iface.enums {
+        e.typeBindings?.forEach { text($0.type) }; e.whereClauses?.forEach { text($0.lhs); text($0.rhs) }
     }
     return names.subtracting(generics)
 }
@@ -215,11 +252,31 @@ public struct InterfaceFunc: Codable, Equatable {
     // `package` only by a consumer in the same package; `internal` only by a white-box test importer. Unset
     // on a method (its exposure follows its owning type) and on an older `.nmi` — both read as `public`.
     public var visibility: Visibility?
+    // Its `where` clause (task 118); nil when it has none, and on an older `.nmi`.
+    public var whereClauses: [InterfaceWhere]?
     public init(name: String, generics: [InterfaceGeneric] = [], params: [InterfaceParam],
-                ret: String?, isStatic: Bool = false, isMutating: Bool? = nil, visibility: Visibility? = nil) {
+                ret: String?, isStatic: Bool = false, isMutating: Bool? = nil, visibility: Visibility? = nil,
+                whereClauses: [InterfaceWhere]? = nil) {
         self.name = name; self.generics = generics; self.params = params; self.ret = ret; self.isStatic = isStatic
-        self.isMutating = isMutating; self.visibility = visibility
+        self.isMutating = isMutating; self.visibility = visibility; self.whereClauses = whereClauses
     }
+}
+// A `where` constraint (task 118): a same type (`rhs` set) or a conformance (`bounds` set), its types as text.
+public struct InterfaceWhere: Codable, Equatable {
+    public var lhs: String; public var rhs: String?; public var bounds: [String]?
+    public init(lhs: String, rhs: String? = nil, bounds: [String]? = nil) { self.lhs = lhs; self.rhs = rhs; self.bounds = bounds }
+}
+// An associated type an interface declares, with its bounds, and a conformer's binding of one (task 118).
+public struct InterfaceAssociatedType: Codable, Equatable {
+    public var name: String; public var bounds: [String]
+    public var whereClauses: [InterfaceWhere]?   // its constraints on the interface's associated types (118.4.2)
+    public init(name: String, bounds: [String], whereClauses: [InterfaceWhere]? = nil) {
+        self.name = name; self.bounds = bounds; self.whereClauses = whereClauses
+    }
+}
+public struct InterfaceBinding: Codable, Equatable {
+    public var name: String; public var type: String
+    public init(name: String, type: String) { self.name = name; self.type = type }
 }
 public struct InterfaceParam: Codable, Equatable {
     public var label: String; public var name: String; public var type: String
@@ -248,12 +305,19 @@ public struct InterfaceType: Codable, Equatable {
     public var methods: [InterfaceFunc]; public var conformances: [String]
     // The type's declared visibility (task 187.4.4); nil (an older `.nmi`) reads as `public`.
     public var visibility: Visibility?
+    // Its associated-type bindings (task 118), name-sorted; nil when it has none.
+    public var typeBindings: [InterfaceBinding]?
+    public var whereClauses: [InterfaceWhere]?   // its `where` clause (task 118); nil when it has none
+    // Each conditional conformance's condition, by interface (task 118.4.3); nil when it has none.
+    public var conditions: [String: [InterfaceWhere]]?
     public init(keyword: String, name: String, generics: [InterfaceGeneric] = [], fields: [InterfaceField],
                 properties: [InterfaceProperty] = [], methods: [InterfaceFunc] = [], conformances: [String] = [],
-                visibility: Visibility? = nil) {
+                visibility: Visibility? = nil, typeBindings: [InterfaceBinding]? = nil, whereClauses: [InterfaceWhere]? = nil,
+                conditions: [String: [InterfaceWhere]]? = nil) {
         self.keyword = keyword; self.name = name; self.generics = generics; self.fields = fields
         self.properties = properties; self.methods = methods; self.conformances = conformances
-        self.visibility = visibility
+        self.visibility = visibility; self.typeBindings = typeBindings; self.whereClauses = whereClauses
+        self.conditions = conditions
     }
 }
 public struct InterfaceField: Codable, Equatable {
@@ -268,12 +332,17 @@ public struct InterfaceEnum: Codable, Equatable {
     public var properties: [InterfaceProperty]; public var methods: [InterfaceFunc]; public var conformances: [String]
     // The enum's declared visibility (task 187.4.4); nil (an older `.nmi`) reads as `public`.
     public var visibility: Visibility?
+    public var typeBindings: [InterfaceBinding]?   // as `InterfaceType`'s (task 118)
+    public var whereClauses: [InterfaceWhere]?
+    public var conditions: [String: [InterfaceWhere]]?   // as `InterfaceType`'s (task 118.4.3)
     public init(name: String, generics: [InterfaceGeneric] = [], cases: [InterfaceCase],
                 properties: [InterfaceProperty] = [], methods: [InterfaceFunc] = [], conformances: [String] = [],
-                visibility: Visibility? = nil) {
+                visibility: Visibility? = nil, typeBindings: [InterfaceBinding]? = nil, whereClauses: [InterfaceWhere]? = nil,
+                conditions: [String: [InterfaceWhere]]? = nil) {
         self.name = name; self.generics = generics; self.cases = cases
         self.properties = properties; self.methods = methods; self.conformances = conformances
-        self.visibility = visibility
+        self.visibility = visibility; self.typeBindings = typeBindings; self.whereClauses = whereClauses
+        self.conditions = conditions
     }
 }
 public struct InterfaceCase: Codable, Equatable {
@@ -289,10 +358,13 @@ public struct InterfaceProtocol: Codable, Equatable {
     public var methods: [InterfaceMethodReq]; public var properties: [InterfaceProperty]
     // The interface's declared visibility (task 187.4.4); nil (an older `.nmi`) reads as `public`.
     public var visibility: Visibility?
+    // Its associated types (task 118), name-sorted; nil when it declares none.
+    public var associatedTypes: [InterfaceAssociatedType]?
     public init(name: String, refines: [String] = [], methods: [InterfaceMethodReq] = [],
-                properties: [InterfaceProperty] = [], visibility: Visibility? = nil) {
+                properties: [InterfaceProperty] = [], visibility: Visibility? = nil,
+                associatedTypes: [InterfaceAssociatedType]? = nil) {
         self.name = name; self.refines = refines; self.methods = methods; self.properties = properties
-        self.visibility = visibility
+        self.visibility = visibility; self.associatedTypes = associatedTypes
     }
 }
 public struct InterfaceMethodReq: Codable, Equatable {
@@ -308,30 +380,53 @@ public struct InterfaceMethodReq: Codable, Equatable {
 private func renderGenerics(_ gs: [GenericParam]) -> [InterfaceGeneric] {
     gs.map { InterfaceGeneric(name: $0.name, bounds: $0.bounds.map(\.name).sorted(), isShared: $0.isShared) }
 }
-private func renderParams(_ ps: [Param]) -> [InterfaceParam] {
-    ps.map { InterfaceParam(label: $0.label, name: $0.name, type: renderType($0.type)) }
+// `heads` names what a dotted type may project from in the declaration (its type parameters, an interface's `Self` and
+// associated types), so a projection keeps its path (task 118); any other qualifier is a module's and is dropped.
+private func renderParams(_ ps: [Param], _ heads: Set<String> = []) -> [InterfaceParam] {
+    ps.map { InterfaceParam(label: $0.label, name: $0.name, type: renderType($0.type, heads)) }
+}
+private func renderWhere(_ cs: [WhereClause], _ heads: Set<String>) -> [InterfaceWhere]? {
+    guard !cs.isEmpty else { return nil }
+    return cs.map { c in
+        switch c {
+        case .sameType(let l, let r, _): return InterfaceWhere(lhs: renderType(l, heads), rhs: renderType(r, heads))
+        case .conformance(let t, let bounds, _): return InterfaceWhere(lhs: renderType(t, heads), bounds: bounds.map(\.name))
+        }
+    }
+}
+private func renderBindings(_ bs: [TypeBinding], _ heads: Set<String>) -> [InterfaceBinding]? {
+    guard !bs.isEmpty else { return nil }
+    return bs.map { InterfaceBinding(name: $0.name, type: renderType($0.type, heads)) }.sorted { $0.name < $1.name }
 }
 // A public type exports all of its members (pinned policy, task 100.4.1). Methods are name-sorted for
 // determinism; a static method carries `isStatic`. Methods of one name keep their declaration order, which
 // numbers a type's operator functions of one operator (`OperatorFunction.symbols`) the same in an importer.
-private func renderMethods(_ owner: String, _ ms: [FuncDecl], _ facts: FactStore) -> [InterfaceFunc] {
+private func renderMethods(_ owner: String, _ ms: [FuncDecl], _ facts: FactStore, typeHeads: Set<String> = []) -> [InterfaceFunc] {
     ms.enumerated().sorted { ($0.element.name, $0.offset) < ($1.element.name, $1.offset) }.map(\.element)
-      .map { InterfaceFunc(name: $0.name, generics: renderGenerics($0.generics), params: renderParams($0.params),
-                           ret: $0.returnType.map(renderType), isStatic: $0.isStatic,
-                           isMutating: facts.facts(for: SymbolID("\(owner).\($0.name)"))?.abi.mutating) }
+      .map { m in
+          let heads = typeHeads.union(m.generics.map(\.name))
+          return InterfaceFunc(name: m.name, generics: renderGenerics(m.generics), params: renderParams(m.params, heads),
+                               ret: m.returnType.map { renderType($0, heads) }, isStatic: m.isStatic,
+                               isMutating: facts.facts(for: SymbolID("\(owner).\(m.name)"))?.abi.mutating,
+                               whereClauses: renderWhere(m.whereClauses, heads)) }
 }
-private func renderProperties(_ owner: String, _ ps: [ComputedProperty], _ facts: FactStore) -> [InterfaceProperty] {
+private func renderProperties(_ owner: String, _ ps: [ComputedProperty], _ facts: FactStore, heads: Set<String> = []) -> [InterfaceProperty] {
     ps.map {
-        InterfaceProperty(name: $0.name, type: renderType($0.type), isSettable: $0.setter != nil,
+        InterfaceProperty(name: $0.name, type: renderType($0.type, heads), isSettable: $0.setter != nil,
             getterMutating: facts.facts(for: SymbolID("\(owner).\($0.name).get"))?.abi.mutating,
             setterMutating: $0.setter != nil ? facts.facts(for: SymbolID("\(owner).\($0.name).set"))?.abi.mutating : nil)
     }.sorted { $0.name < $1.name }
 }
-private func renderCases(_ cs: [EnumCaseDecl]) -> [InterfaceCase] {
+private func renderCases(_ cs: [EnumCaseDecl], _ heads: Set<String> = []) -> [InterfaceCase] {
     cs.map { c in InterfaceCase(name: c.name,
-        fields: c.fields.map { InterfaceField(name: $0.name, type: renderType($0.type), isMutable: $0.isMutable) }) }
+        fields: c.fields.map { InterfaceField(name: $0.name, type: renderType($0.type, heads), isMutable: $0.isMutable) }) }
 }
 private func renderConformances(_ cs: [Conformance]) -> [String] { cs.map(\.name).sorted() }
+private func renderConditions(_ cs: [Conformance], _ heads: Set<String>) -> [String: [InterfaceWhere]]? {
+    var out: [String: [InterfaceWhere]] = [:]
+    for c in cs { if let w = renderWhere(c.whereClauses, heads) { out[c.name] = w } }
+    return out.isEmpty ? nil : out
+}
 
 // Build the interface of one module from the merged program: its `public` declarations whose file lies
 // in the module's directory. Deterministic — top-level declarations are name-sorted, as are the
@@ -365,31 +460,51 @@ public func buildInterface(_ program: Program, package: String, modulePath: [Str
     for decl in program.decls {
         switch decl {
         case .funcDecl(let f) where exported(f.visibility) && inModule(f.span):
+            let heads = Set(f.generics.map(\.name))
             funcs.append(InterfaceFunc(name: f.name, generics: renderGenerics(f.generics),
-                params: renderParams(f.params), ret: f.returnType.map(renderType), visibility: f.visibility))
+                params: renderParams(f.params, heads), ret: f.returnType.map { renderType($0, heads) }, visibility: f.visibility,
+                whereClauses: renderWhere(f.whereClauses, heads)))
         case .structDecl(let s) where exported(s.visibility) && inModule(s.span):
+            let heads = Set(s.generics.map(\.name))
             types.append(InterfaceType(keyword: "struct", name: s.name, generics: renderGenerics(s.generics),
-                fields: s.fields.map { InterfaceField(name: $0.name, type: renderType($0.type), isMutable: $0.isMutable) },
-                properties: renderProperties(s.name, s.properties, facts), methods: renderMethods(s.name, s.methods, facts),
-                conformances: renderConformances(s.conformances), visibility: s.visibility))
+                fields: s.fields.map { InterfaceField(name: $0.name, type: renderType($0.type, heads), isMutable: $0.isMutable) },
+                properties: renderProperties(s.name, s.properties, facts, heads: heads),
+                methods: renderMethods(s.name, s.methods, facts, typeHeads: heads),
+                conformances: renderConformances(s.conformances), visibility: s.visibility,
+                typeBindings: renderBindings(s.typeBindings, heads), whereClauses: renderWhere(s.whereClauses, heads),
+                conditions: renderConditions(s.conformances, heads)))
         case .classDecl(let c) where exported(c.visibility) && inModule(c.span):
+            let heads = Set(c.generics.map(\.name))
             types.append(InterfaceType(keyword: "class", name: c.name, generics: renderGenerics(c.generics),
-                fields: c.fields.map { InterfaceField(name: $0.name, type: renderType($0.type), isMutable: $0.isMutable) },
-                properties: renderProperties(c.name, c.properties, facts), methods: renderMethods(c.name, c.methods, facts),
-                conformances: renderConformances(c.conformances), visibility: c.visibility))
+                fields: c.fields.map { InterfaceField(name: $0.name, type: renderType($0.type, heads), isMutable: $0.isMutable) },
+                properties: renderProperties(c.name, c.properties, facts, heads: heads),
+                methods: renderMethods(c.name, c.methods, facts, typeHeads: heads),
+                conformances: renderConformances(c.conformances), visibility: c.visibility,
+                typeBindings: renderBindings(c.typeBindings, heads), whereClauses: renderWhere(c.whereClauses, heads),
+                conditions: renderConditions(c.conformances, heads)))
         case .enumDecl(let e) where exported(e.visibility) && inModule(e.span):
-            enums.append(InterfaceEnum(name: e.name, generics: renderGenerics(e.generics), cases: renderCases(e.cases),
-                properties: renderProperties(e.name, e.properties, facts), methods: renderMethods(e.name, e.methods, facts),
-                conformances: renderConformances(e.conformances), visibility: e.visibility))
+            let heads = Set(e.generics.map(\.name))
+            enums.append(InterfaceEnum(name: e.name, generics: renderGenerics(e.generics), cases: renderCases(e.cases, heads),
+                properties: renderProperties(e.name, e.properties, facts, heads: heads),
+                methods: renderMethods(e.name, e.methods, facts, typeHeads: heads),
+                conformances: renderConformances(e.conformances), visibility: e.visibility,
+                typeBindings: renderBindings(e.typeBindings, heads), whereClauses: renderWhere(e.whereClauses, heads),
+                conditions: renderConditions(e.conformances, heads)))
         case .interfaceDecl(let i) where exported(i.visibility) && inModule(i.span):
+            // A requirement names the associated types bare or as `Self.Name`, and paths through them.
+            let heads = Set(["Self"] + i.associatedTypes.map(\.name))
             let methods = i.methods.map { m in
-                InterfaceMethodReq(name: m.name, params: renderParams(m.params), ret: m.returnType.map(renderType),
+                InterfaceMethodReq(name: m.name, params: renderParams(m.params, heads), ret: m.returnType.map { renderType($0, heads) },
                                    isStatic: m.isStatic, hasDefault: m.defaultBody != nil) }
                 .sorted { $0.name < $1.name }
-            let props = i.properties.map { InterfaceProperty(name: $0.name, type: renderType($0.type), isSettable: $0.isSettable) }
+            let props = i.properties.map { InterfaceProperty(name: $0.name, type: renderType($0.type, heads), isSettable: $0.isSettable) }
                 .sorted { $0.name < $1.name }
+            let associated = i.associatedTypes.map {
+                InterfaceAssociatedType(name: $0.name, bounds: $0.bounds.map(\.name).sorted(), whereClauses: renderWhere($0.whereClauses, heads))
+            }.sorted { $0.name < $1.name }
             interfaces.append(InterfaceProtocol(name: i.name, refines: i.refines.map(\.name).sorted(),
-                                                methods: methods, properties: props, visibility: i.visibility))
+                                                methods: methods, properties: props, visibility: i.visibility,
+                                                associatedTypes: associated.isEmpty ? nil : associated))
         default:
             break
         }
@@ -475,11 +590,17 @@ public func parseInterface(_ text: String) -> ModuleInterface? {
 }
 
 // Render a syntactic type reference to its `.nmi` text.
-func renderType(_ t: TypeRef?) -> String {
+func renderType(_ t: TypeRef?, _ heads: Set<String> = []) -> String {
     guard let t else { return "Void" }
+    if let ex = t.existentialOf, let fixed = t.existentialFixed {   // `any I<A = T>` (task 118.4.4)
+        return "any \(ex[0])<" + fixed.map { "\($0.name) = " + renderType($0.type, heads) }.joined(separator: ", ") + ">"
+    }
     if let ex = t.existentialOf { return "any " + ex.joined(separator: " & ") }
     if let op = t.opaqueOf { return "some " + op.joined(separator: " & ") }
-    if let fn = t.fn { return "(" + fn.params.map(renderType).joined(separator: ", ") + ") -> " + renderType(fn.ret) }
-    if let ga = t.genericArgs, !ga.isEmpty { return t.name + "<" + ga.map(renderType).joined(separator: ", ") + ">" }
+    if let fn = t.fn {
+        return "(" + fn.params.map { renderType($0, heads) }.joined(separator: ", ") + ") -> " + renderType(fn.ret, heads)
+    }
+    if let ga = t.genericArgs, !ga.isEmpty { return t.name + "<" + ga.map { renderType($0, heads) }.joined(separator: ", ") + ">" }
+    if let q = t.qualifier, heads.contains(q) { return ([q, t.name] + t.members).joined(separator: ".") }
     return t.name
 }

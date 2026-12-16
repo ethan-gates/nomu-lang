@@ -1,0 +1,39 @@
+// Generics over the prelude's iteration protocol and `Equatable`, compiled once here in debug: an array, a range or a
+// channel passed in arrives with its witness tables and its bindings in the dictionary.
+
+package fun total<S: Sequence>(s: S) -> Int where S.Element == Int {
+    var it = s.iterator()
+    var t = 0
+    while true {
+        switch it.next() {
+        case .some(let v): t += v
+        case .none: return t
+        }
+    }
+    return t
+}
+
+package fun count<S: Sequence>(s: S) -> Int {
+    var it = s.iterator()
+    var c = 0
+    while true {
+        switch it.next() {
+        case .some(let v): c += 1
+        case .none: return c
+        }
+    }
+    return c
+}
+
+package fun first<S: Sequence>(s: S) -> Option<S.Element> {
+    var it = s.iterator()
+    return it.next()
+}
+
+package fun same<T: Equatable>(a: T, b: T) -> Bool {
+    return a == b
+}
+
+package fun differ<T: Equatable>(a: T, b: T) -> Bool {
+    return a != b
+}

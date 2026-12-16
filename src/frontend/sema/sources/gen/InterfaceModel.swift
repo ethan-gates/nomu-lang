@@ -29,6 +29,9 @@ enum InterfaceModel {
         for p in i.properties { _ = s.resolve(p.type, selfAs: selfType) }
         checkOperatorRequirements(&s, i, selfType: selfType)
 
+        let savedContext = s.defaultContext
+        s.defaultContext = (i.name, selfType)
+        defer { s.defaultContext = savedContext }
         for m in i.methods {
             guard let body = m.defaultBody else { continue }
             let params = m.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type, selfAs: selfType), span: $0.span) }
@@ -101,7 +104,9 @@ enum InterfaceModel {
         // Own-module and imported interfaces both need a witness-table surface here: a consumer that
         // conforms its own type to an imported interface and dispatches through it (task 100.4.3.3.3)
         // needs the imported interface's slot layout in codegen's `interfaceDefs`.
-        for decl in s.program.decls + s.externalDecls {
+        // A constrained existential's interface (`any I<A = T>`, task 118.4.4) joins them, made where its type resolved.
+        let made = s.interfaceStore.constrained.compactMap { s.interfaces[$0.name] }.map { TopDecl.interfaceDecl($0) }
+        for decl in s.program.decls + s.externalDecls + made {
             guard case .interfaceDecl(let i) = decl else { continue }
             // In the `any I` witness ABI each `-> Self` requirement's slot is **erased to `any I`**
             // (`selfAs: .existential`), so the slot has a uniform concrete representation (`AnyBox`); the
@@ -152,9 +157,9 @@ enum InterfaceModel {
     static func lowerExportedDefaults(_ s: inout Sema, _ i: InterfaceDecl) -> [NOIRDecl] {
         guard i.visibility >= .package else { return [] }
         let selfType = Type.typeParam("Self")
-        let savedScope = s.genericScope, savedBounds = s.genericBounds
-        s.genericScope = ["Self"]; s.genericBounds["Self"] = [i.name]
-        defer { s.genericScope = savedScope; s.genericBounds = savedBounds }
+        let savedScope = s.genericScope, savedBounds = s.genericBounds, savedContext = s.defaultContext
+        s.genericScope = ["Self"]; s.genericBounds["Self"] = [i.name]; s.defaultContext = (i.name, selfType)
+        defer { s.genericScope = savedScope; s.genericBounds = savedBounds; s.defaultContext = savedContext }
         var out: [NOIRDecl] = []
         for m in i.methods {
             guard let body = m.defaultBody else { continue }
@@ -179,7 +184,8 @@ enum InterfaceModel {
     static func registerImportedDefaults(_ s: inout Sema) {
         // An imported interface's defaults, compiled once in its producer (`lowerExportedDefaults`).
         for decl in s.externalDecls {
-            guard case .interfaceDecl(let i) = decl else { continue }
+            guard case .interfaceDecl(let declared) = decl else { continue }
+            let i = s.interfaces[declared.name] ?? declared   // as registered (task 118)
             let saved = s.genericScope; s.genericScope = ["Self"]; defer { s.genericScope = saved }
             let selfType = Type.typeParam("Self")
             guard let origin = i.origin else { continue }
@@ -202,9 +208,12 @@ enum InterfaceModel {
             }
             guard !generics.isEmpty, let defaults = s.inheritedDefaults[name] else { continue }
             let saved = s.genericScope; s.genericScope = Set(generics.map(\.name)); defer { s.genericScope = saved }
-            let selfType = Type.generic(base: name, args: generics.map { .typeParam($0.name) })
+            // `Array`'s are free functions taking the array first, as its declared methods are (`NOIRGen.lowerArrayDecl`).
+            let isArray = name == s.arrayDecl
+            let selfType = isArray ? Type.array(.typeParam(generics[0].name))
+                                   : Type.generic(base: name, args: generics.map { .typeParam($0.name) })
             for req in defaults {
-                let sym = "m:\(name):\(req.name)"
+                let sym = isArray ? NOIRGen.arrayMethodSymbol(name, req.name) : "m:\(name):\(req.name)"
                 s.externalGenericSigs[sym] = ExternalGenericSig(
                     generics: generics.map(\.name), bounds: generics.map { $0.bounds.map(\.name) },
                     params: [selfType] + req.params.map { s.resolve($0.type, selfAs: selfType) },
@@ -245,9 +254,11 @@ enum InterfaceModel {
             s.declare("self", selfType)
             for f in fields { s.declare(f.name, f.type) }
             for p in params { s.declare(p.name, p.type) }
-            let saved = s.currentReturnType; s.currentReturnType = ret
+            let saved = s.currentReturnType, savedContext = s.defaultContext
+            s.currentReturnType = ret
+            s.defaultContext = defaultOwner(s, typeName, req.name).map { ($0, selfType) }
             let irBody = NOIRGen.lowerBlock(&s, body)
-            s.currentReturnType = saved
+            s.currentReturnType = saved; s.defaultContext = savedContext
             s.popScope()
             out.append(NOIRFunc(name: req.name, params: params, returnType: ret, body: irBody, isMutating: false, span: req.span))
         }
@@ -256,12 +267,23 @@ enum InterfaceModel {
 
     // A free function on `T` for each static default it inherits, named as recorded (`Vec.$ne`): the default's body
     // with `Self` as `T`, or for an imported interface's, a call of the copy compiled once in the interface's module.
-    // A generic type's carries its parameters, as its declared static methods do.
+    // A generic type's carries its parameters, as its declared static methods do, and a conditional conformance's
+    // default its condition: in force in the body, and bounds on the parameters (task 118.4.3).
     static func lowerInheritedStaticDefaults(_ s: inout Sema, _ typeName: String, selfType: Type,
-                                             generics: [NOIRGenericParam] = []) {
+                                             generics typeGenerics: [NOIRGenericParam] = []) {
         if ExternalName.isEncoded(typeName) { return }
         for (req, symbol) in s.inheritedStaticDefaults[typeName] ?? [] {
             guard let body = req.defaultBody else { continue }
+            let savedWhere = s.whereEnv
+            defer { s.whereEnv = savedWhere }
+            var generics = typeGenerics
+            if let owner = staticDefaultOwner(s, typeName, req.name), let condition = s.conditionalConformances[typeName]?[owner] {
+                s.whereEnv = s.whereEnv.merged(condition)
+                if let extra = NOIRGen.condition(condition, on: Set(generics.map(\.name))) {
+                    generics = generics.map { NOIRGenericParam(name: $0.name, bounds: $0.bounds + (extra[$0.name] ?? []),
+                                                               isShared: $0.isShared, projection: $0.projection) }
+                }
+            }
             let params = req.params.map { NOIRParam(label: $0.label, name: $0.name, type: s.resolve($0.type, selfAs: selfType), span: $0.span) }
             let ret = s.resolve(req.returnType, selfAs: selfType)
             let irBody: [NOIRStmt]
@@ -272,7 +294,10 @@ enum InterfaceModel {
                 let call = NOIRExpr(type: ret, span: req.span, kind: .call(callee: callee, args: args, typeArgs: [selfType]))
                 irBody = [NOIRStmt(kind: ret == .void ? .exprStmt(call) : .ret(call), span: req.span)]
             } else {
+                let savedContext = s.defaultContext
+                s.defaultContext = staticDefaultOwner(s, typeName, req.name).map { ($0, selfType) }
                 irBody = NOIRGen.withMethodScope(&s, selfType: nil, fields: [], params: params, returnType: ret, body)
+                s.defaultContext = savedContext
             }
             s.pendingStaticFuncs.append(.funcDecl(NOIRFunc(name: symbol, generics: generics, params: params, returnType: ret,
                                                          body: irBody, isMutating: false,
@@ -291,8 +316,9 @@ enum InterfaceModel {
             // A generic type's conformances are checked on its template, with its type parameters in scope.
             switch decl {
             case .structDecl(let d) where !d.generics.isEmpty:
+                // `Array`'s declaration conforms for `[T]`, its `Self`.
                 checkConformance(&s, d.name, .struct_, d.conformances, methods: d.methods, fields: d.fields, properties: d.properties,
-                                 generics: d.generics)
+                                 generics: d.generics, selfAs: d.name == s.arrayDecl ? .array(.typeParam(d.generics[0].name)) : nil)
                 continue
             case .enumDecl(let d) where !d.generics.isEmpty:
                 checkConformance(&s, d.name, .enum_, d.conformances, methods: d.methods, fields: [], properties: d.properties,
@@ -320,6 +346,25 @@ enum InterfaceModel {
                 break
             }
         }
+        // A binding's bounds are checked once every conformance is recorded: a binding may name a type declared, or
+        // listed in a `.nmi`, after the conformer. An imported type's were checked in its module.
+        for decl in s.program.decls {
+            let (name, generics, conformances, bindings): (String, [GenericParam], [Conformance], [TypeBinding])
+            switch decl {
+            case .structDecl(let d): (name, generics, conformances, bindings) = (d.name, d.generics, d.conformances, d.typeBindings)
+            case .enumDecl(let d):   (name, generics, conformances, bindings) = (d.name, d.generics, d.conformances, d.typeBindings)
+            case .classDecl(let d):  (name, generics, conformances, bindings) = (d.name, d.generics, d.conformances, d.typeBindings)
+            default: continue
+            }
+            let saved = (s.genericScope, s.genericBounds)
+            s.genericScope.formUnion(generics.map(\.name))
+            for g in generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
+            for conf in conformances where s.interfaces[conf.name] != nil {
+                checkBindings(&s, typeName: name, interface: conf)
+            }
+            (s.genericScope, s.genericBounds) = saved
+            checkUnusedBindings(&s, typeName: name, conformances: conformances, bindings: bindings)
+        }
     }
 
     // A generic type (`generics` non-empty) records only the conformance fact, which every application of it shares
@@ -329,9 +374,10 @@ enum InterfaceModel {
                                  generics: [GenericParam] = [], selfAs: Type? = nil) {
         let selfType: Type = selfAs ?? (generics.isEmpty ? .named(typeName, kind)
                                                          : .generic(base: typeName, args: generics.map { .typeParam($0.name) }))
-        let savedScope = s.genericScope
+        let savedScope = s.genericScope, savedBounds = s.genericBounds
         s.genericScope.formUnion(generics.map(\.name))
-        defer { s.genericScope = savedScope }
+        for g in generics { s.genericBounds[g.name] = g.bounds.map(\.name) }
+        defer { s.genericScope = savedScope; s.genericBounds = savedBounds }
         let imported = ExternalName.isEncoded(typeName)
         for conf in conformances {
             guard s.interfaces[conf.name] != nil else {
@@ -357,11 +403,23 @@ enum InterfaceModel {
                 if !generics.isEmpty { continue }
                 // A witness is emitted only for an any-able (covariant-only-`Self`) interface;
                 // a non-covariant-`Self` interface stays witness-less (M5 5.6).
-                guard !s.hasNonCovariantSelf(iface) else { continue }
+                // Nor for one with associated types, constraint-only in the first cut (task 118).
+                guard !s.hasNonCovariantSelf(iface), !s.hasAssociatedTypes(iface) else { continue }
                 s.conformsTo[typeName, default: []].insert(iface)
                 if s.conformancePairs.insert("\(typeName):\(iface)").inserted {
                     s.conformanceList.append(NOIRConformance(typeName: typeName, typeKind: kind, interfaceName: iface))
                 }
+            }
+            // A conditional conformance (task 118.4.3) holds where its condition does: recorded for the interface and
+            // the ones it refines, and in force while its witnesses are checked.
+            let savedWhere = s.whereEnv
+            defer { s.whereEnv = savedWhere }
+            if !conf.whereClauses.isEmpty {
+                let condition = s.resolveWhere(conf.whereClauses, reporting: !imported)
+                for iface in [conf.name] + s.transitiveBases(conf.name) {
+                    s.conditionalConformances[typeName, default: [:]][iface] = condition
+                }
+                s.whereEnv = condition
             }
             // Check the full (aggregated) requirement set, so inherited requirements count.
             for req in s.aggregatedMethods(conf.name) {
@@ -371,6 +429,63 @@ enum InterfaceModel {
             for req in s.aggregatedProperties(conf.name) {
                 checkPropertyRequirement(s, req, typeName: typeName, selfType: selfType, interface: conf, fields: fields, properties: properties)
             }
+        }
+    }
+
+    // A conformer binds each associated type its interface declares or inherits (`type Element = Int`), to a type
+    // meeting the associated type's bounds (task 118). A binding no interface of the type declares is reported once
+    // all its conformances are checked (`checkUnusedBindings`).
+    static func checkBindings(_ s: inout Sema, typeName: String, interface conf: Conformance) {
+        let bound = s.resolvedBindings[typeName] ?? [:]
+        let shown = ExternalName.decode(typeName)?.name ?? typeName
+        for a in AssociatedTypes.declared(s, conf.name) {
+            guard let t = bound[a.name] else {
+                s.diags.error("type '\(shown)' does not conform to '\(conf.name)': missing 'type \(a.name) = …'", at: conf.span)
+                continue
+            }
+            for b in a.bounds where t != .error && !GenericInference.typeConforms(&s, t, to: b.name) {
+                s.diags.error("type '\(shown)' does not conform to '\(conf.name)': its 'type \(a.name) = \(OperatorCalls.shown(t))' does not conform to '\(b.name)'",
+                              at: conf.span)
+            }
+        }
+        // The interface's constraints on its associated types, at this conformer's bindings (task 118.4.2).
+        guard let selfType = conformerType(s, typeName) else { return }
+        for iface in [conf.name] + s.transitiveBases(conf.name) {
+            guard let env = s.interfaceConstraints[iface] else { continue }
+            for c in env.sameTypes {
+                let l = AssociatedTypes.concretized(s, c.lhs.replacingSelf(with: selfType))
+                let r = AssociatedTypes.concretized(s, c.rhs.replacingSelf(with: selfType))
+                if l != r, !l.mentionsError, !r.mentionsError {
+                    s.diags.error("type '\(shown)' does not conform to '\(conf.name)': '\(OperatorCalls.shown(l))' is not '\(OperatorCalls.shown(r))', as '\(c.written)' requires",
+                                  at: conf.span)
+                }
+            }
+            for bound in env.bounds {
+                let t = AssociatedTypes.concretized(s, bound.type.replacingSelf(with: selfType))
+                for i in bound.interfaces where !t.mentionsError && !GenericInference.typeConforms(&s, t, to: i) {
+                    s.diags.error("type '\(shown)' does not conform to '\(conf.name)': '\(OperatorCalls.shown(t))' does not conform to '\(i)', as '\(bound.written)' requires",
+                                  at: conf.span)
+                }
+            }
+        }
+    }
+
+    // The type a declaration named `typeName` conforms as: its own, a generic one applied to its parameters, a scalar,
+    // or `[T]`.
+    static func conformerType(_ s: borrowing Sema, _ typeName: String) -> Type? {
+        if let scalar = s.scalarDecls[typeName] { return scalar }
+        let generics = s.structs[typeName]?.generics ?? s.enums[typeName]?.generics ?? s.classes[typeName]?.generics ?? []
+        if typeName == s.arrayDecl, generics.count == 1 { return .array(.typeParam(generics[0].name)) }
+        guard let kind = s.kindOf(typeName) else { return nil }
+        return generics.isEmpty ? .named(typeName, kind) : .generic(base: typeName, args: generics.map { .typeParam($0.name) })
+    }
+
+    // A binding names an associated type of one of the type's interfaces.
+    static func checkUnusedBindings(_ s: inout Sema, typeName: String, conformances: [Conformance], bindings: [TypeBinding]) {
+        let declared = Set(conformances.flatMap { AssociatedTypes.declared(s, $0.name).map(\.name) })
+        for b in bindings where !declared.contains(b.name) {
+            s.diags.error("'type \(b.name)' binds no associated type of an interface '\(ExternalName.decode(typeName)?.name ?? typeName)' conforms to",
+                          at: b.span)
         }
     }
 
@@ -392,7 +507,7 @@ enum InterfaceModel {
             }
             for iface in [conf.name] + s.transitiveBases(conf.name) {
                 s.allConformsTo[d.name, default: []].insert(iface)
-                guard !s.hasNonCovariantSelf(iface) else { continue }
+                guard !s.hasNonCovariantSelf(iface), !s.hasAssociatedTypes(iface) else { continue }
                 s.conformsTo[d.name, default: []].insert(iface)
                 if s.conformancePairs.insert("\(d.name):\(iface)").inserted {
                     s.conformanceList.append(NOIRConformance(typeName: d.name, typeKind: .actor_, interfaceName: iface))
@@ -497,6 +612,9 @@ enum InterfaceModel {
     // implementation is concrete, so its own signature never mentions `Self`.
     static func methodMatches(_ s: borrowing Sema, _ req: InterfaceMethod, _ impl: FuncDecl, selfAs: Type) -> Bool {
         guard req.params.count == impl.params.count else { return false }
+        // A requirement naming an associated type the conformer does not bind was reported with the binding.
+        let reqTypes = req.params.map { s.resolve($0.type, selfAs: selfAs) } + [s.resolve(req.returnType, selfAs: selfAs)]
+        if reqTypes.contains(where: \.mentionsError) { return true }
         for (rp, ip) in zip(req.params, impl.params) where s.resolve(rp.type, selfAs: selfAs) != s.resolve(ip.type) { return false }
         return s.resolve(req.returnType, selfAs: selfAs) == s.resolve(impl.returnType)
     }

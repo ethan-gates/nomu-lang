@@ -15,7 +15,7 @@ enum EgressConcurrency {
         guard case .named(let name, _) = obj.type, let at = g.e.actorType(name) else {
             g.e.fail("7.2.3: mailboxInit on a non-actor", span); return
         }
-        let mailbox = g.e.rtAllocManaged(LLVMConstInt(g.e.i64, 40, 0))
+        let mailbox = g.e.rtAllocManaged(LLVMConstInt(g.e.i64, UInt64(g.e.mailboxBytes), 0))
         g.e.writeTypeIdHeaderRaw(mailbox, g.e.mailboxTypeIdValue())
         g.e.storeField(g.val(obj), g.e.structGEP(at, g.val(obj), g.e.actorMailboxIndex(name)), mailbox)
         g.e.registerActorDrain()

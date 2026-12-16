@@ -231,7 +231,8 @@ private final class MutationAnalyzer {
         func ann(_ typeName: String, _ ms: [NOIRFunc]) -> [NOIRFunc] {
             ms.map { m in
                 NOIRFunc(name: m.name, generics: m.generics, params: m.params, returnType: m.returnType, body: m.body,
-                       isMutating: mutating.contains(methodKey(typeName, m.name)), visibility: m.visibility, span: m.span)
+                       isMutating: mutating.contains(methodKey(typeName, m.name)), visibility: m.visibility, span: m.span,
+                       condition: m.condition)
             }
         }
         let decls: [NOIRDecl] = module.decls.map { decl in
@@ -250,6 +251,8 @@ private final class MutationAnalyzer {
                         conformances: module.conformances, composites: module.composites,
                         opaqueUnderlyings: module.opaqueUnderlyings,
                         externalMutatingMethods: module.externalMutatingMethods,
-                        staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers)
+                        staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers,
+                        associatedBindings: module.associatedBindings,
+                        associatedTypeBounds: module.associatedTypeBounds)
     }
 }

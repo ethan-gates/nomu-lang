@@ -48,7 +48,7 @@ enum OperatorCalls {
         let spelling = prefixSpelling(op)
         let candidates = self.candidates(&s, spelling, arity: 1, types: [x.type])
         if let c = candidates.first(where: { $0.params == [x.type] }) {
-            return call(c, [x], at: span)
+            return call(&s, c, [x], at: span)
         }
         if candidates.isEmpty {
             s.diags.error("'\(shown(x.type))' has no prefix operator function '\(spelling)'", at: span)
@@ -58,11 +58,13 @@ enum OperatorCalls {
         return NOIRExpr(type: .error, span: span, kind: .intLit(0))
     }
 
-    // A struct, enum or class (an applied generic one too), whose operators are its functions; or a type parameter, or
-    // `Self` in an interface's default, whose operators are its bounds' operator requirements.
+    // A struct, enum or class (an applied generic one too), or an array, whose operators are its declaration's
+    // functions; or a type parameter, or `Self` in an interface's default, whose operators are its bounds' operator
+    // requirements.
     static func isUserOperand(_ t: Type) -> Bool {
         switch t {
-        case .named(_, .struct_), .named(_, .enum_), .named(_, .class_), .named(_, .interface_), .generic, .typeParam:
+        case .named(_, .struct_), .named(_, .enum_), .named(_, .class_), .named(_, .interface_), .generic, .typeParam, .array,
+             .projection:   // an associated type's operators are its bounds' requirements (task 118)
             return true
         default: return false
         }
@@ -77,6 +79,8 @@ enum OperatorCalls {
         let ret: Type
         let symbol: String
         let typeArgs: [Type]
+        // Its `where` clause at these arguments, a conditional conformance's (task 118.4.3), discharged when it is chosen.
+        var whereClauses = Sema.WhereEnv()
         // An operator requirement of a type parameter's bound: the call dispatches on that type, by the slot's name.
         var requirement: (onType: Type, method: String)? = nil
     }
@@ -90,7 +94,12 @@ enum OperatorCalls {
             switch t {
             case .typeParam(let p):
                 guard seen.insert(p).inserted else { continue }
-                out += requirements(&s, op, arity: arity, onType: t, interfaces: s.genericBounds[p] ?? [])
+                out += requirements(&s, op, arity: arity, onType: t, interfaces: s.paramBounds(p))
+                continue
+            case .projection:
+                // An associated type's bounds, and a `where` clause's on it (task 118).
+                guard seen.insert(t.description).inserted else { continue }
+                out += requirements(&s, op, arity: arity, onType: t, interfaces: AssociatedTypes.bounds(s, of: t))
                 continue
             case .named(let i, .interface_):
                 guard seen.insert(i).inserted else { continue }
@@ -98,13 +107,17 @@ enum OperatorCalls {
                 continue
             case .named(let n, .struct_), .named(let n, .enum_), .named(let n, .class_): (owner, args) = (n, [])
             case .generic(let n, let a): (owner, args) = (n, a)
+            case .array(let e):
+                guard let decl = s.arrayDecl else { continue }
+                (owner, args) = (decl, [e])
             default: continue
             }
             guard seen.insert(owner).inserted else { continue }
             let subst = args.isEmpty ? [:] : GenericInference.genericSubst(&s, owner, args)
             for f in s.operatorFuncs[owner] ?? [] where f.op == op && f.params.count == arity {
                 out.append(Candidate(params: f.params.map { s.substitute($0, subst) }, ret: s.substitute(f.ret, subst),
-                                     symbol: f.symbol, typeArgs: args))
+                                     symbol: f.symbol, typeArgs: args,
+                                     whereClauses: GenericInference.substituted(&s, f.whereClauses, subst)))
             }
         }
         return out
@@ -151,7 +164,7 @@ enum OperatorCalls {
                 }
             }
         }
-        if matches.count == 1 { return call(matches[0], operands, at: span) }
+        if matches.count == 1 { return call(&s, matches[0], operands, at: span) }
         let pair = "'\(shown(lhs.type))' and '\(shown(rhs.type))'"
         if matches.count > 1 {
             let owners = matches.map { "'\(ownerName($0.symbol))'" }.joined(separator: " and ")
@@ -170,7 +183,8 @@ enum OperatorCalls {
         return NOIRExpr(type: .error, span: span, kind: .intLit(0))
     }
 
-    private static func call(_ c: Candidate, _ operands: [NOIRExpr], at span: Span) -> NOIRExpr {
+    private static func call(_ s: inout Sema, _ c: Candidate, _ operands: [NOIRExpr], at span: Span) -> NOIRExpr {
+        GenericInference.dischargeWhere(&s, c.whereClauses, [:], owner: ownerName(c.symbol) + "." + opSpelling(c.symbol), at: span)
         if let r = c.requirement {
             return NOIRExpr(type: c.ret, span: span, kind: .staticCall(onType: r.onType, method: r.method, args: operands))
         }
@@ -252,6 +266,13 @@ enum OperatorCalls {
         case .generic(let b, let args): return (ExternalName.decode(b)?.name ?? b) + "<" + args.map(shown).joined(separator: ", ") + ">"
         default: return t.description
         }
+    }
+
+    // The operator an operator function's symbol names (`==` of `Box.$eq`).
+    private static func opSpelling(_ symbol: String) -> String {
+        guard let dollar = symbol.lastIndex(of: "$") else { return symbol }
+        let word = String(symbol[symbol.index(after: dollar)...].prefix { $0 != "$" })
+        return OperatorFunction.spelling(ofWord: "$" + word) ?? word
     }
 
     // The type an operator function's symbol belongs to (`Vec` of `Vec.$add`), as a program writes it.

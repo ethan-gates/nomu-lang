@@ -415,4 +415,55 @@ final class ParserTests: XCTestCase {
         guard case .interfaceDecl(let merged) = mergeExtensions(p, into: DiagnosticSink()).decls[0] else { XCTFail(); return }
         XCTAssertEqual(merged.methods.map(\.name), ["$lt", "$neg", "size"])
     }
+
+    // Associated types (task 118): declared in an interface, bounded or not; bound in a conformer's body and in a
+    // conformance extension; projected through a dotted path; constrained by a `where` clause.
+    func testAssociatedTypes() {
+        let p = parse("""
+        interface Sequence {
+            type Iter: Iterator & Sized
+            type Plain
+            fun iterator() -> Iter
+        }
+        struct Countdown: Iterator {
+            type Element = Int
+            var n: Int
+            fun next() -> Option<Int> { return .none }
+        }
+        extension Box: Holder {
+            type Item = Array<Int>
+        }
+        fun sum<S: Sequence>(s: S) -> Int where S.Iter: Counted, S.Iter.Element == Int { return 0 }
+        """)
+        guard case .interfaceDecl(let i) = p.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(i.associatedTypes.map(\.name), ["Iter", "Plain"])
+        XCTAssertEqual(i.associatedTypes[0].bounds.map(\.name), ["Iterator", "Sized"])
+        XCTAssertEqual(i.associatedTypes[1].bounds.count, 0)
+        XCTAssertEqual(i.methods.map(\.name), ["iterator"])
+        guard case .structDecl(let c) = p.decls[1] else { XCTFail(); return }
+        XCTAssertEqual(c.typeBindings.map(\.name), ["Element"])
+        XCTAssertEqual(c.typeBindings[0].type.name, "Int")
+        XCTAssertEqual(c.fields.count, 1)
+        guard case .extensionDecl(let x) = p.decls[2] else { XCTFail(); return }
+        XCTAssertEqual(x.typeBindings.map(\.name), ["Item"])
+        XCTAssertEqual(x.typeBindings[0].type.genericArgs?.count, 1)
+        guard case .funcDecl(let f) = p.decls[3] else { XCTFail(); return }
+        XCTAssertEqual(f.whereClauses.count, 2)
+        guard case .conformance(let t, let bounds, _) = f.whereClauses[0] else { XCTFail(); return }
+        XCTAssertEqual(t.written, "S.Iter")
+        XCTAssertEqual(bounds.map(\.name), ["Counted"])
+        guard case .sameType(let lhs, let rhs, _) = f.whereClauses[1] else { XCTFail(); return }
+        XCTAssertEqual(lhs.qualifier, "S")
+        XCTAssertEqual(lhs.name, "Iter")
+        XCTAssertEqual(lhs.members, ["Element"])
+        XCTAssertEqual(rhs.written, "Int")
+        XCTAssertTrue(dumpAST(p).contains("FuncDecl 'sum'(s: S) -> Int where S.Iter: Counted, S.Iter.Element == Int"))
+    }
+
+    // `type` and `where` are keywords: neither names a value.
+    func testTypeAndWhereAreKeywords() {
+        var lexer = Lexer("type where types")
+        let kinds = lexer.tokenize().map(\.kind)
+        XCTAssertEqual(kinds, [.kwType, .kwWhere, .ident("types"), .eof])
+    }
 }

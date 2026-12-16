@@ -99,16 +99,20 @@ extension LLVMGen {
     }
 
     // The one shared drain loop `void @nomu_actor_drain(ptr addrspace(1) mb)` the mailbox fibers call
-    // (`rtSchedMailboxFiberMain`): pop a message, run its thunk, repeat until the mailbox is
-    // empty. `mb` is a tracked GC root across the thunk call — the reason this loop is codegen: a moving GC
-    // may relocate it at a handler safepoint. Each `msg` is a raw pool slot, which never moves. Every module that uses
-    // actors emits the same body, weak-ODR so the copies fold to one at link.
+    // (`rtSchedMailboxFiberMain`): take a batch of messages, run each message's thunk in send order, repeat until
+    // the mailbox is empty. A batch's last message has `rtMailboxEnd` (1) for its next; a null next is a link its
+    // sender has yet to write (`nomuSchedMailboxLink` waits for it). `mb` is a tracked GC root across the thunk
+    // call — the reason this loop is codegen: a moving GC may relocate it at a handler safepoint. Each `msg` is a raw pool slot, which never moves, so the
+    // batch's next message, read before the thunk frees its message, stays a raw value across the call. Every
+    // module that uses actors emits the same body, weak-ODR so the copies fold to one at link.
     func actorDrain() -> (LLVMValueRef, LLVMTypeRef) {
         if let f = actorDrainFn { return f }
-        // The scheduler's mailbox pop (`nomuSchedMailboxPop(sched, mailbox)`), called with the managed mailbox,
-        // so it stays a tracked GC value across the call, and returning the raw message.
-        let popFn = runtimePreludeFn("nomuSchedMailboxPop", ret: i8ptr, params: [i8ptr, i8ptr])
-        let pop = (popFn.fn, fnType(i8ptr, [i8ptr, p1]))
+        // The scheduler's mailbox take (`nomuSchedMailboxTake(sched, mailbox)`), called with the managed mailbox,
+        // so it stays a tracked GC value across the call, and returning the raw messages queued, oldest first,
+        // linked through their next words.
+        let takeFn = runtimePreludeFn("nomuSchedMailboxTake", ret: i8ptr, params: [i8ptr, i8ptr])
+        let take = (takeFn.fn, fnType(i8ptr, [i8ptr, p1]))
+        let linkFn = runtimePreludeFn("nomuSchedMailboxLink", ret: i8ptr, params: [i8ptr])
         let thunkTy = fnType(voidTy, [i8ptr])
         let pre = msgPrefixType()
         let (fn, fnTy) = emitFunction("nomu_actor_drain", ret: voidTy, params: [p1])
@@ -119,21 +123,45 @@ extension LLVMGen {
         runtimeEntries.insert("nomu_actor_drain")
         withStubBody(fn) {
             let mb = LLVMGetParam(fn, 0)!
-            let loopBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.loop")!
-            let bodyBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.body")!
+            let takeBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.take")!
+            let runBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.run")!
+            let linkBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.link")!
+            let callBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.call")!
             let exitBB = LLVMAppendBasicBlockInContext(ctx, fn, "drain.exit")!
-            LLVMBuildBr(b, loopBB)
-            LLVMPositionBuilderAtEnd(b, loopBB)
-            let msg = buildCall(pop.0, pop.1, [loadRuntimeGlobal("rtSched", i8ptr), mb])!
-            let isNull = LLVMBuildICmp(b, LLVMIntEQ, msg, LLVMConstNull(i8ptr), "empty?")
-            LLVMBuildCondBr(b, isNull, exitBB, bodyBB)
-            LLVMPositionBuilderAtEnd(b, bodyBB)
+            LLVMBuildBr(b, takeBB)
+            LLVMPositionBuilderAtEnd(b, takeBB)
+            let batch = buildCall(take.0, take.1, [loadRuntimeGlobal("rtSched", i8ptr), mb])!
+            let none = LLVMBuildICmp(b, LLVMIntEQ, batch, LLVMConstNull(i8ptr), "none?")
+            LLVMBuildCondBr(b, none, exitBB, runBB)
+            LLVMPositionBuilderAtEnd(b, runBB)
+            let msg = LLVMBuildPhi(b, i8ptr, "msg")!
+            // The next word is a raw link (the prefix types it managed for the collector's map, which skips it):
+            // loaded raw, so it is no GC value across the thunk's call.
+            // A sender may write it as the drain reads it (a link it has yet to write), so the load is atomic.
+            let loaded = LLVMBuildLoad2(b, i8ptr, structGEP(pre, msg, 1), "next")!
+            LLVMSetOrdering(loaded, LLVMAtomicOrderingMonotonic)
+            LLVMSetAlignment(loaded, 8)
+            let unlinked = LLVMBuildICmp(b, LLVMIntEQ, loaded, LLVMConstNull(i8ptr), "unlinked?")
+            LLVMBuildCondBr(b, unlinked, linkBB, callBB)
+            LLVMPositionBuilderAtEnd(b, linkBB)
+            let linked = buildCall(linkFn.fn, linkFn.ty, [msg])!
+            LLVMBuildBr(b, callBB)
+            LLVMPositionBuilderAtEnd(b, callBB)
+            let next = LLVMBuildPhi(b, i8ptr, "next")!
+            var nvals: [LLVMValueRef?] = [loaded, linked]
+            var nblocks: [LLVMBasicBlockRef?] = [runBB, linkBB]
+            LLVMAddIncoming(next, &nvals, &nblocks, 2)
             let thunk = LLVMBuildLoad2(b, i8ptr, structGEP(pre, msg, 2), "thunk")!
             var callArgs: [LLVMValueRef?] = [msg]
             _ = callArgs.withUnsafeMutableBufferPointer {
                 LLVMBuildCall2(b, thunkTy, thunk, $0.baseAddress, 1, "")
             }
-            LLVMBuildBr(b, loopBB)
+            let end = LLVMBuildIntToPtr(b, LLVMConstInt(i64, 1, 0), i8ptr, "batch.end")!
+            let last = LLVMBuildICmp(b, LLVMIntEQ, next, end, "last?")
+            LLVMBuildCondBr(b, last, takeBB, runBB)
+            var vals: [LLVMValueRef?] = [batch, next]
+            var blocks: [LLVMBasicBlockRef?] = [takeBB, callBB]
+            LLVMAddIncoming(msg, &vals, &blocks, 2)
             LLVMPositionBuilderAtEnd(b, exitBB)
             LLVMBuildRetVoid(b)
         }

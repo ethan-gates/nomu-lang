@@ -55,6 +55,7 @@ CONFIGS = {
     "no-defer-wake": {"NOMU_DEFER_WAKE": "0"},
     "no-direct": {"NOMU_DIRECT_SWITCH": "0"},
     "neither": {"NOMU_DEFER_WAKE": "0", "NOMU_DIRECT_SWITCH": "0"},
+    "no-patience": {"NOMU_STEAL_SHORT_NS": "0"},
 }
 DEFAULT_CONFIGS = ["default", "no-slot"]
 

@@ -94,6 +94,11 @@ final class FunctionLowerer {
         // witness-passing ABI (`self` in the §4 value-param slot). The erased body is the compiled-once
         // cross-module copy; own-module calls still use the monomorphized specialization.
         if !ownerGenerics.isEmpty, kind == .struct_ || kind == .enum_ || kind == .class_ {
+            // A conditional conformance's method needs its condition's witness tables too (task 118.4.3).
+            let ownerGenerics = ownerGenerics.map { g in
+                NOIRGenericParam(name: g.name, bounds: g.bounds + (f.condition?[g.name] ?? []), isShared: g.isShared,
+                                 projection: g.projection)
+            }
             currentGenerics = ownerGenerics + f.generics
             erasedOwner = ModuleContext.methodSymbol(typeName, f.name)
             let selfType = Type.generic(base: typeName, args: ownerGenerics.map { .typeParam($0.name) })
@@ -1104,6 +1109,8 @@ final class FunctionLowerer {
             lowerArrayMutation(name, args, span: span)
             return nil
         }
+        // An unchecked index read as a value elsewhere than `lowerIndex` (a place's operand) is the index itself.
+        if case .varRef(NOIRExpr.uncheckedIndex) = callee.kind, args.count == 1 { return lowerExpr(args[0].value) }
         let kind: SSACallKind
         if case .varRef(let name) = callee.kind, !isLocalName(name) {
             kind = .direct(name)                                   // a global function / builtin
@@ -1258,6 +1265,11 @@ final class FunctionLowerer {
     // `a[i]` → an explicit bounds check against the array's length, then an element load. The check is
     // the `boundscheck` op (BCE's target); `elementAddr`/`load` carry the element type as the pointee.
     private func lowerIndex(base: NOIRExpr, idx: NOIRExpr, elem: Type, span: Span) -> SSAValue? {
+        // An index the standard library has tested against the count already reads with no check.
+        if case .call(let callee, let args, _) = idx.kind, case .varRef(NOIRExpr.uncheckedIndex) = callee.kind, args.count == 1 {
+            guard let handle = lowerExpr(base), let idxV = lowerExpr(args[0].value) else { return nil }
+            return emit(.load(emit(.elementAddr(base: handle, index: idxV), elem, span)), elem, span)
+        }
         guard let handle = lowerExpr(base), let idxV = lowerExpr(idx) else { return nil }
         let len = emit(.arrayLen(handle), .int, span)
         emitVoid(.boundscheck(index: idxV, length: len), span)

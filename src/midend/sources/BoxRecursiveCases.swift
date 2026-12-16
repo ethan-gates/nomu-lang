@@ -197,12 +197,14 @@ struct CaseBoxer {
         return NOIRModule(decls: decls, interfaces: module.interfaces, conformances: module.conformances,
                           composites: module.composites, opaqueUnderlyings: module.opaqueUnderlyings,
                           externalMutatingMethods: module.externalMutatingMethods, monoTypeArgs: module.monoTypeArgs,
-                          staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers)
+                          staticWitnesses: module.staticWitnesses, scalarConformers: module.scalarConformers,
+                        associatedBindings: module.associatedBindings,
+                        associatedTypeBounds: module.associatedTypeBounds)
     }
 
     private mutating func fn(_ f: NOIRFunc) -> NOIRFunc {
         NOIRFunc(name: f.name, generics: f.generics, params: f.params, returnType: f.returnType, body: block(f.body),
-                 isMutating: f.isMutating, visibility: f.visibility, span: f.span)
+                 isMutating: f.isMutating, visibility: f.visibility, span: f.span, condition: f.condition)
     }
 
     private mutating func block(_ stmts: [NOIRStmt]) -> [NOIRStmt] { stmts.map { stmt($0) } }

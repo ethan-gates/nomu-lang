@@ -115,6 +115,9 @@ final class LLVMGen {
     var staticWitnesses: [String: String] = [:]   // `NOIRModule.staticWitnesses`: a static requirement's function by `Type.req`
     // `NOIRModule.scalarConformers`, and back: a scalar's declaration names it as a conformer (`Int`, `origin@Int`).
     var scalarConformers: [String: String] = [:]
+    // Each type's associated-type bindings (`NOIRModule.associatedBindings`, task 118): a witness table's thunk reads a
+    // requirement's `Self.Element` as its conformer's binding.
+    var associatedBindings: [String: NOIRBindings] = [:]
     var scalarTypes: [String: Type] = [:]
     var witnessSlotsCache: [String: [String]] = [:]
     var witnessTypes: [String: LLVMTypeRef] = [:]

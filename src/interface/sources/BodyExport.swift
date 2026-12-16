@@ -134,7 +134,7 @@ private final class Canonicalizer {
 
     // MARK: declarations
     func generics(_ gs: [NOIRGenericParam]) -> [NOIRGenericParam] {
-        gs.map { NOIRGenericParam(name: $0.name, bounds: $0.bounds.map(interface), isShared: $0.isShared) }
+        gs.map { NOIRGenericParam(name: $0.name, bounds: $0.bounds.map(interface), isShared: $0.isShared, projection: $0.projection) }
     }
     func fields(_ fs: [NOIRField]) -> [NOIRField] {
         fs.map { NOIRField(name: $0.name, type: type($0.type), isMutable: $0.isMutable, span: $0.span,
@@ -162,7 +162,8 @@ private final class Canonicalizer {
             params: f.params.map { NOIRParam(label: $0.label, name: $0.name, type: type($0.type), span: $0.span) },
             returnType: type(f.returnType),
             body: stmts(f.body, bound),
-            isMutating: f.isMutating, visibility: f.visibility, span: f.span)
+            isMutating: f.isMutating, visibility: f.visibility, span: f.span,
+            condition: f.condition?.mapValues { $0.map(interface) })
     }
 
     // MARK: statements — threads the set of names bound so far (a later `let` shadows an own name)

@@ -1,0 +1,56 @@
+// Associated types from another module: a generic function written here over the imported interfaces, a conformer
+// declared here, and the imported generic function called at this module's types.
+import pkg/lib
+
+struct Evens: Cursor {
+    type Element = Int
+    var at: Int
+    fun next() -> Option<Int> {
+        if at > 6 {
+            return .none
+        }
+        at += 2
+        return .some(value: at - 2)
+    }
+}
+
+struct EvenSeq: Source {
+    type Iter = Evens
+    fun iterator() -> Evens {
+        return Evens(at: 0)
+    }
+}
+
+fun firstOf<S: Source>(s: S) -> Option<S.Iter.Element> {
+    var it = s.iterator()
+    return it.next()
+}
+
+fun sum<S: Source>(s: S) -> Int where S.Iter.Element == Int {
+    var it = s.iterator()
+    var total = 0
+    while true {
+        switch it.next() {
+        case .some(let v): total += v
+        case .none: return total
+        }
+    }
+    return total
+}
+
+fun main() {
+    switch firstOf(s: Once(value: "hello")) {
+    case .some(let v): print(v)
+    case .none: print("none")
+    }
+    print(" ")
+    switch firstOf(s: Upto(n: 3)) {
+    case .some(let v): print(v + 40)
+    case .none: print(-1)
+    }
+    print(" ")
+    print(sum(s: Upto(n: 5)))
+    print(" ")
+    print(sum(s: EvenSeq()))
+    print("\n")
+}

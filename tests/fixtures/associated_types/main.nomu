@@ -1,0 +1,209 @@
+// Associated types (task 118): interfaces declaring them, bounded and not; conformers binding them, a generic one
+// with its own parameter; projections through a type parameter and through another projection; a same-type
+// `where` clause; specialized for an `Int`, a `String` and a class element.
+
+interface Cursor {
+    type Element
+    fun next() -> Option<Element>
+    // A default body names the associated type bare, or through `Self`.
+    fun second() -> Option<Element> {
+        let first: Option<Element> = self.next()
+        let again: Option<Self.Element> = self.next()
+        return again
+    }
+}
+
+interface Source {
+    type Iter: Cursor
+    fun iterator() -> Iter
+}
+
+struct CountIter: Cursor {
+    type Element = Int
+    var at: Int
+    let end: Int
+    fun next() -> Option<Int> {
+        if at == end {
+            return .none
+        }
+        at += 1
+        return .some(value: at - 1)
+    }
+}
+
+struct Upto: Source {
+    type Iter = CountIter
+    let n: Int
+    fun iterator() -> CountIter {
+        return CountIter(at: 0, end: n)
+    }
+}
+
+struct OnceIter<T>: Cursor {
+    type Element = T
+    var item: Option<T>
+    fun next() -> Option<T> {
+        let out = item
+        item = .none
+        return out
+    }
+}
+
+struct Once<T>: Source {
+    type Iter = OnceIter<T>
+    let value: T
+    fun iterator() -> OnceIter<T> {
+        return OnceIter(item: .some(value: value))
+    }
+}
+
+class Node {
+    var label: String
+}
+
+// A generic type's method constrained by a `where` clause on the type's parameter.
+struct Wrap<I: Cursor> {
+    var it: I
+    fun total() -> Int where I.Element == Int {
+        var i = it
+        var t = 0
+        while true {
+            switch i.next() {
+            case .some(let v): t += v
+            case .none: return t
+            }
+        }
+        return t
+    }
+}
+
+// Generic types constrained by a `where` clause (118.4.1): a same type, and a conformance its members' operators use.
+struct Totaler<S: Source> where S.Iter.Element == Int {
+    let seq: S
+    fun total() -> Int {
+        var it = seq.iterator()
+        var t = 0
+        while true {
+            switch it.next() {
+            case .some(let v): t += v
+            case .none: return t
+            }
+        }
+        return t
+    }
+}
+
+struct Smallest<I: Cursor> where I.Element: Comparable {
+    var it: I
+    fun least() -> Option<I.Element> {
+        var i = it
+        var best = i.next()
+        while true {
+            switch i.next() {
+            case .some(let v):
+                switch best {
+                case .some(let b):
+                    if v < b {
+                        best = .some(value: v)
+                    }
+                case .none: best = .some(value: v)
+                }
+            case .none: return best
+            }
+        }
+        return best
+    }
+}
+
+// A method with its own type parameter and a `where` clause on it, and a static one (also compiled once, task 118.3).
+struct Summer {
+    let base: Int
+    static fun firstInt<I: Cursor>(it: I) -> Int where I.Element == Int {
+        var i = it
+        switch i.next() {
+        case .some(let v): return v
+        case .none: return -1
+        }
+    }
+    fun sum<I: Cursor>(it: I) -> Int where I.Element == Int {
+        var i = it
+        var t = base
+        while true {
+            switch i.next() {
+            case .some(let v): t += v
+            case .none: return t
+            }
+        }
+        return t
+    }
+}
+
+fun count<I: Cursor>(it: I) -> Int {
+    var i = it
+    var c = 0
+    while true {
+        switch i.next() {
+        case .some(let v): c += 1
+        case .none: return c
+        }
+    }
+    return c
+}
+
+fun sum<S: Source>(s: S) -> Int where S.Iter.Element == Int {
+    var it = s.iterator()
+    var total = 0
+    while true {
+        switch it.next() {
+        case .some(let v): total += v
+        case .none: return total
+        }
+    }
+    return total
+}
+
+fun firstOf<S: Source>(s: S) -> Option<S.Iter.Element> {
+    var it = s.iterator()
+    return it.next()
+}
+
+fun main() {
+    print(count(it: CountIter(at: 2, end: 9)))
+    print(" ")
+    print(sum(s: Upto(n: 5)))
+    print(" ")
+    switch firstOf(s: Once(value: "hello")) {
+    case .some(let v): print(v)
+    case .none: print("none")
+    }
+    print(" ")
+    switch firstOf(s: Once(value: Node(label: "node-label-long-enough-for-the-heap"))) {
+    case .some(let n): print(n.label.count)
+    case .none: print(-1)
+    }
+    print(" ")
+    switch firstOf(s: Upto(n: 3)) {
+    case .some(let v): print(v + 40)
+    case .none: print(-1)
+    }
+    print(" ")
+    var c = CountIter(at: 0, end: 10)
+    switch c.second() {
+    case .some(let v): print(v)
+    case .none: print(-1)
+    }
+    print(" ")
+    print(Wrap(it: CountIter(at: 0, end: 4)).total())
+    print(" ")
+    print(Summer(base: 100).sum(it: CountIter(at: 1, end: 4)))
+    print(" ")
+    print(Summer.firstInt(it: CountIter(at: 7, end: 9)))
+    print(" ")
+    print(Totaler(seq: Upto(n: 5)).total())
+    print(" ")
+    switch Smallest(it: CountIter(at: 3, end: 8)).least() {
+    case .some(let v): print(v)
+    case .none: print(-1)
+    }
+    print("\n")
+}

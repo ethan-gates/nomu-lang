@@ -761,11 +761,14 @@ final class SSAIRToLLVM {
         for i in noirModule.interfaces { e.interfaceDefs[i.name] = i }
         e.staticWitnesses = noirModule.staticWitnesses
         e.scalarConformers = noirModule.scalarConformers
+        e.associatedBindings = noirModule.associatedBindings
         for scalar in [Type.int, .uint8, .uint64, .double, .bool] {
             if let decl = noirModule.scalarConformers[scalar.specializationKey] { e.scalarTypes[decl] = scalar }
         }
         e.opaqueUnderlyings = noirModule.opaqueUnderlyings
         e.monoTypeArgs = noirModule.monoTypeArgs
+        // An array conformer (`Array<Int>`, `conformerName`) is the array its `Self` stands for.
+        for (name, args) in noirModule.monoTypeArgs where e.isArrayConformer(name) { e.scalarTypes[name] = .array(args[0]) }
         e.dictionaries = noirModule.dictionaries
         for r in noirModule.recipes?.recipes ?? [] { e.recipes[r.symbol] = r }
         for decl in noirModule.decls {
@@ -1046,6 +1049,8 @@ final class SSAIRToLLVM {
         case .array(let e): collectTypeParams(e, into: &out)
         case .ptr(let e): collectTypeParams(e, into: &out)
         case .function(let ps, let r): for p in ps { collectTypeParams(p, into: &out) }; collectTypeParams(r, into: &out)
+        // An imported signature's projection (`S.Iter.Element`, task 118) is as abstract as its base.
+        case .projection(let b, _): collectTypeParams(b, into: &out)
         default: break
         }
     }
@@ -2504,8 +2509,16 @@ final class SSAIRToLLVM {
         }
         var argVals: [LLVMValueRef] = []
         var argTys: [LLVMTypeRef] = []
-        for a in call.args {
+        for (i, a) in call.args.enumerated() {
             guard let t = ty(a.type, span), let v = buffer(a) else { return }
+            // A slot taking a buffer (its parameter mentions `Self`, as `Self.Element` does) given a concrete value,
+            // which a same-type `where` clause makes of a projection (task 118): the value goes in a buffer of its own.
+            if e.slotParamIsBuffer(interface, method, i), !heldByBuffer(a.type) {
+                let slot = e.entryAlloca(t, "witness.arg")
+                LLVMBuildStore(b, v, slot)
+                argTys.append(e.i8ptr); argVals.append(slot)
+                continue
+            }
             argTys.append(t); argVals.append(v)
         }
         guard let selfPtr = receiver.map(buffer) ?? LLVMConstPointerNull(e.i8ptr) else { return }
@@ -2519,7 +2532,11 @@ final class SSAIRToLLVM {
         if let v = e.witnessDispatchErased(pwt: pwt, iface: interface, method: method, selfPtr: selfPtr,
                                            argVals: argVals, argTys: argTys, resultType: resultType,
                                            resultBuffer: resultBuf, span: span) {
-            if let resultBuf {
+            if let resultBuf, !heldByBuffer(resultType) {
+                // A concrete result, which a same-type `where` clause makes of a projection (task 118): read it out.
+                guard let lt = ty(resultType, span) else { return }
+                define(inst, LLVMBuildLoad2(b, lt, resultBuf, "witness.result")!)
+            } else if let resultBuf {
                 registerErasedComponents(resultBuf, resultType, LLVMConstInt(e.i64, 0, 0), span)
                 define(inst, resultBuf)
             } else {
