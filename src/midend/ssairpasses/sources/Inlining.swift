@@ -24,22 +24,32 @@ public struct Inline: SSAPass {
     public init() {}
     public var name: String { "inlining" }
 
-    private let maxSingleInsts = 12    // single-block callee size cap (splice)
-    private let maxMultiInsts = 40     // multi-block callee size cap (surgery)
-    private let multiBudget = 200      // per-caller cap on cloned instructions (bounds growth + recursion)
+    private static let maxSingleInsts = 12    // single-block callee size cap (splice)
+    private static let maxMultiInsts = 40     // multi-block callee size cap (surgery)
+    private let multiBudget = 200             // per-caller cap on cloned instructions (bounds growth + recursion)
+
+    // How the pass would inline `f`: spliced (one block ending in `ret`), by CFG surgery (several blocks), or not at
+    // all (nil): too large, generic, or without a body. A library ships the bodies this accepts, so an importer can
+    // inline them (`shippedInlinable`, in the driver). Unspecialized generic code is never inlined (`generics.md`,
+    // "Inlining compiled-once code"): its witnesses and sub-dictionaries are in its own dictionary, and
+    // specialization is the lever for a hot generic path.
+    public enum Shape { case singleBlock, multiBlock }
+    public static func shape(_ f: SSAFunction) -> Shape? {
+        guard !f.blocks.isEmpty, f.generics.isEmpty else { return nil }
+        let total = f.blocks.reduce(0) { $0 + $1.insts.count }
+        if f.blocks.count == 1, case .ret = f.blocks[0].terminator.kind, total <= maxSingleInsts { return .singleBlock }
+        if f.blocks.count > 1, total <= maxMultiInsts, f.blocks[0].params.isEmpty, hasReturn(f) { return .multiBlock }
+        return nil
+    }
 
     public func run(_ module: inout SSAModule) {
         var singleBlock: [String: SSAFunction] = [:]
         var multiBlock: [String: SSAFunction] = [:]
-        // Unspecialized generic code is never inlined (`generics.md`, "Inlining compiled-once code"): its witnesses
-        // and sub-dictionaries are in its own dictionary, and specialization is the lever for a hot generic path.
-        for f in module.functions where !f.blocks.isEmpty && f.generics.isEmpty {
-            let total = f.blocks.reduce(0) { $0 + $1.insts.count }
-            if f.blocks.count == 1, case .ret = f.blocks[0].terminator.kind, total <= maxSingleInsts {
-                singleBlock[f.name] = f
-            } else if f.blocks.count > 1, total <= maxMultiInsts,
-                      f.blocks[0].params.isEmpty, hasReturn(f) {
-                multiBlock[f.name] = f
+        for f in module.functions {
+            switch Inline.shape(f) {
+            case .singleBlock?: singleBlock[f.name] = f
+            case .multiBlock?:  multiBlock[f.name] = f
+            case nil:           break
             }
         }
         if singleBlock.isEmpty && multiBlock.isEmpty { return }
@@ -50,7 +60,7 @@ public struct Inline: SSAPass {
         }
     }
 
-    private func hasReturn(_ f: SSAFunction) -> Bool {
+    private static func hasReturn(_ f: SSAFunction) -> Bool {
         f.blocks.contains { if case .ret = $0.terminator.kind { return true }; return false }
     }
 
@@ -269,5 +279,18 @@ public struct Inline: SSAPass {
             for i in b.insts { if let r = i.result { m = max(m, r.id) } }
         }
         return m + 1
+    }
+}
+
+// Cross-module inlining (task 182): the bodies an importer took from its dependencies' `.bir` serve the `Inline` pass
+// only. Right after it, this drops them, so a call left standing is an ordinary call to the producer's symbol and a
+// binary holds one copy (Swift's `@inlinable` model).
+public struct DropImportedBodies: SSAPass {
+    public let names: Set<String>
+    public init(_ names: Set<String>) { self.names = names }
+    public var name: String { "drop-imported-bodies" }
+
+    public func run(_ module: inout SSAModule) {
+        module.functions.removeAll { names.contains($0.name) }
     }
 }

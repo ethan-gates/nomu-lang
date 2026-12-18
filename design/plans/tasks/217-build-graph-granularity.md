@@ -14,12 +14,13 @@ deferred (design item 3).
 
 ## Today
 
-- **One action per module:** parse, sema, the `.bir`, mono, the lowering, module inference, the `.nmi`, the
-  optimizer passes, LLVM and the object. A consumer reads only the `.bir` (written after sema) and the `.nmi`
-  (written after module inference), yet waits for the whole job.
+- **One action per module:** parse, sema, mono, the lowering, module inference, the `.nmi` and the `.bir`, the
+  optimizer passes, LLVM and the object. A consumer reads only the `.nmi` and the `.bir`, both written after module
+  inference, yet waits for the whole job. (The `.bir` was written after sema until [182](182-cross-module-inlining.md)
+  sized its inlinable bodies on the lowering.)
 - **Two interface files per module** (`.nmi`, `.bir`), every library writing both.
 - **Transitive whole-file keys:** a job receives every transitive dependency's `.nmi` and `.bir` and its key
-  covers their bytes. The compile reads less: of a dependency that is neither direct nor re-exported, only the
+  covers their bytes, a `.bir` only when the compile reads it (`opt.mono` or `opt.inline_imports`, 182). The compile reads less: of a dependency that is neither direct nor re-exported, only the
   types a visible signature names (`externals()`, `foreignTypes`), and none of its `.bir` or escape facts. So an
   interface change at the bottom of a chain recompiles every module above it, even when a module between
   produces byte-identical outputs (seen on `module_link_diamond`: `root` recompiled after `left` and `right`
@@ -92,8 +93,9 @@ deferred (design item 3).
    it does not start its sema and mono on the `.bir` and the ABI section ahead of the perf section. With the
    published results coming from module inference over the one monomorphized lowering
    ([202](202-one-inference-phase.md)), the interface action ends after module inference: ~34% of a library's
-   compile, the other ~66% in its object action (217.1). Starting on partial inputs (the `.bir` is ready at
-   ~11%) stays a possible later refinement, measured against this.
+   compile, the other ~66% in its object action (217.1). Starting on partial inputs stays a possible later
+   refinement, measured against this; since 182 the `.bir` is written beside the `.nmi`, so that refinement would
+   first move the sizing of inlinable bodies off the lowering (182, "Written beside the `.nmi`").
 2. **What the object action reuses** from the interface action. Decided by design item 3: there is one job, so
    the object stage continues from the interface stage's state in memory and nothing is reused or redone.
    Until staging lands, the job is whole and the question does not arise.

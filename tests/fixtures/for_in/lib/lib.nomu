@@ -1,0 +1,25 @@
+// Loops over a generic's `S: Sequence` and over an array, for the importing module to call.
+
+package fun joined<S: Sequence>(s: S) -> String where S.Element == String {
+    var out = ""
+    for x in s {
+        out = out.concat(x)
+    }
+    return out
+}
+
+package fun sumAll(xs: Array<Int>) -> Int {
+    var t = 0
+    for x in xs {
+        t = t &+ x
+    }
+    return t
+}
+
+package fun countAll<T>(xs: Array<T>) -> Int {
+    var n = 0
+    for x in xs {
+        n += 1
+    }
+    return n
+}

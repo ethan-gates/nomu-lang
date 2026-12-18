@@ -13,6 +13,13 @@ fun rtExclusiveTrap() {
   Runtime.fatal("fatal error: a collection was copied or changed while a mutation of it was in progress")
 }
 
+// A write the compiler let skip its copy-on-write test found its buffer marked: the loop made the buffer unique before
+// it began and was proved to share it with nothing (the SSAIR pass `ArrayUniqueness`), so this is a compiler bug. A
+// debug build tests for it. Never returns. Its calls are gc-leaf.
+fun rtUniqueWriteTrap() {
+  Runtime.fatal("fatal error: compiler bug: a loop's array write found its buffer shared after the loop made it unique")
+}
+
 // The copy report (`NOMU_COPY_REPORT=1`): the copies a mutation makes of a marked buffer, counted by the call site
 // that made them and printed when the program ends. Generated code calls rtCopyNote where it copies a buffer carrying
 // the shared or lent bit; the site is that call's return address, which `nomu run` and `nomu tool symbolize` name

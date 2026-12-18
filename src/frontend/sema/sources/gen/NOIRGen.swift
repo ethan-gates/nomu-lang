@@ -211,6 +211,9 @@ enum NOIRGen {
             s.loopDepth -= 1
             return NOIRStmt(kind: .whileStmt(cond: cond, body: body), span: st.span)
 
+        case .forStmt(let st):
+            return ForLoops.lower(&s, st)
+
         case .breakStmt(let span):
             if s.loopDepth == 0 { s.diags.error("'break' outside a loop", at: span) }
             return NOIRStmt(kind: .breakStmt, span: span)
@@ -1073,7 +1076,8 @@ enum NOIRGen {
         if case .member(let base, let name, _) = callee {
             let recv = checkExpr(&s, base)
             // Array<T> builtin methods (M6 stdlib). `append(x)` grows the array, so the receiver must be a mutable
-            // place; it lowers to a builtin call on that place (element type from the receiver's `.array` type).
+            // place; it lowers to a builtin call on that place (element type from the receiver's `.array` type). A
+            // method that changes the array joins `arrayMutators`.
             if case .array(let elem) = recv.type {
                 switch name {
                 case "append":
@@ -1842,6 +1846,9 @@ enum NOIRGen {
                                                          span: m.span)))
         }
     }
+
+    // The array methods that change the array; the prelude's declaration of `Array` holds none (`lowerArrayDecl`).
+    static let arrayMutators: Set<String> = ["append"]
 
     // A scalar's declaration (`Sema.scalarDecls`): its static functions, typed over the scalar, and the static defaults
     // it inherits. It lays out nothing, and holds no instance methods or computed properties.

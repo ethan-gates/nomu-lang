@@ -107,6 +107,10 @@ interface, and making the stdlib/runtime inline into clients without LTO — is
 [182 cross-module inlining](182-cross-module-inlining.md), which feeds imported bodies to this pass.
 
 - **Cost model** `[M · deferred]` `[§7.5]` — a real size/hotness heuristic beyond the fixed inst caps.
+- **Calls inside a spliced body** `[S · next-when-needed]` `[new]` — the single-block splice (Phase A) inlines no
+  call in the body it splices in, so `twice` calling a small `scale` inlines `twice` and leaves both `scale` calls;
+  Phase B, by contrast, searches the cloned blocks again until its budget runs out. Seen through 182's imported
+  bodies (`inline_imports`), where the leftover calls go to the producer's copy; the same holds within a module.
 - **Value / constant specialization** `[M · deferred]` `[§7.5]` — clone a callee specialized to a
   known-value argument (the "specialization" axis mono doesn't cover — it specializes on types).
 - **Dead-callee DCE** `[S · deferred]` `[§7.5]` — remove a function once all its calls inline (LLVM DCEs
@@ -119,6 +123,15 @@ interface, and making the stdlib/runtime inline into clients without LTO — is
   redundant-with-a-dominating-check (RMW / repeated same `(array, index)`), and `a[k]` with `k`+length
   statically known. Needs a dominator tree (§148.6) + light value-numbering, no loop reasoning. The
   loop-bound case is descoped in favor of `for … in` bounds-check-free-by-construction ([117](117-loop-improvements.md)).
+- **Range facts that restore trip counts.** Since `+ - *` wrap in release ([122](122-numeric-semantics.md).1), LLVM
+  cannot assume a loop variable's step does not wrap, and a loop such as `while h >= start { …; h = h - 1 }` has no
+  trip count: no vectorizing or unrolling, and strip mining bounds it by the variable alone
+  ([117](117-loop-improvements.md).2.3). A range fact often proves the step cannot wrap: a bounds check on `a[h]`
+  before the step shows `0 <= h`, so `h - 1` cannot pass `Int.min`. Marking such a step as not wrapping
+  (`nsw`), where the fact holds, gives LLVM the trip count back and helps every loop pass. The same facts bound a
+  short loop's trip count (`insertion`'s shifting loop at most 63 iterations, `probe`'s at most the table's size), so
+  strip mining could leave such a loop whole, with no chunk structure and no poll of its own: the rest of 117.2's
+  gap for short loops entered often (117.2.5). Lead from 117.2.3 and 117.2.5.
 
 ## 148.5 · Classic SSA optimizations (only where language-aware)
 
@@ -135,6 +148,14 @@ Screen each against the guiding principle above — most plain scalar opts are L
   general GVN is LLVM's job.
 - **LICM (language-aware)** `[M · evaluate]` — LLVM does scalar LICM; the tier-only case is hoisting a
   loop-invariant *allocation* or barrier (overlaps §148.1). Evaluate against LLVM's residual.
+
+- **Known-constructor threading** `[M · evaluate]` `[new]` — when a block receives an enum a predecessor built
+  with `makeEnum` and tests its tag at once, branch that predecessor straight to the matching case with the payload
+  (Swift SIL's `switch_enum` jump threading, GHC's case-of-known-constructor). Weighed in 117.4.2 for array `for`
+  loops and set aside for [285](285-scalar-aggregates.md), which lets LLVM thread such tags itself. Left for it: escape
+  analysis counts a `makeEnum` operand as escaping, so an object returned in an `Option` stays on the heap; §148.1's
+  precise query relaxing aggregate containment reaches the same. Rules: never thread past a loop header (its poll,
+  I9); repair SSA for the case block's uses of the enum.
 
 ## 148.6 · Analysis framework & infrastructure
 

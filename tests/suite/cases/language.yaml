@@ -254,6 +254,354 @@ cases:
     compile:
       expect_error: "an interface cannot require a compound assignment operator '+=' yet"
 
+  # The range operator `a..<b` (task 117.1.2): `Int`'s in the prelude, a struct's own here and imported, and one an
+  # interface requires, through a generic in each module; its precedence and a unary minus in an operand.
+  - name: range-operator
+    fixture: tests/fixtures/range_operator
+    expect:
+      stdout: "0,6 14,29 7,10 -2,2 3,7 3,5 0,3 10 -2 0 7 3 30 6 t\n"
+    carriers: []
+
+  - name: range-operator-release
+    fixture: tests/fixtures/range_operator
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "0,6 14,29 7,10 -2,2 3,7 3,5 0,3 10 -2 0 7 3 30 6 t\n"
+    carriers: []
+
+  - name: range-operator-error-double
+    fixture: tests/fixtures/range_operator_errors
+    compile:
+      expect_error: "'Double' has no operator function '..<'"
+
+  - name: range-operator-error-mixed
+    fixture: tests/fixtures/range_operator_errors
+    compile:
+      expect_error: "no operator function '..<' takes 'Int' and 'Bool'; declared: (Int, Int)"
+
+  - name: range-operator-error-uint8
+    fixture: tests/fixtures/range_operator_errors
+    compile:
+      expect_error: "no operator function '..<' takes 'UInt8' and 'Int'; declared: (Int, Int)"
+
+  - name: range-operator-error-comparison
+    fixture: tests/fixtures/range_operator_errors
+    compile:
+      expect_error: "'Range' has no operator function '=='"
+
+  - name: range-operator-error-two-dots
+    fixture: tests/fixtures/range_operator_syntax
+    compile:
+      expect_error: "'..' is not an operator: a range is half-open, written 'a..<b'"
+
+  - name: range-operator-error-three-dots
+    fixture: tests/fixtures/range_operator_syntax
+    compile:
+      expect_error: "'...' is not an operator: a range is half-open, written 'a..<b'"
+
+  - name: range-operator-error-chain
+    fixture: tests/fixtures/range_operator_syntax
+    compile:
+      expect_error: "'..<' does not chain: parenthesize one range"
+
+  # `for x in e` (task 117.1.3) over ranges, arrays, a channel, a user conformer, a generic's sequence and an `any
+  # Sequence`, in two modules: `break`, `continue`, nesting, `return` from a loop, closures capturing the loop variable,
+  # a body appending to the array it iterates, an array loop in a generic compiled once, a body moving its array out.
+  # Each compile mode, and the collector under stress.
+  - name: for-in
+    fixture: tests/fixtures/for_in
+    expect:
+      stdout: "10 abc 0134 0.01.012. 321 6,6,10 6 20 0,100,200, 9,-1 330 012 xyz,15,23 4\n"
+    carriers:
+      - 1
+      - 4
+
+  - name: for-in-stress
+    fixture: tests/fixtures/for_in
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "10 abc 0134 0.01.012. 321 6,6,10 6 20 0,100,200, 9,-1 330 012 xyz,15,23 4\n"
+
+  - name: for-in-release
+    fixture: tests/fixtures/for_in
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "10 abc 0134 0.01.012. 321 6,6,10 6 20 0,100,200, 9,-1 330 012 xyz,15,23 4\n"
+    carriers:
+      - 1
+      - 4
+
+  - name: for-in-erased
+    fixture: tests/fixtures/for_in
+    compile_settings:
+      optimize: true
+      mono: none
+    expect:
+      stdout: "10 abc 0134 0.01.012. 321 6,6,10 6 20 0,100,200, 9,-1 330 012 xyz,15,23 4\n"
+
+  - name: for-in-edge
+    fixture: tests/fixtures/for_in
+    compile_settings:
+      mono: edge
+    expect:
+      stdout: "10 abc 0134 0.01.012. 321 6,6,10 6 20 0,100,200, 9,-1 330 012 xyz,15,23 4\n"
+
+  - name: for-in-error-not-sequence
+    fixture: tests/fixtures/for_in_errors
+    compile:
+      expect_error: "'for … in' iterates a 'Sequence', and 'Int' does not conform to 'Sequence'"
+
+  - name: for-in-error-iterator
+    fixture: tests/fixtures/for_in_errors
+    compile:
+      expect_error: "'for … in' iterates a 'Sequence', and 'RangeIterator' does not conform to 'Sequence'"
+
+  - name: for-in-error-body-checked
+    fixture: tests/fixtures/for_in_errors
+    compile:
+      expect_error: "to 'Int'"
+
+  - name: for-in-error-scope
+    fixture: tests/fixtures/for_in_errors
+    compile:
+      expect_error: "undefined name 'x'"
+
+  - name: for-in-error-name
+    fixture: tests/fixtures/for_in_syntax
+    compile:
+      expect_error: "expected the loop variable's name after 'for', got intLit(3)"
+
+  - name: for-in-error-in
+    fixture: tests/fixtures/for_in_syntax
+    compile:
+      expect_error: "expected kwIn, got intLit(0)"
+
+  # The contract of an array loop (task 117.1.4): built optimized, loops over arrays of `Int`, `Double`, a struct and a
+  # type parameter, nested loops and an early `return` compile with no bounds check and no overflow check, so the
+  # module's object references neither trap. The control shows an index read and a `+` keep theirs (the `+` built
+  # with overflow checks, which release leaves out).
+  - name: for-in-contract
+    fixture: tests/fixtures/for_in_contract
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "10 2.0\n 7 3 36 5\n"
+    object_references:
+      - pattern: rtBoundsTrap
+        max: 0
+      - pattern: rtOverflowTrap
+        max: 0
+    carriers: []
+
+  - name: for-in-contract-control
+    fixture: tests/fixtures/for_in_contract_control
+    compile_settings:
+      optimize: true
+      overflow_checks: true
+    expect:
+      stdout: "8 5\n"
+    object_references:
+      - pattern: rtBoundsTrap
+        min: 1
+      - pattern: rtOverflowTrap
+        min: 1
+    carriers: []
+
+  # An array a loop writes and shares with nothing is made unique before the loop, and its writes skip the
+  # copy-on-write test (task 117.2): no other holder sees the loop's writes, whether it copied the array before the
+  # loop or in it, a call took it, a closure captured it, a fiber was sent it, or it is an array of arrays, a class's
+  # field, or written in nested loops. The debug build tests every write the pass let skip the test. The stress leg
+  # collects every 256 bytes with the heap verifier on.
+  - name: array-uniqueness
+    fixture: tests/fixtures/array_uniqueness
+    expect:
+      stdout: "10,100 6,400 20 3;3;2; 8 1,16 3,27 18,12 0\n"
+    carriers:
+      - 1
+      - 4
+
+  - name: array-uniqueness-release
+    fixture: tests/fixtures/array_uniqueness
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "10,100 6,400 20 3;3;2; 8 1,16 3,27 18,12 0\n"
+    carriers:
+      - 1
+      - 4
+
+  - name: array-uniqueness-stress
+    fixture: tests/fixtures/array_uniqueness
+    run_settings:
+      gc_stress_bytes: 256
+      gc_verify: 1
+    expect:
+      stdout: "10,100 6,400 20 3;3;2; 8 1,16 3,27 18,12 0\n"
+
+  # A loop that reads and writes an array it owns, bounded by its count, keeps no bounds check when optimized (task
+  # 117.2): the array is made unique before the loop, and the count is read once, since alias metadata separates an
+  # element store from the count. With the uniqueness pass off, the copy-on-write call keeps the check.
+  - name: array-write-loop
+    fixture: tests/fixtures/array_write_loop
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "14850\n"
+    object_references:
+      - pattern: rtBoundsTrap
+        max: 0
+    carriers: []
+
+  - name: array-write-loop-control
+    fixture: tests/fixtures/array_write_loop
+    compile_settings:
+      optimize: true
+      array_uniqueness: false
+    expect:
+      stdout: "14850\n"
+    object_references:
+      - pattern: rtBoundsTrap
+        min: 1
+    carriers: []
+
+  # Loops with no trip count whose exit compares a variable stepping by one with a fixed bound are strip-mined on the
+  # variable itself, each chunk narrowing the bound, and the chunk a loop ends in skips its poll (task 117.2.3). The
+  # optimized build's results match the debug build's, which does not strip-mine: down and up, strict and not, signed
+  # and unsigned, loops of many chunks, another exit, and loops at the ends of their type.
+  - name: strip-mine-bounds
+    fixture: tests/fixtures/strip_mine_bounds
+    expect:
+      stdout: "6250643374437 26759546934 0 4501490 7316172560251127421 0 9278102877564603249 3381300 260045 898221 17 -1\n"
+    carriers: []
+
+  - name: strip-mine-bounds-release
+    fixture: tests/fixtures/strip_mine_bounds
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "6250643374437 26759546934 0 4501490 7316172560251127421 0 9278102877564603249 3381300 260045 898221 17 -1\n"
+    carriers: []
+
+  # A join nothing reaches: every branch of an `if` or `switch` returns or breaks, and a variable from before it is
+  # read after it (nested `if`s, a `switch` in a loop, a `for` whose body returns). Found with `for`, which makes it
+  # common.
+  - name: branches-all-leave
+    fixture: tests/fixtures/branches_all_leave
+    expect:
+      stdout: "1,2,6 5,2 6,2\n"
+
+  - name: branches-all-leave-release
+    fixture: tests/fixtures/branches_all_leave
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "1,2,6 5,2 6,2\n"
+
+  # An array loop leaves its array unshared (task 117.1.6), so a mutation after the loop writes in place: a local, a
+  # parameter, a field of a local struct (the body writes another field), a class's field (lent for the loop, a
+  # `return` inside it ending the lend), nested loops over one array, and an actor's field. No copy at all.
+  - name: for-in-cow
+    fixture: tests/fixtures/for_in_cow
+    run_settings:
+      copy_report: 1
+    expect:
+      stdout: "8 48 15 8 8 5\n"
+    stderr_match:
+      - pattern: "nomu-copy: site "
+        max: 0
+    carriers:
+      - 1
+      - 4
+
+  - name: for-in-cow-release
+    fixture: tests/fixtures/for_in_cow
+    compile_settings:
+      optimize: true
+    run_settings:
+      copy_report: 1
+    expect:
+      stdout: "8 48 15 8 8 5\n"
+    stderr_match:
+      - pattern: "nomu-copy: site "
+        max: 0
+    carriers:
+      - 1
+      - 4
+
+  - name: for-in-cow-stress
+    fixture: tests/fixtures/for_in_cow
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "8 48 15 8 8 5\n"
+
+  # A body that mutates the array it iterates copies it once, and the loop goes on over the elements it started with:
+  # a local appended to, a class's field appended to through the field and through a method, an element store, and
+  # an outer loop's append around an inner loop over the same array. Three rounds: each loop's one site, 3 copies.
+  - name: for-in-cow-body
+    fixture: tests/fixtures/for_in_cow_body
+    run_settings:
+      copy_report: 1
+    expect:
+      stdout: "7,17,35,13 7,17,35,13 7,17,35,13 198\n"
+    stderr_match:
+      - pattern: "nomu-copy: site "
+        min: 5
+        max: 5
+      - pattern: " 3 72"
+        min: 1
+        max: 1
+      - pattern: " 3 96"
+        min: 1
+        max: 1
+      - pattern: " 3 120"
+        min: 1
+        max: 1
+      - pattern: " 3 144"
+        min: 1
+        max: 1
+      - pattern: " 3 192"
+        min: 1
+        max: 1
+
+  - name: for-in-cow-body-release
+    fixture: tests/fixtures/for_in_cow_body
+    compile_settings:
+      optimize: true
+    run_settings:
+      copy_report: 1
+    expect:
+      stdout: "7,17,35,13 7,17,35,13 7,17,35,13 198\n"
+    stderr_match:
+      - pattern: "nomu-copy: site "
+        min: 5
+        max: 5
+      - pattern: " 3 72"
+        min: 1
+        max: 1
+      - pattern: " 3 96"
+        min: 1
+        max: 1
+      - pattern: " 3 120"
+        min: 1
+        max: 1
+      - pattern: " 3 144"
+        min: 1
+        max: 1
+      - pattern: " 3 192"
+        min: 1
+        max: 1
+
+  - name: for-in-cow-body-stress
+    fixture: tests/fixtures/for_in_cow_body
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "7,17,35,13 7,17,35,13 7,17,35,13 198\n"
+
   # An imported generic type's operator under each specialization: compiled once (debug), every one (release), and
   # those the module calls directly (`mono: edge`).
   - name: operators-mono-edge
@@ -347,9 +695,10 @@ cases:
       stdout_file: tests/fixtures/arithmetic/expected.txt
     carriers: []
 
-  # The checked operations trap (task 274), each on operands made from its stdin line: `+ - *` on overflow (signed
-  # `Int`, unsigned `UInt8` and `UInt64`), negating `Int.min`, and `/ %` on a zero divisor and on `Int.min / -1`.
-  # Output printed before the trap is flushed.
+  # The checked operations trap (tasks 274, 122.1), each on operands made from its stdin line: `+ - *` on overflow
+  # (signed `Int`, unsigned `UInt8` and `UInt64`) and negating `Int.min` in a build with overflow checks (debug, or
+  # release with `overflow_checks`), and `/ %` on a zero divisor and on `Int.min / -1` in every build. Output printed
+  # before the trap is flushed.
   - name: arithmetic-trap-add
     fixture: tests/fixtures/arithmetic_traps
     stdin_file: tests/input/arith_add.txt
@@ -362,10 +711,11 @@ cases:
         max: 1
     carriers: []
 
-  - name: arithmetic-trap-add-release
+  - name: arithmetic-trap-add-release-checked
     fixture: tests/fixtures/arithmetic_traps
     compile_settings:
       optimize: true
+      overflow_checks: true
     stdin_file: tests/input/arith_add.txt
     expect:
       stdout: "start\n"
@@ -375,6 +725,62 @@ cases:
         min: 1
         max: 1
     carriers: []
+
+  # Without overflow checks (release), `+ - *` and negation wrap, and the program goes on (task 122.1).
+  - name: arithmetic-wrap-add-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_add.txt
+    expect:
+      stdout: "start\n-9223372036854775803not reached\n"
+    carriers: []
+
+  - name: arithmetic-wrap-sub-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_sub.txt
+    expect:
+      stdout: "start\n9223372036854775803not reached\n"
+    carriers: []
+
+  - name: arithmetic-wrap-mul-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_mul.txt
+    expect:
+      stdout: "start\n-9223372036854775808not reached\n"
+    carriers: []
+
+  - name: arithmetic-wrap-neg-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_neg.txt
+    expect:
+      stdout: "start\n-9223372036854775808not reached\n"
+    carriers: []
+
+  - name: arithmetic-wrap-u8-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_u8.txt
+    expect:
+      stdout: "start\n0not reached\n"
+    carriers: []
+
+  - name: arithmetic-wrap-u64-release
+    fixture: tests/fixtures/arithmetic_traps
+    compile_settings:
+      optimize: true
+    stdin_file: tests/input/arith_u64.txt
+    expect:
+      stdout: "start\n18446744073709551613not reached\n"
+    carriers: []
+
 
   - name: arithmetic-trap-sub
     fixture: tests/fixtures/arithmetic_traps
@@ -511,6 +917,39 @@ cases:
         min: 1
         max: 1
     carriers: []
+
+  # `+ - *` on integer constants that overflows is a compile error in every build (task 122.1).
+  - name: arithmetic-constant-overflow-global
+    fixture: tests/fixtures/arithmetic_constant_overflow
+    compile:
+      expect_error: "arithmetic overflow: '9223372036854775807 + 1' does not fit in 'Int'"
+
+  - name: arithmetic-constant-overflow-mul
+    fixture: tests/fixtures/arithmetic_constant_overflow
+    compile:
+      expect_error: "arithmetic overflow: '4611686018427387904 * 2' does not fit in 'Int'"
+
+  - name: arithmetic-constant-overflow-u8
+    fixture: tests/fixtures/arithmetic_constant_overflow
+    compile:
+      expect_error: "arithmetic overflow: '200 + 100' does not fit in 'UInt8'"
+
+  - name: arithmetic-constant-overflow-u64
+    fixture: tests/fixtures/arithmetic_constant_overflow
+    compile:
+      expect_error: "arithmetic overflow: '0 - 1' does not fit in 'UInt64'"
+
+  - name: arithmetic-constant-overflow-nested
+    fixture: tests/fixtures/arithmetic_constant_overflow
+    compile:
+      expect_error: "arithmetic overflow: '-9223372036854775807 - 2' does not fit in 'Int'"
+
+  - name: arithmetic-constant-overflow-release
+    fixture: tests/fixtures/arithmetic_constant_overflow
+    compile_settings:
+      optimize: true
+    compile:
+      expect_error: "arithmetic overflow: '9223372036854775807 + 1' does not fit in 'Int'"
 
   # Arrays are values with copy-on-write (task 276): a copy shares the buffer and marks it shared, a mutation copies a
   # marked buffer first, and a last use moves. Copies through bindings, parameters, returns, fields, elements, enum

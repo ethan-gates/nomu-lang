@@ -1,0 +1,60 @@
+class Holder {
+    var items: Array<Int>
+
+    fun push(x: Int) {
+        items.append(x)
+    }
+}
+
+fun main() {
+    var round = 0
+    var seen = 0
+    while round < 3 {
+        // A local the body appends to: one copy, in the body; the loop sees the three it started with.
+        var xs = [1, 2, 3]
+        for x in xs {
+            xs.append(x)
+            seen += 1
+        }
+        xs.append(0)
+        // A class's field, appended to through the field, and through a method that reaches it.
+        let h = Holder(items: [1, 2, 3, 4])
+        for x in h.items {
+            h.items.append(x)
+            seen += 1
+        }
+        for x in h.items {
+            h.push(x)
+            seen += 1
+        }
+        h.items.append(0)
+        // An element store: the loop reads the old element.
+        var ys = [5, 6, 7, 8, 9]
+        var t = 0
+        for y in ys {
+            ys[0] = 100
+            t += y
+        }
+        ys.append(t)
+        // An outer loop writes; the inner one over the same array does not.
+        var zs = [1, 2, 3, 4, 5, 6]
+        for a in zs {
+            for b in zs {
+                seen += 1
+            }
+            zs.append(a)
+        }
+        zs.append(0)
+        print(xs.count)
+        print(",")
+        print(h.items.count)
+        print(",")
+        print(ys[5])
+        print(",")
+        print(zs.count)
+        print(" ")
+        round += 1
+    }
+    print(seen)
+    print("\n")
+}

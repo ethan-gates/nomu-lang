@@ -401,6 +401,47 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual(v.methods.map(\.name), ["&+", "&<<", "&>>="])
     }
 
+    // `for <name> in <sequence> { body }`; a loop variable that is no name is one error, and the rest still parses.
+    func testForStmt() {
+        guard case .funcDecl(let f) = parse("fun f(n: Int) { for i in 0..<n - 1 { break } }").decls.first,
+              case .forStmt(let st)? = f.body.first else { XCTFail("for"); return }
+        XCTAssertEqual(st.name, "i")
+        guard case .binary(.range, _, .binary(.sub, _, _, _), _) = st.sequence else { XCTFail("sequence"); return }
+        guard case .breakStmt? = st.body.first else { XCTFail("body"); return }
+        let diags = DiagnosticSink()
+        var lexer = Lexer("fun g() { for 3 in xs { print(1) } }", diagnostics: diags)
+        var parser = Parser(lexer.tokenize(), diagnostics: diags)
+        let p = parser.parse()
+        XCTAssertEqual(diags.diagnostics.map(\.message), ["expected the loop variable's name after 'for', got intLit(3)"])
+        guard case .funcDecl(let g) = p.decls.first, case .forStmt(let bad)? = g.body.first else { XCTFail("recovery"); return }
+        XCTAssertEqual(bad.body.count, 1)
+    }
+
+    // `..<` sits between comparison and `|`, and does not chain.
+    func testRangeOperator() {
+        func op(_ src: String) -> Expr? {
+            guard case .funcDecl(let f) = parse("fun f(a: Int, b: Int, c: Int) -> Int { return \(src) }").decls.first,
+                  case .ret(let e?, _) = f.body.first else { return nil }
+            return e
+        }
+        guard case .binary(.range, _, .binary(.sub, _, _, _), _)? = op("a..<b - 1") else { XCTFail("..< -"); return }
+        guard case .binary(.range, .binary(.mul, _, _, _), .binary(.bitOr, _, _, _), _)? = op("a * 2..<b | c") else {
+            XCTFail("* ..< |"); return
+        }
+        guard case .binary(.eq, .binary(.range, _, _, _), .binary(.range, _, _, _), _)? = op("a..<b == b..<c") else {
+            XCTFail("..< =="); return
+        }
+        guard case .binary(.range, .binary(.range, _, _, _), _, _)? = op("(a..<b)..<c") else { XCTFail("(..<)..<"); return }
+        let diags = DiagnosticSink()
+        var lexer = Lexer("fun g(a: Int) { let r = a..<a..<a }", diagnostics: diags)
+        var parser = Parser(lexer.tokenize(), diagnostics: diags)
+        _ = parser.parse()
+        XCTAssertTrue(diags.render().contains("'..<' does not chain"), diags.render())
+        let names = parse("struct V {\n    static fun ..<(a: V, b: V) -> Int { return 0 }\n}")
+        guard case .structDecl(let v) = names.decls[0] else { XCTFail(); return }
+        XCTAssertEqual(v.methods.map(\.name), ["..<"])
+    }
+
     func testCompoundOperatorFunctionNames() {
         let p = parse("struct V {\n    fun +=(rhs: V) { }\n    fun <<=(n: Int) { }\n    fun >>=(n: Int) { }\n}")
         guard case .structDecl(let s) = p.decls[0] else { XCTFail(); return }

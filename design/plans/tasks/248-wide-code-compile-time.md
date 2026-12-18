@@ -17,12 +17,20 @@ Compile time grows faster than the input on wide code. Debug builds, release com
 
 Ordinary programs are unaffected; generated code (wide records, large tables) would hit it.
 
+**`runtime`'s lowering.** SSAIR lowering of the `runtime` package takes 2.2 s, about half its compile and most of
+an uncached build's time; [217](217-build-graph-granularity.md).1 recorded 174 ms. Every other module's lowering
+takes at most 5 ms. A sample puts nearly all of it in `removeTrivialParams` (`FunctionLowerer.swift`), which
+starts its scan again from the first block after each parameter it removes and rewrites the whole function each
+time, so a large function's cost grows much faster than its size. What made it grow since 217.1 is not yet known.
+
 ## To do
 
-- Profile both shapes and find the passes that scale badly (`nomu build`'s timings report per stage).
-- Fix or bound them; add a timing check over a wide fixture.
-- `checkExpr`'s frame is about 6.8 KB per level: moving its large cases into separate functions would cut
+- **248.1** Profile both shapes and find the passes that scale badly (`nomu build`'s timings report per stage).
+- **248.2** Fix or bound them; add a timing check over a wide fixture.
+- **248.3** `checkExpr`'s frame is about 6.8 KB per level: moving its large cases into separate functions would cut
   the stack each nesting level needs and may speed checking.
+- **248.4** `removeTrivialParams` in one pass over the function (a worklist of the parameters a removal can make
+  trivial), and find what grew `runtime`'s lowering since 217.1.
 
 ## Refs
 

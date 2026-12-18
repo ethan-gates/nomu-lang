@@ -1,6 +1,7 @@
 // Each line on stdin names a checked operation; its operands are made from the line, so nothing folds them. `+ - *`
-// trap on overflow (signed for `Int`, unsigned for `UInt8` and `UInt64`), negating `Int.min` too; `/` and `%` trap
-// on a zero divisor and on `Int.min / -1`.
+// trap on overflow (signed for `Int`, unsigned for `UInt8` and `UInt64`), negating `Int.min` too, in a build with
+// overflow checks (debug), and wrap without them (release), reaching the last line; `/` and `%` trap on a zero
+// divisor and on `Int.min / -1` in every build.
 
 fun main() {
     let op = readLine()

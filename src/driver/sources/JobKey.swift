@@ -4,6 +4,7 @@ import buildinfo
 import LLVMBridge
 import planner
 import interface
+import settings
 
 // A compile job's cache key (task 208): a hash over everything the compile reads, so equal keys mean equal
 // outputs. Each input is kept by name beside the key, so two keys can be compared input by input to say why a
@@ -74,11 +75,16 @@ public final class JobKeyer {
             inputs["source:" + recorded(path)] = sourceHash(path)
             inputs["imports:" + recorded(path)] = hash(canonical(job.imports[path] ?? []))
         }
+        // A dependency's `.bir` is read only to specialize its generics (`opt.mono`) or inline its small bodies
+        // (`opt.inline_imports`). Its bytes follow the producer's settings (a release library ships its small bodies),
+        // so a compile that reads no `.bir` keeps its key when they change.
+        let settings = JobSettings(job.settings)
+        let readsBodies = settings.choice("opt.mono") != "none" || settings.bool("opt.inline_imports")
         for d in job.dependencies {
             let origin = "dep:" + d.origin.joined(separator: "/")
             inputs[origin + ".package"] = d.packageKey
             inputs[origin + ".nmi"] = fileHash(d.interface)
-            inputs[origin + ".bir"] = d.bir.map(fileHash) ?? "none"
+            if readsBodies { inputs[origin + ".bir"] = d.bir.map(fileHash) ?? "none" }
         }
         for (name, value) in job.settings { inputs["setting:" + name] = value }
         return JobKey(inputs: inputs)

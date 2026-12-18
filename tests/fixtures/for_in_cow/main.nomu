@@ -1,0 +1,119 @@
+class Holder {
+    var items: Array<Int>
+}
+
+struct Bag {
+    var items: Array<Int>
+    var n: Int
+}
+
+actor Log {
+    var entries: Array<Int>
+
+    on add(e: Int) {
+        var t = 0
+        for x in entries {
+            t += x
+        }
+        entries.append(e + t * 0)
+    }
+
+    on size(reply: Channel<Int>) {
+        reply.send(entries.count)
+    }
+}
+
+fun sum(xs: Array<Int>) -> Int {
+    var t = 0
+    for x in xs {
+        t += x
+    }
+    return t
+}
+
+fun firstOver(h: Holder, limit: Int) -> Int {
+    for x in h.items {
+        if x > limit {
+            return x
+        }
+    }
+    return -1
+}
+
+fun main() {
+    // A local, looped over, then appended to: no copy.
+    var xs = [1, 2, 3]
+    var round = 0
+    while round < 5 {
+        var t = 0
+        for x in xs {
+            t += x
+        }
+        xs.append(t)
+        round += 1
+    }
+    print(xs.count)
+    print(" ")
+    // A parameter: the caller's array stays unshared.
+    var ys = [1, 2]
+    round = 0
+    while round < 5 {
+        ys.append(sum(xs: ys))
+        round += 1
+    }
+    print(ys[6])
+    print(" ")
+    // A field of a local struct.
+    var bag = Bag(items: [1], n: 0)
+    round = 0
+    while round < 5 {
+        for x in bag.items {
+            bag.n += x
+        }
+        bag.items.append(round)
+        round += 1
+    }
+    print(bag.n)
+    print(" ")
+    // A class's field, lent for the loop; a `return` inside the loop ends the lend.
+    let h = Holder(items: [1, 2, 3])
+    round = 0
+    while round < 5 {
+        for x in h.items {
+            h.items.count
+        }
+        h.items.append(firstOver(h: h, limit: 1))
+        round += 1
+    }
+    print(h.items.count)
+    print(" ")
+    // Nested loops over one array.
+    var zs = [1, 2, 3]
+    round = 0
+    while round < 5 {
+        var pairs = 0
+        for a in zs {
+            for b in zs {
+                pairs += 1
+            }
+        }
+        zs.append(pairs)
+        round += 1
+    }
+    print(zs.count)
+    print(" ")
+    // An actor's field.
+    let log = Log(entries: [])
+    round = 0
+    while round < 5 {
+        log.add(round)
+        round += 1
+    }
+    let reply = Channel<Int>.make(capacity: 1)
+    log.size(reply)
+    switch reply.receive() {
+    case .some(let n): print(n)
+    case .none: print(-1)
+    }
+    print("\n")
+}

@@ -54,7 +54,8 @@ Today every operator is a rule in `TypeChecks.binaryResult` over a fixed list of
   a zero divisor and on `min / -1`. `<<` and `>>` are Swift's smart shifts (a count at or past the width gives 0 or
   the sign fill, a negative count shifts the other way); `&<<` and `&>>` mask the count. Today's integers wrap, so
   the runtime and stdlib code that relies on wrapping (hashing, random, the collector) moves to the `&` forms.
-  Each checked operation is an overflow-flag branch; range facts (148) remove the provable ones.
+  Each checked operation is an overflow-flag branch; range facts (148) remove the provable ones. (Changed by
+  [122](122-numeric-semantics.md).1 to Rust's rules: `+ - *` checked in debug builds only, wrapping in release.)
 
 - **Q2. Operands of different types: mixed operands under the operand rules below.** `2.0 * v`, `v * 2.0`,
   `instant + duration` and `x << n` all work, and checking stays linear. Same-type operands only, with mixed cases

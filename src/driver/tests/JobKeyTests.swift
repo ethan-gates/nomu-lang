@@ -22,7 +22,7 @@ final class JobKeyTests: XCTestCase {
         try text.write(toFile: dir + "/" + name, atomically: false, encoding: .utf8)
     }
 
-    // A job with one file, one dependency (shipping a `.bir`) and one setting.
+    // A job with one file, one dependency (shipping a `.bir`, which it reads to specialize) and its settings.
     private func job() -> CompileJob {
         let file = dir + "/main.nomu"
         var j = CompileJob(
@@ -35,7 +35,7 @@ final class JobKeyTests: XCTestCase {
             product: .binary, whiteBox: false, runtimeSubsetByMembership: false,
             outputs: CompileJob.Outputs(object: dir + "/out/cli.o", interface: dir + "/out/cli.nmi",
                                         bir: dir + "/out/cli.bir", debugStem: nil))
-        j.settings = ["opt.inline": "true", "opt.level": "none"]
+        j.settings = ["opt.inline": "true", "opt.level": "none", "opt.mono": "all"]
         return j
     }
 
@@ -107,6 +107,20 @@ final class JobKeyTests: XCTestCase {
         let afterNMI = k.key(job(), options: EmitOptions())
         try write("dep.bir", "templateZ")
         XCTAssertEqual(k.key(job(), options: EmitOptions()).changes(from: afterNMI), ["dep:me/app/dep.bir"])
+    }
+
+    // A compile that reads no `.bir`, neither specializing nor inlining imports, keeps its key when one changes; with
+    // `opt.inline_imports` it reads them, and the `.bir` enters.
+    func testUnreadBodiesStayOutOfTheKey() throws {
+        let k = keyer()
+        var j = job()
+        j.settings["opt.mono"] = "none"
+        let base = k.key(j, options: EmitOptions())
+        XCTAssertNil(base.inputs["dep:me/app/dep.bir"])
+        try write("dep.bir", "templateY")
+        XCTAssertEqual(k.key(j, options: EmitOptions()), base)
+        j.settings["opt.inline_imports"] = "true"
+        XCTAssertNotNil(k.key(j, options: EmitOptions()).inputs["dep:me/app/dep.bir"])
     }
 
     // A dependency recompiled to identical bytes (a new file at the same path) leaves the key unchanged.

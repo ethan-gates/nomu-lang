@@ -158,6 +158,9 @@ private func appendStmt(_ stmt: Stmt, ind: String, into lines: inout [String]) {
     case .whileStmt(let s):
         lines.append("\(ind)while \(describeExpr(s.cond))")
         appendBlock(s.body, ind: ind + "  ", into: &lines)
+    case .forStmt(let s):
+        lines.append("\(ind)for \(s.name) in \(describeExpr(s.sequence))")
+        appendBlock(s.body, ind: ind + "  ", into: &lines)
     case .breakStmt:
         lines.append("\(ind)break")
     case .fiberStart(let call, _):

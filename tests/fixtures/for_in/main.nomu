@@ -1,0 +1,161 @@
+// `for x in e` (task 117.1.3) over ranges, arrays, a channel, a user conformer, a generic's `S: Sequence`, an
+// `any Sequence` and arrays of arrays, here and in the imported module, where the generic is compiled once in debug.
+// `break` and `continue`, nested loops, a `return` from inside one, a closure capturing the loop variable (one per
+// pass), a body that appends to the array it iterates (the loop sees the array as it was), an empty array, an array
+// loop in a generic compiled once, and a body that moves the array out and leaves the loop.
+import pkg/lib
+
+struct Countdown: Sequence {
+    type Element = Int
+    type Iter = CountdownIterator
+    let from: Int
+
+    fun iterator() -> CountdownIterator {
+        return CountdownIterator(n: from)
+    }
+}
+
+struct CountdownIterator: Iterator {
+    type Element = Int
+    var n: Int
+
+    fun next() -> Option<Int> {
+        if n == 0 {
+            return .none
+        }
+        n -= 1
+        return .some(value: n + 1)
+    }
+}
+
+fun total<S: Sequence>(s: S) -> Int where S.Element == Int {
+    var t = 0
+    for x in s {
+        t += x
+    }
+    return t
+}
+
+fun produce(ch: Channel<Int>, n: Int) {
+    var i = 0
+    while i < n {
+        ch.send(i * 2)
+        i += 1
+    }
+    ch.close()
+}
+
+class Keep {
+    var items: Array<Int>
+}
+
+fun firstOver(xs: Array<Int>, limit: Int) -> Int {
+    for x in xs {
+        if x > limit {
+            return x
+        }
+    }
+    return -1
+}
+
+fun main() {
+    var sum = 0
+    for i in 0..<5 {
+        sum += i
+    }
+    print(sum)
+    print(" ")
+    for s in ["a", "b", "c"] {
+        print(s)
+    }
+    print(" ")
+    for i in 0..<10 {
+        if i == 2 {
+            continue
+        }
+        if i == 5 {
+            break
+        }
+        print(i)
+    }
+    print(" ")
+    for i in 1..<4 {
+        for j in 0..<i {
+            print(j)
+        }
+        print(".")
+    }
+    print(" ")
+    for c in Countdown(from: 3) {
+        print(c)
+    }
+    print(" ")
+    print(total(s: [1, 2, 3]))
+    print(",")
+    print(total(s: 0..<4))
+    print(",")
+    print(total(s: Countdown(from: 4)))
+    print(" ")
+    var xs = [1, 2, 3]
+    for x in xs {
+        xs.append(x * 10)
+    }
+    print(xs.count)
+    print(" ")
+    let empty: Array<Int> = []
+    for x in empty {
+        print("never")
+    }
+    let ch = Channel<Int>.make(capacity: 2)
+    fiber produce(ch, 5)
+    var got = 0
+    for v in ch {
+        got += v
+    }
+    print(got)
+    print(" ")
+    var fs: Array<() -> Int> = []
+    for i in 0..<3 {
+        fs.append({ () -> Int in return i * 100 })
+    }
+    for f in fs {
+        print(f())
+        print(",")
+    }
+    print(" ")
+    print(firstOver(xs: [1, 5, 9, 12], limit: 6))
+    print(",")
+    print(firstOver(xs: [1, 2], limit: 6))
+    print(" ")
+    let none: Array<Int> = []
+    for row in [[1, 2], [3], none] {
+        var t = 0
+        for v in row {
+            t += v
+        }
+        print(t)
+    }
+    print(" ")
+    let boxed: any Sequence<Element = Int, Iter = RangeIterator> = 0..<3
+    for a in boxed {
+        print(a)
+    }
+    print(" ")
+    print(joined(s: ["x", "y", "z"]))
+    print(",")
+    print(sumAll(xs: [4, 5, 6]))
+    print(",")
+    print(countAll(xs: ["a", "b"]))
+    print(countAll(xs: [[1], [2], [3]]))
+    print(" ")
+    // A body that moves the array out, then leaves the loop.
+    let keep = Keep(items: [])
+    var ws = [7, 8, 9]
+    for w in ws {
+        keep.items = ws
+        break
+    }
+    keep.items.append(10)
+    print(keep.items.count)
+    print("\n")
+}

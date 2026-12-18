@@ -256,6 +256,12 @@ final class LLVMGen {
     // §6.6 — inline the allocation TLAB bump fast path; off (`opt.inline_alloc: false`) sends every allocation
     // to the out-of-line `rtTlabAlloc` for A/B measurement.
     var inlineAlloc = true
+    // `+ - *` trap on overflow (`opt.overflow_checks`, on in debug); off, they wrap (`EgressArithmetic`).
+    var overflowChecks = true
+    // A write a loop made unique before it began (`__arraySetUnique`) tests its buffer anyway, trapping when it is
+    // marked: on in debug, where it checks the pass that proved it (`ArrayUniqueness`).
+    var checksUniqueWrites = false
+    var arrayTBAA: (header: LLVMValueRef, element: LLVMValueRef)?   // `tagArrayHeader`, `tagArrayElement`
     // Measurement only (`measure.*`, task 243.1), each unsound while anything collects: no deopt bundles (the
     // statepoint rewrite is skipped, so a bundle would ride an ordinary call), no shaped homes or volatile
     // reloads, no loop-header polls.

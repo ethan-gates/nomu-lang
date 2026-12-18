@@ -1,0 +1,136 @@
+// Loops with no trip count whose exit compares a variable stepping by one with a bound the loop does not change
+// (task 117.2.3): built optimized, each is strip-mined on the variable itself, each chunk narrowing the bound, and
+// the chunk the loop ends in skips its poll. Each loop's result is the same as a debug build's, which does not strip
+// mine: counting down and up, strict and not, signed and unsigned, a bound the compiler cannot see, chunks that fit
+// and loops of many chunks, a loop that ends by another exit, and loops at the ends of their type, where a chunk's
+// bound would wrap and the variable itself wraps past the bound.
+
+fun down(a: Array<Int>, lo: Int) -> Int {
+    var t = 0
+    var h = a.count - 1
+    while h >= lo {
+        t = t &+ a[h] &* (h &+ 1)
+        h = h - 1
+    }
+    return t
+}
+
+fun downStrict(n: Int, lo: Int) -> Int {
+    var t = 0
+    var h = n
+    while h > lo {
+        t = t &+ h
+        h = h - 1
+    }
+    return t
+}
+
+fun upInclusive(from: Int, to: Int) -> Int {
+    var t = 0
+    var i = from
+    while i <= to {
+        t = t &* 31 &+ i
+        i = i + 1
+    }
+    return t
+}
+
+fun upUnsigned(from: UInt64, to: UInt64) -> UInt64 {
+    var t: UInt64 = 0
+    var i = from
+    while i < to {
+        t = t &* 3 &+ i
+        i = i + 1
+    }
+    return t
+}
+
+fun downUnsignedInclusive(from: UInt64, to: UInt64) -> UInt64 {
+    var t: UInt64 = 0
+    var i = from
+    while i >= to {
+        t = t &+ i
+        if i == to {
+            return t
+        }
+        i = i - 1
+    }
+    return t
+}
+
+// Down to `Int.min`: `h >= min` always holds, so the loop leaves by its other exit after wrapping past the bound.
+fun pastTheEnd(steps: Int) -> Int {
+    let min = 0 - 9223372036854775807 - 1
+    var t = 0
+    var n = 0
+    var h = min + 3
+    while h >= min {
+        t = t &+ (h & 255)
+        n = n + 1
+        if n == steps {
+            return t
+        }
+        h = h &- 1
+    }
+    return t
+}
+
+// Up to `Int.max`, inclusive: the chunk's bound would pass the type's end, so its chunks run once each there.
+fun nearTheTop(count: Int) -> Int {
+    let max = 9223372036854775807
+    var t = 0
+    var i = max - count
+    while i <= max {
+        t = t &+ (i & 1023)
+        if i == max {
+            return t
+        }
+        i = i + 1
+    }
+    return t
+}
+
+// The loop ends by another exit, a found element, inside a chunk.
+fun findDown(a: Array<Int>, lo: Int, want: Int) -> Int {
+    var h = a.count - 1
+    while h >= lo {
+        if a[h] == want {
+            return h
+        }
+        h = h - 1
+    }
+    return -1
+}
+
+fun main() {
+    var a: Array<Int> = []
+    var i = 0
+    while i < 5000 {
+        a.append((i &* 2654435761) % 1000003)
+        i = i + 1
+    }
+    print(down(a: a, lo: 0))
+    print(" ")
+    print(down(a: a, lo: 4990))
+    print(" ")
+    print(down(a: a, lo: 5000))
+    print(" ")
+    print(downStrict(n: 3000, lo: -5))
+    print(" ")
+    print(upInclusive(from: -10, to: 2500))
+    print(" ")
+    print(upInclusive(from: 7, to: 6))
+    print(" ")
+    print(upUnsigned(from: 3, to: 4000))
+    print(" ")
+    print(downUnsignedInclusive(from: 2600, to: 0))
+    print(" ")
+    print(pastTheEnd(steps: 2005))
+    print(" ")
+    print(nearTheTop(count: 1500))
+    print(" ")
+    print(findDown(a: a, lo: 0, want: a[17]))
+    print(" ")
+    print(findDown(a: a, lo: 100, want: a[17]))
+    print("\n")
+}

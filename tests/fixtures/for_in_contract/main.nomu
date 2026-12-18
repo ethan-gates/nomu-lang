@@ -1,0 +1,74 @@
+// The contract of an array loop (task 117.1.4): built optimized, `for x in xs` is the compare, the load and the step,
+// with no bounds check and no overflow check. This module indexes no array and adds with `&+`, so its object
+// references neither trap. `for_in_contract_control` is the control: an index read and a `+` that keep theirs.
+
+struct P {
+    let a: Int
+    let b: Double
+}
+
+fun sumInts(xs: Array<Int>) -> Int {
+    var t = 0
+    for x in xs {
+        t = t &+ x
+    }
+    return t
+}
+
+fun sumDoubles(xs: Array<Double>) -> Double {
+    var t = 0.0
+    for x in xs {
+        t = t + x
+    }
+    return t
+}
+
+fun sumFields(ps: Array<P>) -> Int {
+    var t = 0
+    for p in ps {
+        t = t &+ p.a
+    }
+    return t
+}
+
+fun countAll<T>(xs: Array<T>) -> Int {
+    var n = 0
+    for x in xs {
+        n = n &+ 1
+    }
+    return n
+}
+
+fun pairs(xs: Array<Int>) -> Int {
+    var n = 0
+    for a in xs {
+        for b in xs {
+            n = n &+ a &* b
+        }
+    }
+    return n
+}
+
+fun firstOver(xs: Array<Int>, limit: Int) -> Int {
+    for x in xs {
+        if x > limit {
+            return x
+        }
+    }
+    return -1
+}
+
+fun main() {
+    print(sumInts(xs: [1, 2, 3, 4]))
+    print(" ")
+    print(sumDoubles(xs: [0.5, 1.5]))
+    print(" ")
+    print(sumFields(ps: [P(a: 3, b: 0.5), P(a: 4, b: 1.5)]))
+    print(" ")
+    print(countAll(xs: ["a", "b", "c"]))
+    print(" ")
+    print(pairs(xs: [1, 2, 3]))
+    print(" ")
+    print(firstOver(xs: [1, 5, 9], limit: 4))
+    print("\n")
+}

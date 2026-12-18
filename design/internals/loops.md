@@ -7,9 +7,9 @@ on its own terms.
 
 **Decisions (2026-08-03).** One pre-tested `while` loop (no `loop`/`repeat` alternate form);
 `break` + `continue` (innermost only, no labels); a fiber or task started in a loop has no per-iteration join
-(below). Keywords added: **`while`, `break`, `continue`**. **`for … in`** is agreed and waits on associated types:
-`for x in e` over a `Sequence`, ranges `a..<b` (`plans/tasks/117-loop-improvements.md` 117.1,
-`plans/tasks/118-associated-types.md`), lowered to this `while`; keyword **`for`**.
+(below). Keywords added: **`while`, `break`, `continue`**, and **`for`** for **`for … in`**, built: `for x in e` over a
+`Sequence`, ranges `a..<b` (`plans/tasks/117-loop-improvements.md` 117.1, `plans/tasks/118-associated-types.md`),
+lowered to this `while` (below).
 
 Guiding principle (from `syntax.md`): **one canonical way to write each thing.** Resist a second
 loop form for occasional convenience. Performance is a first-class goal — the lowering must give
@@ -41,11 +41,31 @@ construct. Rationale:
 
 - **`while` is the irreducible loop.** Every other loop is sugar over it. "One canonical way"
   argues against also adding `loop { }` (write `while true`) or a C-style `for(;;)`.
-- **`for … in …` is deferred — Decided (2026-08-03).** A `for` loop iterates a *sequence*, which needs a
-  Range type or an iterator interface — and Nomu has no collections/iterator protocol yet (that
-  is post-GC stdlib work). Adding `for … in` now would drag in that whole surface prematurely.
-  The `in` keyword is **already reserved** in the lexer, so `for x in a..<b` stays open for when
-  iterators exist. Until then, a counted loop is `var i = 0; while i < n { …; i += 1 }`.
+- **`for … in …` waited for an iterator protocol — Decided (2026-08-03).** A `for` loop iterates a *sequence*,
+  which needs a Range type or an iterator interface. Both now exist (the prelude's `Iterator` and `Sequence`), and
+  `for` is built on them: see "`for … in`" below.
+
+**`for … in`.** `for x in e { body }` iterates a `Sequence`. `e` is evaluated once; `x` is a `let` of its
+`Element`, bound afresh on each pass (a closure in the body captures that pass's value) and scoped to the body. An
+iterator is no sequence: a type that is its own iterator, as a channel is, returns itself from `iterator()`. The
+checker lowers it to `while` (`ForLoops`):
+
+```
+let $seq = e
+var $it = $seq.iterator()
+while true {
+    switch $it.next() {
+    case .some(let x): body
+    case .none: break
+    }
+}
+```
+
+A `break` or `continue` in the body is the `while`'s, since a `switch` is no target of either. An array loop
+iterates the array's value at the loop's start: a mutation of the array in the body (a write to its buffer,
+`c-types.md` §3) copies it once, and the loop goes on over the old elements. The loop's iterator holds the array
+without marking it shared where it can (borrowed, or lent from a reachable place, `c-types.md` §3.5), so a mutation
+after the loop writes in place.
 
 **Control flow inside the body:** `break` and `continue`. **Decided (2026-08-03).** `break`
 exits the innermost loop; `continue` skips to the next iteration.

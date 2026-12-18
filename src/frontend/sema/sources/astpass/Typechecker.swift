@@ -262,6 +262,8 @@ public struct Typechecker {
             if let elseBody = s.elseBody { checkBlock(elseBody, lets: lets) }
         case .whileStmt(let s):
             checkBlock(s.body, lets: lets)
+        case .forStmt(let s):
+            checkBlock(s.body, lets: lets.union([s.name]))   // the loop variable is a `let`
         case .switchStmt(let sw):
             for arm in sw.cases {
                 var innerLets = lets

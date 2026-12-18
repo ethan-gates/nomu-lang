@@ -1,0 +1,36 @@
+// A struct with its own `..<`, an interface requiring one, and functions over ranges, all `package`, for the importing
+// module to call across the boundary.
+
+package struct Day {
+    let n: Int
+
+    static fun ..<(lhs: Day, rhs: Day) -> Int {
+        return rhs.n - lhs.n
+    }
+}
+
+package interface Spans {
+    static fun ..<(lhs: Self, rhs: Self) -> Int
+}
+
+extension Day: Spans {}
+
+package fun width<T: Spans>(a: T, b: T) -> Int {
+    return a..<b
+}
+
+package fun firstHalf(n: Int) -> Range {
+    return 0..<n / 2
+}
+
+package fun total(r: Range) -> Int {
+    var it = r.iterator()
+    var t = 0
+    while true {
+        switch it.next() {
+        case .some(let v): t += v
+        case .none: return t
+        }
+    }
+    return t
+}

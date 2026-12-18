@@ -111,6 +111,26 @@ final class LexerTests: XCTestCase {
         XCTAssertEqual(kinds, [.ident("a"), .ident("b"), .eof])
     }
 
+    // `for` is a keyword; `in` already was.
+    func testForKeyword() {
+        XCTAssertEqual(lex("for x in xs"), [.kwFor, .ident("x"), .kwIn, .ident("xs"), .eof])
+        XCTAssertEqual(lex("fore form"), [.ident("fore"), .ident("form"), .eof])
+    }
+
+    // `..<` is one token, after a number too (`0..<n`, where `0.` would be a malformed number). `..` and `...` are
+    // reported and read as `..<`.
+    func testRangeToken() {
+        XCTAssertEqual(lex("0..<n"), [.intLit(0), .dotDotLt, .ident("n"), .eof])
+        XCTAssertEqual(lex("a ..< b.c"), [.ident("a"), .dotDotLt, .ident("b"), .dot, .ident("c"), .eof])
+        XCTAssertEqual(lex("1.5..<2.5"), [.doubleLit(1.5), .dotDotLt, .doubleLit(2.5), .eof])
+        for src in ["0..5", "0...5"] {
+            let diags = DiagnosticSink()
+            var lexer = Lexer(src, diagnostics: diags)
+            XCTAssertEqual(lexer.tokenize().map(\.kind), [.intLit(0), .dotDotLt, .intLit(5), .eof])
+            XCTAssertTrue(diags.hasErrors, src)
+        }
+    }
+
     // An unterminated string reports and returns what it read, up to EOF.
     func testUnterminatedStringRecovers() {
         let diags = DiagnosticSink()

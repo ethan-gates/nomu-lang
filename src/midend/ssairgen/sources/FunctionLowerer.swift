@@ -39,6 +39,9 @@ final class FunctionLowerer {
 
     private struct LoopCtx { let header: Int; let exit: Int }
     private var loopStack: [LoopCtx] = []
+    // The lends of the `for` loops over arrays being lowered, innermost last (`lowerLoopSequence`): each ends after
+    // its loop, and every one of them before a `return` inside them.
+    private var loopLends: [[Lend]] = []
     private var lastSpan: Span
 
     private var fiberArgCounter = 0
@@ -198,6 +201,18 @@ final class FunctionLowerer {
     }
 
     private func addPred(_ block: Int, _ pred: Int) { preds[block, default: []].append(pred) }
+
+    // End the current block with a branch to `target`, adding the edge. A block nothing reaches (sealed, with no
+    // predecessor: every path into the join of an `if` or `switch` returned, broke or continued first) ends in
+    // `unreachable` instead, so `target` takes no edge from it and its φs read nothing there.
+    private func branch(to target: Int, _ span: Span) {
+        if curId != entryId, sealed.contains(curId), preds[curId, default: []].isEmpty {
+            terminate(.unreachable, span)
+            return
+        }
+        terminate(.br(target: target, args: []), span)
+        addPred(target, curId)
+    }
     private func seal(_ block: Int) { sealed.insert(block) }
     private var terminated: Bool { bbs[curId]?.term != nil }
 
@@ -276,6 +291,7 @@ final class FunctionLowerer {
                 guard let v = lowerCopied(e) else { return }
                 rv = v
             }
+            for lends in loopLends.reversed() { endLends(lends, stmt.span) }
             terminate(.ret(rv), stmt.span)
 
         case .ifStmt(let cond, let then, let els):
@@ -286,13 +302,11 @@ final class FunctionLowerer {
 
         case .breakStmt:
             guard let loop = loopStack.last else { fail("break outside a loop", stmt.span); return }
-            terminate(.br(target: loop.exit, args: []), stmt.span)
-            addPred(loop.exit, curId)
+            branch(to: loop.exit, stmt.span)
 
         case .continueStmt:
             guard let loop = loopStack.last else { fail("continue outside a loop", stmt.span); return }
-            terminate(.br(target: loop.header, args: []), stmt.span)
-            addPred(loop.header, curId)
+            branch(to: loop.header, stmt.span)
 
         case .switchStmt(let sw):
             lowerSwitch(sw, stmt.span)
@@ -413,12 +427,12 @@ final class FunctionLowerer {
 
         seal(thenB); curId = thenB
         lowerBlock(then)
-        if !terminated { terminate(.br(target: mergeB, args: []), span); addPred(mergeB, curId) }
+        if !terminated { branch(to: mergeB, span) }
 
         if let els = els, let elseB = elseB {
             seal(elseB); curId = elseB
             lowerBlock(els)
-            if !terminated { terminate(.br(target: mergeB, args: []), span); addPred(mergeB, curId) }
+            if !terminated { branch(to: mergeB, span) }
         }
 
         seal(mergeB); curId = mergeB
@@ -444,7 +458,7 @@ final class FunctionLowerer {
         seal(rhsB); curId = rhsB
         guard let rv = lowerExpr(r) else { return nil }
         write(name, curId, rv)
-        terminate(.br(target: mergeB, args: []), span); addPred(mergeB, curId)
+        branch(to: mergeB, span)
 
         seal(mergeB); curId = mergeB
         return read(name, mergeB)
@@ -457,7 +471,7 @@ final class FunctionLowerer {
     // approach owns.
     private func lowerWhile(cond: NOIRExpr, body: [NOIRStmt], span: Span) {
         let headerB = newBlock()
-        terminate(.br(target: headerB, args: []), span); addPred(headerB, curId)
+        branch(to: headerB, span)
 
         curId = headerB                                   // header unsealed: back-edge pred still unknown
         guard let condV = lowerExpr(cond) else { return }
@@ -469,9 +483,7 @@ final class FunctionLowerer {
         seal(bodyB); curId = bodyB
         loopStack.append(LoopCtx(header: headerB, exit: exitB))
         lowerBlock(body)
-        if !terminated {
-            terminate(.br(target: headerB, args: []), span); addPred(headerB, curId)
-        }
+        if !terminated { branch(to: headerB, span) }
         loopStack.removeLast()
 
         seal(headerB)                                     // both preds (entry + back-edge) now known
@@ -1111,6 +1123,13 @@ final class FunctionLowerer {
         }
         // An unchecked index read as a value elsewhere than `lowerIndex` (a place's operand) is the index itself.
         if case .varRef(NOIRExpr.uncheckedIndex) = callee.kind, args.count == 1 { return lowerExpr(args[0].value) }
+        if case .varRef(NOIRExpr.loopSequence) = callee.kind, args.count == 2, case .boolLit(let writes) = args[1].value.kind {
+            return lowerLoopSequence(args[0].value, bodyWrites: writes)
+        }
+        if case .varRef(NOIRExpr.loopSequenceEnd) = callee.kind {
+            endLends(loopLends.popLast() ?? [], span)
+            return nil
+        }
         let kind: SSACallKind
         if case .varRef(let name) = callee.kind, !isLocalName(name) {
             kind = .direct(name)                                   // a global function / builtin
@@ -1188,6 +1207,25 @@ final class FunctionLowerer {
         default:
             break
         }
+    }
+
+    // The array a `for` loop's iterator holds (`NOIRExpr.loopSequence`). Read from a place other code can reach, it is
+    // lent until the loop ends, so a mutation through the place copies it first. Otherwise, when the body writes
+    // nothing it is read from, the iterator holds it with no mark: only the body could change it, and a move out of
+    // it is a last use, after which the loop never reads again. Otherwise it is copied, which marks it shared.
+    private func lowerLoopSequence(_ e: NOIRExpr, bodyWrites: Bool) -> SSAValue? {
+        var lends: [Lend] = []
+        defer { loopLends.append(lends) }
+        if readsReachablePlace(e, receiverRoot: nil) {
+            guard let v = lowerExpr(e) else { return nil }
+            lendBuffers(v, &lends, e.span)
+            return v
+        }
+        return bodyWrites ? lowerCopied(e) : lowerExpr(e)
+    }
+
+    private func endLends(_ lends: [Lend], _ span: Span) {
+        for l in lends.reversed() { emitVoid(.unlend(l.buffer, token: l.token), span) }
     }
 
     // Emit `call`, its result typed `type` (none when void), then `after`, then end `lends`.
@@ -1477,7 +1515,7 @@ final class FunctionLowerer {
                 bind(binding.name, pv, arm.span)
             }
             lowerBlock(arm.body)
-            if !terminated { terminate(.br(target: mergeB, args: []), arm.span); addPred(mergeB, curId) }
+            if !terminated { branch(to: mergeB, arm.span) }
         }
 
         seal(defaultB); curId = defaultB; terminate(.unreachable, span)

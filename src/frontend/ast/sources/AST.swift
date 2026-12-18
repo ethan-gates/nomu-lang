@@ -460,7 +460,7 @@ public enum OperatorFunction {
     static let binary: [String: String] = [
         "+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem", "&": "and", "|": "or", "^": "xor",
         "<<": "shl", ">>": "shr", "==": "eq", "!=": "ne", "<": "lt", ">": "gt", "<=": "le", ">=": "ge",
-        "&+": "wrapAdd", "&-": "wrapSub", "&*": "wrapMul", "&<<": "maskShl", "&>>": "maskShr",
+        "&+": "wrapAdd", "&-": "wrapSub", "&*": "wrapMul", "&<<": "maskShl", "&>>": "maskShr", "..<": "range",
     ]
     static let prefix: [String: String] = ["-": "neg", "!": "not", "~": "compl"]
     // The compound assignments, which a type defines as instance functions (`fun +=(rhs: Vec)`) that change `self`,
@@ -579,6 +579,7 @@ public enum Stmt {
     case ret(Expr?, span: Span)
     case ifStmt(IfStmt)
     case whileStmt(WhileStmt)
+    case forStmt(ForStmt)
     case breakStmt(span: Span)
     case continueStmt(span: Span)
     case switchStmt(SwitchStmt)
@@ -605,6 +606,20 @@ public struct WhileStmt {
 
     public init(cond: Expr, body: Block, span: Span) {
         self.cond = cond; self.body = body; self.span = span
+    }
+}
+
+// `for <name> in <sequence> { body }` (`loops.md`): `sequence` conforms to `Sequence`, and `name` is a `let` of its
+// `Element`, bound afresh on each pass.
+public struct ForStmt {
+    public let name: String
+    public let sequence: Expr
+    public let sequenceSpan: Span
+    public let body: Block
+    public let span: Span
+
+    public init(name: String, sequence: Expr, sequenceSpan: Span, body: Block, span: Span) {
+        self.name = name; self.sequence = sequence; self.sequenceSpan = sequenceSpan; self.body = body; self.span = span
     }
 }
 
@@ -712,6 +727,7 @@ public enum BinOp: Equatable, Codable {
     case shl, shr                  // smart shifts: a count at or past the width gives 0 (or the sign), a negative one shifts back
     case maskShl, maskShr          // `&<< &>>`: the count masked to the width
     case and, or   // logical && / || — short-circuit; lowered to branches in SSAIRgen
+    case range     // `..<`: always a call of an operator function (`Int`'s makes a `Range`), with no machine operation
 
     // The operator as a program writes it.
     public var spelling: String {
@@ -739,6 +755,7 @@ public enum BinOp: Equatable, Codable {
         case .maskShr: return "&>>"
         case .and: return "&&"
         case .or: return "||"
+        case .range: return "..<"
         }
     }
 }

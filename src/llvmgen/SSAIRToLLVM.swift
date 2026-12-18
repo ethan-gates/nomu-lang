@@ -49,6 +49,9 @@ final class SSAIRToLLVM {
     // type's shape ordinal are recorded so the collector updates its managed words in place. `shapedSlots`
     // maps the slot's SSA id → its type; `slotRoot` maps a slot or slot-derived address → the slot.
     var shapedSlots: [Int: Type] = [:]
+    // The current function's array element addresses (`elementAddr` results): a load through one is tagged as an
+    // element access (`LLVMGen.tagArrayElement`).
+    private var elementAddresses: Set<Int> = []
     var slotRoot = RecordedSlots()
     var shapedSlotLive: ShapedLiveness?            // liveness of the recorded slots and their derived addresses
     // φ incomings, deferred until every block's instructions are lowered: a branch argument may be
@@ -1108,7 +1111,15 @@ final class SSAIRToLLVM {
     // Store `value` at `addr` in the element buffer `buf`. A value held by buffer is copied, as an erased field store
     // is, and the buffer remembered; a synchronous copy has no safepoint, so both pointers are cast for it.
     func storeArrayElement(_ buf: LLVMValueRef, _ addr: LLVMValueRef, _ value: SSAValue, _ elem: Type, _ span: Span) {
-        guard heldByBuffer(elem) else { e.storeField(buf, addr, val(value), type: elem); return }
+        guard heldByBuffer(elem) else {
+            e.storeField(buf, addr, val(value), type: elem)
+            // A plain store (no barrier call after it) is tagged as an element access (`LLVMGen.tagArrayElement`).
+            if let last = LLVMGetLastInstruction(LLVMGetInsertBlock(b)), LLVMIsAStoreInst(last) != nil,
+               LLVMGetOperand(last, 1) == addr {
+                e.tagArrayElement(last)
+            }
+            return
+        }
         guard let size = erasedTypeSize(elem, span) else { return }
         let (memcpy, mty) = e.runtimeFn("memcpy", ret: e.i8ptr, params: [e.i8ptr, e.i8ptr, e.i64], varArg: false)
         var src = val(value)
@@ -1234,6 +1245,7 @@ final class SSAIRToLLVM {
         curChecksStack = checksStack(f)
         values = [:]; blockMap = [:]; blocksById = [:]; selectOptions = [:]; selectSlots = [:]; pendingIncomings.removeAll(keepingCapacity: true)
         shapedHome = [:]; shapedLive = nil; shapedSlots = [:]; slotRoot = RecordedSlots(); shapedSlotLive = nil
+        elementAddresses = []
         curVWTParams = [:]; curPWTParams = [:]; curSretParam = nil; curReturnType = nil; curSelfOwnerId = nil
         curDictionary = nil; curDictionaryWords = []; curSizes = [:]; curAligns = [:]
         curProducerSave = nil; curBackEdges = [:]; headerSaveSlot = [:]; curBlockId = -1
@@ -1852,7 +1864,9 @@ final class SSAIRToLLVM {
                 return
             }
             guard let rt = ty(r.type, span) else { return }
-            define(inst, loadReloading(val(addr), r.type, rt))
+            let loaded = loadReloading(val(addr), r.type, rt)
+            if elementAddresses.contains(addr.id), LLVMIsALoadInst(loaded) != nil { e.tagArrayElement(loaded) }
+            define(inst, loaded)
         case .store(let addr, let value):
             // An erased value (`.typeParam`, or a composed `.generic`) is held by a buffer pointer, so a
             // store of one is a VWT-sized copy from the source buffer into the destination — the write dual
@@ -1875,6 +1889,7 @@ final class SSAIRToLLVM {
         case .fieldAddr(let base, let idx):
             define(inst, fieldSlotAddr(base, idx, span))
         case .elementAddr(let base, let index):
+            if let r = inst.result { elementAddresses.insert(r.id) }
             define(inst, EgressArrays.elementAddr(self, base, index, inst.result!.type, span))
         case .arrayLen(let arr):
             define(inst, EgressArrays.count(self, val(arr)))
@@ -2081,6 +2096,8 @@ final class SSAIRToLLVM {
                 e.fail("7.2.3: bitwise, shift and wrapping operators are not valid on Double", span); return lv
             case .and, .or:
                 e.fail("logical '&&'/'||' are lowered to branches in SSAIRgen; none should reach the egress", span); return lv
+            case .range:
+                e.fail("'..<' is a call of an operator function; none should reach the egress", span); return lv
             }
         }
         // Integer path: signed for Int, unsigned for UInt8/UInt64 — differing on overflow, div/rem, `>>`, and
@@ -2105,6 +2122,8 @@ final class SSAIRToLLVM {
             return LLVMBuildICmp(b, pred, lv, rv, "cmp")
         case .and, .or:
             e.fail("logical '&&'/'||' are lowered to branches in SSAIRgen; none should reach the egress", span); return lv
+        case .range:
+            e.fail("'..<' is a call of an operator function; none should reach the egress", span); return lv
         }
     }
 
@@ -3043,6 +3062,7 @@ final class SSAIRToLLVM {
         case "readLine": return EgressBuiltins.emitReadLine(self)
         case "__array_count_int": return EgressArrays.count(self, val(args[0]))
         case "__arraySet":    return EgressArrays.emitArraySet(self, args, span)
+        case "__arraySetUnique": return EgressArrays.emitArraySetUnique(self, args, span)
         case "__arrayAppend": return EgressArrays.emitArrayAppend(self, args, span)
         case "__arrayUnique": return EgressArrays.emitArrayUnique(self, args, span)
         // Unsafe raw memory (task 125). RawPtr / Ptr<T> are addrspace(0) i8ptr words; load/store/advance

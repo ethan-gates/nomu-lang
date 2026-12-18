@@ -17,31 +17,40 @@ import Foundation
 // The decls a `.bir` carries, with a format version. Regenerated per build, so a version mismatch
 // invalidates a stale file rather than needing migration (as with the `.nmi`).
 // NOIR is not `Equatable`, so neither is this; round-tripping is checked by byte-identity of a re-serialize.
+//
+// `decls` are the generic templates and their closure. `inlinable` are the non-generic bodies an importer may
+// inline (task 182): each fits the `Inline` pass's caps in the producer's SSAIR, with the module's non-exported
+// functions it calls, which fit too. A method ships inside its type's declaration, which carries the type's fields
+// and only the shipped methods.
 public struct BIRFile: Codable {
     public var version: UInt64
     public var decls: [NOIRDecl]
-    public init(version: UInt64 = birFormatVersion, decls: [NOIRDecl]) {
-        self.version = version; self.decls = decls
+    public var inlinable: [NOIRDecl]
+    public init(version: UInt64 = birFormatVersion, decls: [NOIRDecl], inlinable: [NOIRDecl] = []) {
+        self.version = version; self.decls = decls; self.inlinable = inlinable
     }
 }
 
 // The `.bir` schema version. Bump on a NOIR-serialization change; build-internal and regenerated.
-public let birFormatVersion: UInt64 = 1
+public let birFormatVersion: UInt64 = 2
 
-// Serialize a producer's shipped generic bodies to `.bir` text. Deterministic (sorted keys), so a byte
+// Serialize a producer's shipped bodies to `.bir` text. Deterministic (sorted keys), so a byte
 // diff tracks a real body change (the incremental-cache lever, task 172).
-public func serializeBIR(_ decls: [NOIRDecl]) -> String {
+public func serializeBIR(_ decls: [NOIRDecl], inlinable: [NOIRDecl] = []) -> String {
     let enc = JSONEncoder()
     enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-    guard let data = try? enc.encode(BIRFile(decls: decls)) else { return "" }
+    guard let data = try? enc.encode(BIRFile(decls: decls, inlinable: inlinable)) else { return "" }
     return String(decoding: data, as: UTF8.self) + "\n"
 }
 
-// Parse a `.bir` back to its decls (the consumer side). Returns nil on malformed input or a version
-// mismatch, which fails the consumer's compile.
-public func parseBIR(_ text: String) -> [NOIRDecl]? {
+// Parse a `.bir` (the consumer side). Returns nil on malformed input or a version mismatch, which fails the
+// consumer's compile.
+public func parseBIRFile(_ text: String) -> BIRFile? {
     guard let data = text.data(using: .utf8),
           let file = try? JSONDecoder().decode(BIRFile.self, from: data),
           file.version == birFormatVersion else { return nil }
-    return file.decls
+    return file
 }
+
+// The generic templates of a `.bir`.
+public func parseBIR(_ text: String) -> [NOIRDecl]? { parseBIRFile(text)?.decls }

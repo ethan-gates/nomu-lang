@@ -3,7 +3,9 @@ import ast
 import support
 // Operators on user types: `a + b`, where an operand is a struct, enum or class, is a call of an operator function
 // one of the operands' types declares (`static fun +(lhs: Vec, rhs: Vec) -> Vec`, `Sema.operatorFuncs`). An
-// operator on two scalars keeps the built-in rules (`TypeChecks`); `&&` and `||` are built in on `Bool` only.
+// operator on two scalars keeps the built-in rules (`TypeChecks`), but for `..<`, which has no machine operation: on
+// two scalars it calls their declarations' functions (`Int`'s, in the prelude). `&&` and `||` are built in on
+// `Bool` only.
 //
 // The lookup is linear in the expression's size (`syntax.md` §3, Operators):
 //   • The candidates are the operator functions of the two operand types, and only those.
@@ -18,8 +20,9 @@ enum OperatorCalls {
     // A binary operator other than `&&` and `||`.
     static func checkBinary(_ s: inout Sema, _ op: BinOp, _ l: Expr, _ r: Expr, expected: Type?, at span: Span) -> NOIRExpr {
         // A value op produces its operand type, so on scalars an expected type flows into both operands: `let b:
-        // UInt8 = 5 + 3` types its literals as UInt8. A comparison yields Bool, so its context says nothing of them.
-        let operandExpected: Type? = TypeChecks.isComparisonOp(op) ? nil : expected
+        // UInt8 = 5 + 3` types its literals as UInt8. A comparison yields Bool, and `..<` a range, so their context
+        // says nothing of them.
+        let operandExpected: Type? = TypeChecks.isComparisonOp(op) || op == .range ? nil : expected
         var lhs: NOIRExpr
         var rhs: NOIRExpr
         // A leading-dot case opposite a user type takes its enum from that type's candidates, so the other side is
@@ -32,14 +35,16 @@ enum OperatorCalls {
             rhs = NOIRGen.checkExpr(&s, r, expected: leadingDotCase(r) != nil && leadingDotCase(l) == nil
                 ? leadingDotType(&s, op, r, other: lhs.type, at: 1) ?? operandExpected : operandExpected)
         }
-        if isUserOperand(lhs.type) || isUserOperand(rhs.type) {
+        if isUserOperand(lhs.type) || isUserOperand(rhs.type) || op == .range {
             return callBinary(&s, op, lhs, rhs, sources: (l, r), at: span)
         }
         // Two scalars: the built-in rules. A bare integer literal opposite a UInt8 or UInt64 operand adopts its
         // type, so `b + 1` and `b << 2` need no conversion.
         (lhs, rhs) = TypeChecks.adoptUInt8Literal(op, lhs, rhs)
         let type = TypeChecks.binaryResult(s, op, lhs, rhs, at: span)
-        return NOIRExpr(type: type, span: span, kind: .binary(op, lhs, rhs))
+        let e = NOIRExpr(type: type, span: span, kind: .binary(op, lhs, rhs))
+        TypeChecks.checkConstantOverflow(s, e)
+        return e
     }
 
     // A prefix operator on a user type, its operand already checked: a call of the operand type's one-parameter
@@ -85,10 +90,12 @@ enum OperatorCalls {
         var requirement: (onType: Type, method: String)? = nil
     }
 
-    // The functions of `op` taking `arity` parameters that the user types among `types` declare, each type once.
+    // The functions of `op` taking `arity` parameters that the user types among `types` declare, each type once. With
+    // no user type among them, the scalars' declarations take their place (`..<` on two scalars).
     private static func candidates(_ s: inout Sema, _ op: String, arity: Int, types: [Type]) -> [Candidate] {
         var out: [Candidate] = []
         var seen: Set<String> = []
+        let scalars = !types.contains(where: isUserOperand)
         for t in types {
             let owner: String, args: [Type]
             switch t {
@@ -110,7 +117,9 @@ enum OperatorCalls {
             case .array(let e):
                 guard let decl = s.arrayDecl else { continue }
                 (owner, args) = (decl, [e])
-            default: continue
+            default:
+                guard scalars, let decl = s.scalarDecl(t) else { continue }
+                (owner, args) = (decl, [])
             }
             guard seen.insert(owner).inserted else { continue }
             let subst = args.isEmpty ? [:] : GenericInference.genericSubst(&s, owner, args)
@@ -170,7 +179,8 @@ enum OperatorCalls {
             let owners = matches.map { "'\(ownerName($0.symbol))'" }.joined(separator: " and ")
             s.diags.error("operator '\(spelling)' on \(pair) matches a function in each of \(owners)", at: span)
         } else if all.isEmpty {
-            let users = [lhs.type, rhs.type].filter(isUserOperand).map(shown)
+            let named = [lhs.type, rhs.type].filter(isUserOperand)
+            let users = (named.isEmpty ? [lhs.type, rhs.type] : named).map(shown)
             if Set(users).count == 1 {
                 s.diags.error("'\(users[0])' has no operator function '\(spelling)'", at: span)
             } else {

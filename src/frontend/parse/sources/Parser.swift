@@ -552,7 +552,7 @@ public struct Parser {
         .eqEq: "==", .bangEq: "!=", .lt: "<", .gt: ">", .ltEq: "<=", .gtEq: ">=", .bang: "!", .tilde: "~",
         .plusEq: "+=", .minusEq: "-=", .starEq: "*=", .slashEq: "/=", .percentEq: "%=", .ampEq: "&=", .pipeEq: "|=",
         .caretEq: "^=", .ampPlus: "&+", .ampMinus: "&-", .ampStar: "&*", .ampPlusEq: "&+=", .ampMinusEq: "&-=",
-        .ampStarEq: "&*=",
+        .ampStarEq: "&*=", .dotDotLt: "..<",
     ]
 
     // MARK: - Fields and params
@@ -789,6 +789,7 @@ public struct Parser {
         case .kwReturn: return parseReturn()
         case .kwIf:     return parseIfStmt()
         case .kwWhile:  return parseWhileStmt()
+        case .kwFor:    return parseForStmt()
         case .kwBreak:  let s = currentSpan; advance(); return .breakStmt(span: s)
         case .kwContinue: let s = currentSpan; advance(); return .continueStmt(span: s)
         case .kwSwitch: return parseSwitchStmt()
@@ -810,6 +811,27 @@ public struct Parser {
         let cond = parseExpr()
         let body = parseBlock()
         return .whileStmt(WhileStmt(cond: cond, body: body, span: spanFrom(start)))
+    }
+
+    // for <name> in <sequence> { body }  — the loop over a `Sequence` (`loops.md`).
+    private mutating func parseForStmt() -> Stmt {
+        let start = currentSpan
+        expect(.kwFor)
+        // The loop variable is a name. Anything else is reported once, and skipped to the `in`.
+        var name = "<error>"
+        if case .ident(let n) = currentKind {
+            name = n
+            advance()
+        } else {
+            error("expected the loop variable's name after 'for', got \(currentKind)")
+            while !check(.kwIn) && !check(.lBrace) && !check(.rBrace) && !check(.eof) { advance() }
+        }
+        expect(.kwIn)
+        let sequenceStart = currentSpan
+        let sequence = parseExpr()
+        let sequenceSpan = spanFrom(sequenceStart)
+        let body = parseBlock()
+        return .forStmt(ForStmt(name: name, sequence: sequence, sequenceSpan: sequenceSpan, body: body, span: spanFrom(start)))
     }
 
     // fiber f(x)  — starts a fiber over a call; sema requires the call.
@@ -1029,15 +1051,31 @@ public struct Parser {
         return lhs
     }
 
-    // Precedence chain, loosest to tightest binding: `||` < `&&` < comparison < `|` < `^` < `&` <
+    // Precedence chain, loosest to tightest binding: `||` < `&&` < comparison < `..<` < `|` < `^` < `&` <
     // shift < additive < multiplicative < unary prefix < postfix. Bitwise and shift bind tighter than
     // comparison (Go-style), so `x & mask == 0` reads as `(x & mask) == 0`, not the C footgun.
     private mutating func parseComparison() -> Expr {
         let start = currentSpan
-        var lhs = parseBitOr()
+        var lhs = parseRange()
         while let op = comparisonOp() {
             advance()
-            lhs = .binary(op, lhs, parseBitOr(), span: spanFrom(start))
+            lhs = .binary(op, lhs, parseRange(), span: spanFrom(start))
+        }
+        return lhs
+    }
+
+    // `..<`, the half-open range: `0..<n - 1` is `0..<(n - 1)`, and `0..<n == r` is `(0..<n) == r`. It does not
+    // chain: a second `..<` is an error, the third operand read for recovery.
+    private mutating func parseRange() -> Expr {
+        let start = currentSpan
+        var lhs = parseBitOr()
+        guard check(.dotDotLt) else { return lhs }
+        advance()
+        lhs = .binary(.range, lhs, parseBitOr(), span: spanFrom(start))
+        while check(.dotDotLt) {
+            error("'..<' does not chain: parenthesize one range")
+            advance()
+            lhs = .binary(.range, lhs, parseBitOr(), span: spanFrom(start))
         }
         return lhs
     }

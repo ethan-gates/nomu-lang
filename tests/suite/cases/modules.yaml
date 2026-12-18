@@ -273,3 +273,85 @@ cases:
     fixture: tests/fixtures/module_foreign_type_unnamed
     compile:
       expect_error: "'Point' is defined in module"
+
+  # Cross-module inlining (task 182): a release build inlines the small bodies its dependencies ship, here a range loop
+  # and `String.count` and `byte(at:)` from the prelude, and a library's mutating method and function. The importing
+  # object calls none of them and defines none: a call the inliner leaves (a recursive function, a private callee inside
+  # a spliced body) binds to the library's one copy, and a function too large to ship stays a call. A debug build, and
+  # a release one with `inline_imports: false`, keep every call. The stress leg collects every 4096 bytes.
+  - name: inline-imports-release
+    fixture: tests/fixtures/inline_imports
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "910698096645 639 42 20 300 75\n"
+    object_references:
+      - pattern: "RangeIterator4next"
+        max: 0
+      - pattern: "Range8iterator"
+        max: 0
+      - pattern: "Int.$range"
+        max: 0
+      - pattern: "String4byte"
+        max: 0
+      - pattern: "String5count"
+        max: 0
+      - pattern: "Counter4next"
+        max: 0
+      - pattern: "lib5twice"
+        max: 0
+      - pattern: "lib5depth"
+        min: 1
+      - pattern: "lib3mix"
+        min: 1
+    object_symbols:
+      - pattern: "lib5depth"
+        max: 0
+      - pattern: "Counter4next"
+        max: 0
+      - pattern: "RangeIterator4next"
+        max: 0
+    carriers: []
+
+  - name: inline-imports-release-stress
+    fixture: tests/fixtures/inline_imports
+    compile_settings:
+      optimize: true
+    run_settings:
+      gc_stress_bytes: 4096
+    expect:
+      stdout: "910698096645 639 42 20 300 75\n"
+    carriers: []
+
+  - name: inline-imports-release-off
+    fixture: tests/fixtures/inline_imports
+    compile_settings:
+      optimize: true
+      inline_imports: false
+    expect:
+      stdout: "910698096645 639 42 20 300 75\n"
+    object_references:
+      - pattern: "RangeIterator4next"
+        min: 1
+      - pattern: "String4byte"
+        min: 1
+      - pattern: "Counter4next"
+        min: 1
+      - pattern: "lib5twice"
+        min: 1
+    carriers: []
+
+  - name: inline-imports-debug
+    fixture: tests/fixtures/inline_imports
+    expect:
+      stdout: "910698096645 639 42 20 300 75\n"
+    object_references:
+      - pattern: "RangeIterator4next"
+        min: 1
+      - pattern: "String4byte"
+        min: 1
+      - pattern: "Counter4next"
+        min: 1
+      - pattern: "lib5twice"
+        min: 1
+    carriers: []

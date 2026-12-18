@@ -940,6 +940,33 @@ extension LLVMGen {
 
     // `!prof` branch weights on the conditional branch `br`: `taken` for its first successor, `notTaken` for its
     // second.
+    // Type-based alias metadata for array buffers (`c-types.md` §3.1): a buffer's header words (the header, the
+    // capacity and the count) and its elements are separate memory, since elements start after the header and every
+    // index is checked against the count. Tagging the accesses to each lets LLVM move a count or header load past an
+    // element store, and out of a loop that writes elements. An untagged access may alias anything, so whatever is
+    // not tagged (the copy-on-write bits' atomics, `memcpy`, the barriers) stays where it is.
+    func tagArrayHeader(_ access: LLVMValueRef) { setTBAA(access, header: true) }
+    func tagArrayElement(_ access: LLVMValueRef) { setTBAA(access, header: false) }
+
+    private func setTBAA(_ access: LLVMValueRef, header: Bool) {
+        if arrayTBAA == nil {
+            func string(_ s: String) -> LLVMMetadataRef { LLVMMDStringInContext2(ctx, s, s.utf8.count)! }
+            func node(_ ops: [LLVMMetadataRef?]) -> LLVMMetadataRef {
+                var ops = ops
+                return ops.withUnsafeMutableBufferPointer { LLVMMDNodeInContext2(ctx, $0.baseAddress, $0.count) }!
+            }
+            let zero = LLVMValueAsMetadata(LLVMConstInt(i64, 0, 0))
+            let root = node([string("nomu tbaa")])
+            let headerType = node([string("nomu array header"), root, zero])
+            let elementType = node([string("nomu array element"), root, zero])
+            arrayTBAA = (LLVMMetadataAsValue(ctx, node([headerType, headerType, zero])),
+                         LLVMMetadataAsValue(ctx, node([elementType, elementType, zero])))
+        }
+        guard let tags = arrayTBAA else { return }
+        let kind = "tbaa"
+        LLVMSetMetadata(access, LLVMGetMDKindIDInContext(ctx, kind, UInt32(kind.utf8.count)), header ? tags.header : tags.element)
+    }
+
     func setBranchWeights(_ br: LLVMValueRef, taken: UInt64, notTaken: UInt64) {
         let i32 = LLVMInt32TypeInContext(ctx)
         let tag = "branch_weights"

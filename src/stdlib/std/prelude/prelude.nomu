@@ -77,7 +77,8 @@ public struct Range: Sequence {
     }
 }
 
-// A range's iterator: the next value, and the bound it stops at.
+// A range's iterator: the next value, and the bound it stops at. Past the end test `current` is below `end`, so the
+// step cannot overflow and wraps unchecked.
 public struct RangeIterator: Iterator {
     type Element = Int
     var current: Int
@@ -87,8 +88,9 @@ public struct RangeIterator: Iterator {
         if current >= end {
             return .none
         }
-        current += 1
-        return .some(value: current - 1)
+        let value = current
+        current = current &+ 1
+        return .some(value: value)
     }
 }
 
@@ -124,7 +126,7 @@ extension Array: Equatable where T: Equatable {
 
 // An array's iterator: the array as it was when the iterator was made, and the index of the next element. The one
 // unsigned comparison is both the end test and the bounds check, so the read needs no check of its own, whatever
-// index the iterator was made with.
+// index the iterator was made with; past it the index is below the count, so the step cannot overflow either.
 public struct ArrayIterator<T>: Iterator {
     type Element = T
     let items: Array<T>
@@ -135,7 +137,7 @@ public struct ArrayIterator<T>: Iterator {
             return .none
         }
         let item = items.uncheckedElement(at: index)
-        index += 1
+        index = index &+ 1
         return .some(value: item)
     }
 }
@@ -170,6 +172,11 @@ public struct Int: Comparable {
 
     static fun >=(lhs: Int, rhs: Int) -> Bool {
         return lhs >= rhs
+    }
+
+    // The half-open range `lhs..<rhs`.
+    static fun ..<(lhs: Int, rhs: Int) -> Range {
+        return Range(start: lhs, end: rhs)
     }
 }
 

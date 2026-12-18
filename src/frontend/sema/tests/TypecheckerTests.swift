@@ -71,4 +71,16 @@ final class TypecheckerTests: XCTestCase {
         }
         """)
     }
+
+    // A `for` loop's variable is a `let`, and the loop's body sees it.
+    func testForLoopVariableIsLet() {
+        func errors(_ source: String) -> String {
+            var lexer = Lexer(source)
+            var parser = Parser(lexer.tokenize())
+            var checker = Typechecker(parser.parse())
+            return checker.check().render()
+        }
+        XCTAssertTrue(errors("fun main() { for x in xs { x = 1 } }").contains("cannot assign to 'x' ('let' constant)"))
+        XCTAssertEqual(errors("fun main() { for x in xs { var y = x y = 2 } }"), "")
+    }
 }

@@ -70,6 +70,18 @@ public struct NOIRModule {
         self.externalMutatingMethods = externalMutatingMethods
         self.monoTypeArgs = monoTypeArgs
     }
+
+    // The module with `decls` for its declarations and everything else as it was.
+    public func replacingDecls(_ decls: [NOIRDecl]) -> NOIRModule {
+        var m = NOIRModule(decls: decls, interfaces: interfaces, conformances: conformances, composites: composites,
+                           opaqueUnderlyings: opaqueUnderlyings, externalMutatingMethods: externalMutatingMethods,
+                           monoTypeArgs: monoTypeArgs, staticWitnesses: staticWitnesses,
+                           scalarConformers: scalarConformers, associatedBindings: associatedBindings,
+                           associatedTypeBounds: associatedTypeBounds)
+        m.recipes = recipes
+        m.dictionaries = dictionaries
+        return m
+    }
 }
 
 // A concrete type boxed as `any A & B` — codegen emits a composite witness struct (one
@@ -382,6 +394,13 @@ public struct NOIRExpr {
     // The builtin marking an index whose bounds the standard library has already tested (`xs.uncheckedElement(at:)`):
     // `a[__uncheckedIndex(i)]` reads element `i` with no bounds check.
     public static let uncheckedIndex = "__uncheckedIndex"
+
+    // The builtins around a `for` loop over an array (`ForLoops`). `__loopSequence(e, bodyWrites)` is the array the
+    // loop's iterator holds: lent for the loop when `e` reads a place other code can reach, the array itself when the
+    // body writes nothing `e` is read from (`bodyWrites` false), and otherwise a copy, which marks it shared.
+    // `__loopSequenceEnd()` follows the loop and ends its lend; a `return` inside the loop ends it too.
+    public static let loopSequence = "__loopSequence"
+    public static let loopSequenceEnd = "__loopSequenceEnd"
 }
 
 public indirect enum ExprKind {

@@ -1,0 +1,63 @@
+// The range operator `a..<b` (task 117.1.2). `Int`'s, in the prelude, makes a `Range`; a struct's own, here and
+// imported; one an interface requires, called through a generic in each module. `..<` binds looser than arithmetic,
+// shifts and `|`, and tighter than comparison; a unary minus is part of its operand.
+import pkg/lib
+
+struct Hours {
+    let h: Int
+
+    static fun ..<(lhs: Hours, rhs: Int) -> Range {
+        return lhs.h..<rhs
+    }
+}
+
+struct Mark {
+    let at: Int
+
+    static fun ..<(lhs: Mark, rhs: Mark) -> Int {
+        return (rhs.at - lhs.at) * 10
+    }
+}
+
+extension Mark: Spans {}
+
+fun twice<T: Spans>(a: T, b: T) -> Int {
+    return (a..<b) * 2
+}
+
+fun show(r: Range) {
+    print(r.start)
+    print(",")
+    print(r.end)
+    print(" ")
+}
+
+fun main() {
+    let n = 7
+    show(r: 0..<n - 1)
+    show(r: n * 2..<n << 2 | 1)
+    show(r: (1..<n).end..<n + 3)
+    show(r: -2..<2)
+    let typed: Range = 3..<n
+    show(r: typed)
+    show(r: Hours(h: 3)..<5)
+    show(r: firstHalf(n: n))
+    print(total(r: 1..<5))
+    print(" ")
+    print(total(r: -2..<2))
+    print(" ")
+    print(total(r: 5..<1))
+    print(" ")
+    print(Day(n: 2)..<Day(n: 9))
+    print(" ")
+    print(width(a: Day(n: 1), b: Day(n: 4)))
+    print(" ")
+    print(width(a: Mark(at: 1), b: Mark(at: 4)))
+    print(" ")
+    print(twice(a: Day(n: 1), b: Day(n: 4)))
+    print(" ")
+    if (0..<n).end == n && 0 < (2..<n).start {
+        print("t")
+    }
+    print("\n")
+}

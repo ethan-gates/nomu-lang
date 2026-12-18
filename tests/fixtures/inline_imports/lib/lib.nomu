@@ -1,0 +1,32 @@
+// Small bodies an importing module inlines in release (task 182): a mutating method, a function with the private
+// function it calls, a recursive function, whose inlining leaves a call to this module's one copy, and a function too
+// large to ship.
+
+package struct Counter {
+    var n: Int
+
+    fun next() -> Int {
+        n = n &+ 1
+        return n
+    }
+}
+
+package fun twice(x: Int) -> Int {
+    return scale(x) &+ scale(x)
+}
+
+fun scale(x: Int) -> Int {
+    return x &* 2
+}
+
+package fun depth(n: Int) -> Int {
+    if n <= 0 {
+        return 0
+    }
+    return depth(n &- 1) &+ 1
+}
+
+// Thirteen operations in one block, past what the inliner admits: no body ships, and the call stays.
+package fun mix(x: Int) -> Int {
+    return x &* 3 &+ x &* 5 &+ x &* 7 &+ x &* 11 &+ x &* 13 &+ x &* 17 &+ x &* 19
+}

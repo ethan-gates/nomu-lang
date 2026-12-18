@@ -31,6 +31,8 @@ CONFIGS = {
     "today": [],
     "no-polls": ["measure_no_loop_polls"],
     "no-stops": ["measure_no_loop_polls", "measure_no_stack_checks"],
+    # Cross-module inlining off (task 182): calls to other modules' small bodies stay calls.
+    "no-inline-imports": ["no_inline_imports"],
 }
 
 

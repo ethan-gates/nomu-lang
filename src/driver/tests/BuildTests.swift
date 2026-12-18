@@ -582,8 +582,9 @@ final class BuildTests: XCTestCase {
 
     // `--explain` says why each module compiled, compared with the last build (task 212): a first build has no
     // record; a body edit that leaves the interface byte-identical names the source and nothing above it; one
-    // that changes a function's escape facts names them in every consumer; a setting change names the setting;
-    // a build without `--explain` records no inputs, so the next explains only that the key changed.
+    // that changes a function's escape facts names them in every consumer; a setting change names the setting, and
+    // the dependencies' `.bir` files a release compile reads and a debug one does not; a build without `--explain`
+    // records no inputs, so the next explains only that the key changed.
     func testExplainSaysWhyEachModuleCompiled() throws {
         let fixture = "tests/fixtures/module_link_diamond"
         let source = repo + "/" + fixture + "/data/lib.nomu"
@@ -608,7 +609,10 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(perf.reasons[left], "dependency \(data): perf facts changed (escape summary of pass)")
 
         let release = try build(fixture, ["--explain", "-c", "release"])
-        XCTAssertEqual(release.reasons[left], "setting opt.level: none → o2; setting opt.mono: none → all")
+        XCTAssertEqual(release.reasons[left],
+                       "dependency nomu.nomu:core: bodies (.bir) now read; dependency nomu.nomu:std/prelude: bodies (.bir) now read; "
+                           + "dependency \(data): bodies (.bir) now read; setting opt.inline_imports: false → true; "
+                           + "setting opt.level: none → o2; setting opt.mono: none → all; setting opt.overflow_checks: true → false")
 
         try write(source, lib(passBody: "Box(v: b.v)", base: "12"))
         XCTAssertNotNil(try build(fixture, ["-c", "release"]).binary)

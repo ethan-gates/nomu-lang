@@ -40,6 +40,11 @@ public struct OptimizerSettings {
     public var barrierElision = true
     public var escapeProvider = EscapeProvider.legacy
     public var inlineAlloc = true
+    public var overflowChecks = true
+    public var arrayUniqueness = true
+    // The functions injected from dependencies' `.bir` for cross-module inlining (task 182), by SSAIR name: dropped
+    // after the `Inline` pass, so the calls it leaves bind to the producers' symbols.
+    public var importedBodies: Set<String> = []
     // Measurement only (`measure.*`, task 243.1): unsound switches that remove a cost of finding roots.
     public var noStatepoints = false
     public var noShapedHomes = false
@@ -132,12 +137,16 @@ private func emitObjectAttempt(_ ssa: SSAModule, from noirModule: NOIRModule, to
     var passes: [SSAPass] = []
     if optimizer.devirt { passes.append(Devirtualize()) }
     if optimizer.inline { passes.append(Inline()) }
+    if !optimizer.importedBodies.isEmpty { passes.append(DropImportedBodies(optimizer.importedBodies)) }
     // A copy whose source is owned and dead after it is a move (task 276): it marks no buffer. After inlining, which
     // exposes a callee's copies to the caller's last uses. Always on: without it every copy marks.
     passes.append(MoveInference())
     // A lint reads the copies the program makes, so it follows move inference; it changes nothing. It runs on the
     // first attempt only, so a recompile for large frames reports nothing twice.
     if let lint { passes.append(lint) }
+    // An array a loop writes and shares with nothing is made unique once before the loop, and the loop's writes skip
+    // the copy-on-write test. After move inference, so a copy it finds is one that marks.
+    if optimizer.arrayUniqueness { passes.append(ArrayUniqueness()) }
     // Escape provider A/B (tasks 166.3/166.4): `graph` swaps the legacy `escapingValues` for the
     // points-to-graph-backed `graphEscaping`. Its faithful query reproduces `escapingValues` exactly (an
     // unchanged-output differential oracle over the suite); `graphPrecise` uses the graph's
@@ -171,6 +180,8 @@ private func emitObjectAttempt(_ ssa: SSAModule, from noirModule: NOIRModule, to
     egress.e.isRuntimePackage = isRuntimePackage
     egress.e.emitsProcessEntry = requireMain
     egress.e.inlineAlloc = optimizer.inlineAlloc
+    egress.e.overflowChecks = optimizer.overflowChecks
+    egress.e.checksUniqueWrites = !optimize
     egress.e.measureNoStatepoints = optimizer.noStatepoints
     egress.e.measureNoShapedHomes = optimizer.noShapedHomes
     egress.e.measureNoLoopPolls = optimizer.noLoopPolls

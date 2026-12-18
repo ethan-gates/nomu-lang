@@ -1,0 +1,11 @@
+// The range operator's type errors (task 117.1.2): `Int` alone has a `..<` among the scalars, both operands `Int`;
+// a `Range` has no `==`, and `..<` binds tighter than comparison.
+
+fun main() {
+    let n = 4
+    let a = 1.5..<2.5
+    let b = 0..<true
+    let x: UInt8 = 3
+    let c = x..<9
+    let d = 0..<n == 0..<n
+}

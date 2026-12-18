@@ -33,8 +33,15 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
 127  LXR — RC-primary reclamation, on Immix backing; then the GenImmix–LXR comparison   ◀ end goal
 └── benchmark against Go and Swift, on GenImmix (when the language is complete)
     │   Language functionality first, in this order:
-    ├── 117  `for … in` and ranges — 117.1 agreed (`for x in e` over a `Sequence`, `a..<b`); 117.1.1 done (the
-    │        prelude's `Iterator`/`Sequence`, `Array`/`Range`/`Channel` conforming); 117.1.2 `a..<b`  ◀ next
+    ├── 117  `for … in` and ranges — 117.1 done: the prelude's `Iterator`/`Sequence`, `a..<b`, `for x in e`, the
+    │   │    contract, array loops leaving the array unshared; 117.1.5 moved to 182 (range loops inline across
+    │   │    modules in release); 117.2 done (a loop's array writes skip the copy-on-write test; count loads leave
+    │   │    write loops; uncounted loops strip-mined on their variable; a loop reading a string's bytes too, 117.2.6);
+    │   │    117.3 done (re-measured: range and array loops miss their `while`'s speed, `sum` 7×); open: 117.4
+    │   │    (`for` loops reach their `while`'s speed: 117.4.1 strip mining a range loop, 117.4.2 an array loop's
+    │   │    `Option`, 117.4.3 `probe`)
+    │   └── 285  struct and enum values as scalars in the egress's LLVM IR (117.4.2 waits on it; an array `for`
+    │            loop 101 ms against its `while`'s 14): 285.1 design  ◀ next
     ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3
     ├── 276  copy-on-write collections — 276.1 agreed, 276.2–276.8 built (value arrays, marking, moves, lending, mutating calls on elements and their window, the collector restoring uniqueness, arrays crossing fibers, the copy lint and the copy report); 276.9–276.10 in the performance phase
     ├── 269  generic language features — done: a method's own type parameters (269.1), operators as requirements
@@ -48,8 +55,9 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
     ├── 281  actor mailboxes: fewer cache lines per message (from 254.9.2) — done: every actor workload leads Go at
     │        every carrier count (pipeline on 8 carriers 29 ns against Go's 98, fan-out 73 against 79)
     ├── 268  compiled-once performance — a benchmark set first, then the dictionary, buffers and barriers
-    ├── 182  cross-module inlining & inlinable stdlib                    (perf-accuracy)
-    │        complements 179 (value-level GC classification)
+    ├── 182  cross-module inlining & inlinable stdlib — done: a range loop in an importing module matches its
+    │        `while` (384 against 383 ms, 893 before); the `bytes` kernel 124 → 65 ms with 117.2.6; the runtime calls the egress
+    │        inserts moved to 284 (measurement-gated)
     └── 217  build graph granularity — sliced keys, scheduler (staged jobs deferred)  (dev-productivity)
 ```
 
@@ -69,10 +77,12 @@ language as designed and tuning is not redone after features land. Functionality
 does for collections; [123](tasks/123-move-semantics.md) (move semantics) ended in a no-go on ownership annotations,
 which led to it. Then [274](tasks/274-operators-as-functions.md) and [269](tasks/269-generic-language-features.md) (both
 done). [118](tasks/118-associated-types.md) (associated types) is done, every step; [117](tasks/117-loop-improvements.md).1
-(`for … in`) builds on it: its iteration protocol is in the prelude (117.1.1), and `a..<b` is next. Performance: [254](tasks/254-scheduler-performance.md),
+(`for … in`) builds on it and is done: the iteration protocol, `a..<b` and `for x in e`; range loops across modules
+went to [182](tasks/182-cross-module-inlining.md), now done. 117.3's re-measure found `for` loops well behind their
+`while`s, which 117.4 fixes; its array half waits on [285](tasks/285-scalar-aggregates.md) (struct and enum values as
+scalars in the LLVM IR), the work in progress. Performance: [254](tasks/254-scheduler-performance.md),
 which tunes the paths preemption and 237 changed, then
-[268](tasks/268-compiled-once-performance.md) and
-[182](tasks/182-cross-module-inlining.md). All come before the benchmark against Go and Swift.
+[268](tasks/268-compiled-once-performance.md). All come before the benchmark against Go and Swift.
 [273](tasks/273-iteration-speed.md) (iteration speed) is done: `--select collector` runs the suite's collector
 cases and legs in about a minute, and `tools/gcbench.py` compares collector variants.
 [194](tasks/194-gc-frame-metadata.md) keeps 244 and its after-implementation work (194.1–194.3) open.
@@ -96,7 +106,8 @@ ways:
   scheduler). It makes building and iterating large programs bearable.
 - **Perf-accuracy** — [171](tasks/171-modules-cleanup.md) (cross-module generics residuals, now in
   [268](tasks/268-compiled-once-performance.md) and [269](tasks/269-generic-language-features.md)) and
-  [182](tasks/182-cross-module-inlining.md) (cross-module inlining + inlinable stdlib). They change
+  [182](tasks/182-cross-module-inlining.md) (cross-module inlining + inlinable stdlib, done), and
+  [285](tasks/285-scalar-aggregates.md) (struct and enum values as scalars, so `for x in a` vectorizes). They change
   performance enough that a benchmark taken before them would mislead.
 
 Remote-workspace builds, [189](tasks/189-multi-remote-workspace-builds.md) (registries, version resolution,

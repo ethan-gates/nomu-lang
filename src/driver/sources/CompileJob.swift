@@ -260,24 +260,29 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     }()
     // The modules reached through a `test import` (white-box). The build guarantees each is same-package.
     let testTargets = Set(resolved.filter(\.imp.isTest).map { $0.imp.target.joined(separator: "/") })
-    // Specializing, this module compiles the bodies its visible dependencies ship, and those may reach modules it
-    // does not import (`main` imports `mid`, whose bodies call `base`). Each module's templates, read once, and the
-    // modules reached beyond `visible`, in a stable order. A reached module's surface loads origin-keyed, out of
-    // scope for this module's source, and its templates, recipes and results load as a visible one's do.
+    // Specializing, or inlining imports (task 182), this module compiles the bodies its visible dependencies ship, and
+    // those may reach modules it does not import (`main` imports `mid`, whose bodies call `base`). Each module's
+    // templates and inlinable bodies, read once, and the modules reached beyond `visible`, in a stable order. A reached
+    // module's surface loads origin-keyed, out of scope for this module's source, and its templates, recipes and results
+    // load as a visible one's do.
     let specializes = MonoMode(rawValue: JobSettings(job.settings).choice("opt.mono"))! != .none
+    let inlinesImports = JobSettings(job.settings).bool("opt.inline_imports") && JobSettings(job.settings).bool("opt.inline")
     var shippedBy: [String: [NOIRDecl]] = [:]
+    var inlinableBy: [String: [NOIRDecl]] = [:]
     var reached: [String] = []
-    if specializes {
+    if specializes || inlinesImports {
         var seen = Set(visible + [originKey])
         var work = visible
         while !work.isEmpty {
             let k = work.removeFirst()
             guard let path = deps.bir[k] else { continue }
-            guard let text = try? String(contentsOfFile: path, encoding: .utf8), let decls = parseBIR(text) else {
-                fputs("error: cannot read the templates of '\(k)' at '\(path)'\n", stderr)
+            guard let text = try? String(contentsOfFile: path, encoding: .utf8), let file = parseBIRFile(text) else {
+                fputs("error: cannot read the bodies of '\(k)' at '\(path)'\n", stderr)
                 return false
             }
-            shippedBy[k] = decls
+            let decls = (specializes ? file.decls : []) + (inlinesImports ? file.inlinable : [])
+            if specializes { shippedBy[k] = file.decls }
+            if inlinesImports { inlinableBy[k] = file.inlinable }
             for d in decls {
                 for n in collectReferencedNames(d).sorted() {
                     guard let o = ExternalName.decode(n)?.origin, deps.interfaces[o] != nil, seen.insert(o).inserted
@@ -312,6 +317,10 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     // The templates the reached dependencies ship, visible ones first.
     func importedTemplates() -> [ImportedTemplate] {
         reach.flatMap { k in (shippedBy[k] ?? []).map { ImportedTemplate(origin: k, decl: $0) } }
+    }
+    // The small bodies the reached dependencies ship for inlining (task 182), visible ones first.
+    func importedInlinable() -> [ImportedTemplate] {
+        reach.flatMap { k in (inlinableBy[k] ?? []).map { ImportedTemplate(origin: k, decl: $0) } }
     }
     // The dictionary recipes the reached dependencies publish, named as this module names them.
     func dependencyRecipes() -> DictionaryRecipes? {
@@ -506,13 +515,6 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     let shipped = canonicalizeForExport(shippedTemplates(semaResult.module, ownNames: ownNames,
                                                                          privateTypes: privateTypeNames(ownSurface)),
                                         origin: originKey, ownNames: ownNames)
-    // A library always writes its `.bir`, empty when it ships no templates, so a dependent can rely on it.
-    // It needs only sema's templates, so it is written before mono; the `.nmi` waits for module inference.
-    if job.product == .library {
-        guard (try? serializeBIR(shipped).write(toFile: job.outputs.bir, atomically: true, encoding: .utf8)) != nil else {
-            fputs("error: cannot write '\(job.outputs.bir)'\n", stderr); return false
-        }
-    }
 
     // Cross-module specialization: unless `opt.mono` is `none`, inject the generic templates visible
     // dependencies ship so the monomorphizer specializes the instances this module uses.
@@ -524,6 +526,16 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
         let injection = injectImportedTemplates(into: moduleForMono, templates: selected)
         moduleForMono = injection.module
         localizedGenerics = injection.localizedNames
+    }
+    // Cross-module inlining (task 182): inject the small bodies the dependencies ship that this module names. They
+    // keep the names its calls use and serve the `Inline` pass only: the pipeline drops them after it
+    // (`importedBodies`), and the egress reads the module without them (`egressModule`).
+    var inlinable: InlinableInjection? = nil
+    if inlinesImports {
+        let injection = injectInlinableBodies(into: moduleForMono,
+                                              bodies: selectInlinable(importedInlinable(), consumer: moduleForMono))
+        moduleForMono = injection.module
+        inlinable = injection
     }
     // Recursive enums: each case that holds a member of its own recursive group moves its payload into a box.
     moduleForMono = timings.measure("noir", "box") { boxRecursiveCases(moduleForMono) }
@@ -542,7 +554,9 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
         }
     }
 
-    let extFuncs = semaResult.externalFuncNames.subtracting(localizedGenerics)
+    // A call the `Inline` pass leaves to an injected body binds to the producer's symbol, a non-exported callee's
+    // included: the producer gives every function external linkage.
+    let extFuncs = semaResult.externalFuncNames.subtracting(localizedGenerics).union(inlinable?.functions ?? [])
     var extGenerics = semaResult.externalGenericSigs.filter { !localizedGenerics.contains($0.key) }
     // A private generic type's methods, which its producer's `.nmi` does not declare, are known from their recipes: a
     // witness table built here for the type, boxed as an existential in a compiled-once body, calls them.
@@ -588,6 +602,18 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
         }) else {
             fputs("error: cannot write '\(job.outputs.interface)'\n", stderr); return false
         }
+        // A library always writes its `.bir`, empty when it ships nothing, so a dependent can rely on it: the generic
+        // templates, and under `opt.inline_imports` the small bodies an importer may inline, sized on the lowering
+        // above (`shippedInlinable`). A dependent reads it with the `.nmi`, which is written here.
+        let inlinable = jobSettings.bool("opt.inline_imports")
+            ? canonicalizeForExport(shippedInlinable(semaResult.module, functions: gen.module.functions,
+                                                     exportedTypes: Set(iface.types.map(\.name) + iface.enums.map(\.name))),
+                                    origin: originKey, ownNames: ownNames)
+            : []
+        guard (try? serializeBIR(shipped, inlinable: inlinable).write(toFile: job.outputs.bir, atomically: true,
+                                                                      encoding: .utf8)) != nil else {
+            fputs("error: cannot write '\(job.outputs.bir)'\n", stderr); return false
+        }
     }
     // The `runtime` package emits its functions bare and weak-ODR (its files are the weak-origin set); an
     // ordinary module marks the embedded prelude file names weak, which matters only for a white-box
@@ -603,6 +629,8 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     optimizer.scalar = jobSettings.bool("opt.scalar")
     optimizer.barrierElision = jobSettings.bool("opt.barrier_elision")
     optimizer.inlineAlloc = jobSettings.bool("opt.inline_alloc")
+    optimizer.overflowChecks = jobSettings.bool("opt.overflow_checks")
+    optimizer.arrayUniqueness = jobSettings.bool("opt.array_uniqueness")
     optimizer.noStatepoints = jobSettings.bool("measure.no_statepoints")
     optimizer.noShapedHomes = jobSettings.bool("measure.no_shaped_homes")
     optimizer.noLoopPolls = jobSettings.bool("measure.no_loop_polls")
@@ -612,6 +640,12 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     optimizer.libcDirect = jobSettings.bool("measure.libc_direct")
     optimizer.noSpareBits = jobSettings.bool("measure.no_spare_bits")
     optimizer.runtimePrelude = !options.compilingPrelude && jobSettings.bool("test.runtime_prelude")
+    if let inlinable {
+        optimizer.importedBodies = inlinable.functions.union(inlinable.methods.flatMap { type, names in
+            names.map { ssaMethodSymbol(type, $0) }
+        })
+    }
+    let egressModule = inlinable?.withoutBodies(monoModule) ?? monoModule
     switch jobSettings.choice("opt.escape_provider") {
     case "graph": optimizer.escapeProvider = .graph
     case "graph_precise": optimizer.escapeProvider = .graphPrecise
@@ -623,7 +657,7 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     let err: String?
     if job.product == .binary {
         let emitLLVM = debugStem != nil && (options.llvm || options.stopAt == .llvm)
-        err = emitObject(gen.module, from: monoModule, to: job.outputs.object, optimize: jobSettings.optimize,
+        err = emitObject(gen.module, from: egressModule, to: job.outputs.object, optimize: jobSettings.optimize,
                          onStage: { timings.record(phase: $0, name: $1, seconds: $2) },
                          emitLLVMTo: emitLLVM ? debugStem! + ".ll" : nil, stopAfterEgress: options.stopAt == .llvm,
                          externalFuncNames: extFuncs, externalGenericSigs: extGenerics,
@@ -633,7 +667,7 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
                          gcRecordLevel: gcRecordLevel, gcPlan: gcPlan, lint: lint)
         if err == nil, emitLLVM { fputs(debugStem! + ".ll\n", stderr) }
     } else {
-        err = emitObject(gen.module, from: monoModule, to: job.outputs.object, optimize: jobSettings.optimize,
+        err = emitObject(gen.module, from: egressModule, to: job.outputs.object, optimize: jobSettings.optimize,
                          onStage: { timings.record(phase: $0, name: $1, seconds: $2) },
                          requireMain: false, externalFuncNames: extFuncs, externalGenericSigs: extGenerics,
                          weakOriginFiles: weakOrigins, emitTypeMaps: false,

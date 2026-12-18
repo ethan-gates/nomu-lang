@@ -29,6 +29,25 @@ final class BodyInterfaceRoundTripTests: XCTestCase {
         XCTAssertEqual(serializeBIR(decls), text, "re-serialize is byte-identical")
     }
 
+    // The bodies an importer may inline (task 182) travel apart from the templates: `parseBIR` gives the templates
+    // alone, `parseBIRFile` both, and a re-serialize is byte-identical.
+    func testInlinableRoundTrip() {
+        let small = NOIRFunc(name: "small", params: [NOIRParam(label: "x", name: "x", type: .int, span: zeroSpan)],
+                             returnType: .int,
+                             body: [NOIRStmt(kind: .ret(NOIRExpr(type: .int, span: zeroSpan, kind: .varRef("x"))),
+                                             span: zeroSpan)],
+                             isMutating: false, visibility: .package, span: zeroSpan)
+        let text = serializeBIR([.funcDecl(idTemplate())], inlinable: [.funcDecl(small)])
+        guard let file = parseBIRFile(text) else { return XCTFail("parse failed") }
+        XCTAssertEqual(file.decls.count, 1)
+        guard file.inlinable.count == 1, case .funcDecl(let f) = file.inlinable[0] else {
+            return XCTFail("expected one inlinable func decl")
+        }
+        XCTAssertEqual(f.name, "small")
+        XCTAssertEqual(parseBIR(text)?.count, 1, "the templates alone")
+        XCTAssertEqual(serializeBIR(file.decls, inlinable: file.inlinable), text, "re-serialize is byte-identical")
+    }
+
     // Serialization is deterministic: the same bodies yield identical bytes.
     func testDeterministic() {
         XCTAssertEqual(serializeBIR([.funcDecl(idTemplate())]), serializeBIR([.funcDecl(idTemplate())]))

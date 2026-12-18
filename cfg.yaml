@@ -8,11 +8,15 @@ configs:
   mono_all: null
   mono_none: null
   mono_edge: null
+  inline_imports: null
+  no_inline_imports: null
   no_devirt: null
   no_inline: null
   no_escape: null
   no_scalar: null
   no_barrier_elision: null
+  overflow_checks: null
+  no_array_uniqueness: null
   rt_prelude: null
   runtime_tier: null
   gc_record: null
@@ -31,11 +35,15 @@ opt:
   mono mono_all: all
   mono mono_none: none
   mono mono_edge: edge
+  inline_imports inline_imports: true
+  inline_imports no_inline_imports: false
   devirt no_devirt: false
   inline no_inline: false
   escape no_escape: false
   scalar no_scalar: false
   barrier_elision no_barrier_elision: false
+  overflow_checks overflow_checks: true
+  array_uniqueness no_array_uniqueness: false
 test rt_prelude:
   runtime_prelude: true
 test runtime_tier:

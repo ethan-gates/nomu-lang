@@ -1,0 +1,32 @@
+// Calls a release build inlines from other modules (task 182): a range loop (`Int`'s `..<`, `Range.iterator`,
+// `RangeIterator.next`), `String.count` and `byte(at:)` from the prelude, and the library's method and functions. A
+// debug build keeps every call; the output is the same.
+import pkg/lib
+
+fun main() {
+    var t = 0
+    for i in 0..<10 {
+        t = t &* 31 &+ i
+    }
+    let s = "inline"
+    var sum = 0
+    var j = 0
+    while j < s.count {
+        sum = sum &+ s.byte(at: j).int
+        j = j &+ 1
+    }
+    var c = Counter(n: 40)
+    c.next()
+    print(t)
+    print(" ")
+    print(sum)
+    print(" ")
+    print(c.next())
+    print(" ")
+    print(twice(5))
+    print(" ")
+    print(depth(300))
+    print(" ")
+    print(mix(1))
+    print("\n")
+}

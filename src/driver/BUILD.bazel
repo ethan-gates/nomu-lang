@@ -35,6 +35,20 @@ swift_test(
     deps = [":driver"],
 )
 
+# Cross-module inlining (task 182): the bodies a library ships (the size rule, the closure over non-exported callees,
+# what stays home), and the importer's selection and injection of them.
+swift_test(
+    name = "inlinable_bodies_tests",
+    srcs = ["tests/InlinableBodiesTests.swift"],
+    copts = [
+        "-cxx-interoperability-mode=default",
+        "-Xcc",
+        "-std=c++17",
+    ],
+    deps = [":driver", "//src/support", "//src/frontend/parse", "//src/frontend/noir", "//src/frontend/sema", "//src/midend",
+            "//src/midend/ssairgen"],
+)
+
 # The link's frame check (task 104): unchecked call chains against the stack reserve, from each object's table.
 swift_test(
     name = "frame_table_tests",

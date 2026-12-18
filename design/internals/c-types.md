@@ -69,6 +69,16 @@ reuse.
 buffer that may be shared before it writes. A `let` array, a parameter and a `let` field are immutable; `append`
 and `a[i] = x` need a mutable place (a `var`, a `var` field, or an element of one).
 
+A **mutation** is a write to the buffer, which holds the count, the capacity and the elements:
+
+- storing an element, `a[i] = x`, a class element's reference included (`a[i] = C(…)`);
+- changing part of a value element in place, `a[i].f = v` or a mutating method called on `a[i]`;
+- changing the count, `append` and `+=`.
+
+Two writes leave the buffer alone and never copy it: one through a class element (`a[i].f = v`, or a mutating
+method on it, where `a[i]` is a class), which writes the object the element points to, and assigning the variable
+a new array (`a = […]`), which replaces the pointer and leaves the old buffer to its other holders.
+
 ### 3.1 Layout
 
 An `Array` value is one managed pointer to its buffer, a `ManagedBuffer<Int, Element>` whose header field is the
@@ -78,6 +88,12 @@ own buffer type-id (`arrayBufTypeId`). `cap` is the allocated element count.
 
 The header word's bits 37–39 are the copy-on-write bits: shared, lent and exclusive (`collect.nomu` has the whole
 header layout). The heap verifier allows them only on a buffer.
+
+The egress tags the accesses to a buffer's three header words (header, capacity, count) and to its elements with
+type-based alias metadata of two types that never alias (`LLVMGen.tagArrayHeader`, `tagArrayElement`): elements start
+after the header, and every index is checked against the count. LLVM then moves a count or header load past an
+element store, and out of a loop that writes elements. Untagged accesses (the copy-on-write bits' atomics, `memcpy`,
+the barrier calls) may alias anything (`plans/tasks/117-loop-improvements.md` 117.2.2).
 
 Every empty array points at one static buffer, `__nomu_empty_array` (`{ header, 0, 0 }`, one per module, folded at
 link), whose header carries the shared bit, so the first mutation copies it and the program never writes it. The
@@ -107,7 +123,11 @@ mutation as a modify access on its place (`arrayPlace`, `structAddr(forModify:)`
 - **Subscript read** emits an unsigned `idx >= count` bounds check; out of range calls **`rtBoundsTrap`** (prints and
   aborts, Swift-style; gc-leaf).
 - **Mutation.** `__arraySet`, `__arrayAppend` and `__arrayUnique` take the buffer and return the one to store
-  back. A buffer whose header carries the shared or lent bit is first copied into a fresh unmarked buffer (exactly
+  back. In a loop that writes a local array and shares it with nothing, SSAIR's `ArrayUniqueness` makes the buffer
+  unique once before the loop (`__arrayUnique`, which leaves an empty buffer as it is) and turns the loop's writes
+  into `__arraySetUnique`, a write with no copy-on-write test, so a loop with no other call has none; a debug build
+  keeps the test there and traps on a marked buffer, which would be a compiler bug
+  (`plans/tasks/117-loop-improvements.md` 117.2.1). A buffer whose header carries the shared or lent bit is first copied into a fresh unmarked buffer (exactly
   its elements for a set; for an append, its capacity, grown when full); the exclusive bit traps (`rtExclusiveTrap`). `append`
   grows 4, then 2×, when full. The allocation is a statepoint, so the old buffer is relocated across it, and the
   copy is a gc-leaf `memcpy` on relocated pointers.
@@ -153,6 +173,12 @@ it, only where that lend set it. A mutation through the place then copies first.
 struct field by field; an enum or a type parameter's value from such a place is copied (marked) instead. A local,
 a parameter and a field of any other local struct need no lend: closures capture by value, so no other code holds a
 local. A builtin (`__…`) runs no code of the program's and lends nothing.
+
+A `for` loop over an array chooses the same way for the array its iterator holds (`lowerLoopSequence`), with the
+loop in place of the call: read from a reachable place, the array is lent until the loop ends (and before a `return`
+inside it); otherwise, when the body writes nothing the array is read from, the iterator holds it with no mark, since
+only the body could change it; otherwise it is copied, which marks it. A mutation after the loop then writes in
+place (`plans/tasks/117-loop-improvements.md` 117.1.6).
 
 ### 3.6 Mutating calls on fields and elements
 

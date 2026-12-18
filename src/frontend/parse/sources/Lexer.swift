@@ -108,7 +108,15 @@ public struct Lexer {
         case 0x5B: return .lBracket   // [
         case 0x5D: return .rBracket   // ]
         case 0x3A: return .colon      // :
-        case 0x2E: return .dot        // .
+        case 0x2E:                    // .
+            guard peek() == 0x2E else { return .dot }
+            // `..<`, the range. Nomu has one range, the half-open one: a `..` or `...` is reported and read as it.
+            pos += 1
+            if peek() == 0x3C { pos += 1; return .dotDotLt }   // <
+            let spelling = peek() == 0x2E ? "..." : ".."
+            if spelling == "..." { pos += 1 }
+            error("'\(spelling)' is not an operator: a range is half-open, written 'a..<b'", at: pos - spelling.count)
+            return .dotDotLt
         case 0x2C: return .comma      // ,
         case 0x2B:                    // +
             if peek() == 0x3D { pos += 1; return .plusEq }   // =
@@ -188,7 +196,8 @@ public struct Lexer {
     // A run of digits is an `Int`. A following `.` is read by the byte after it:
     //   - a digit  → a `Double` literal (`3.14`, `0.5`);
     //   - a letter or `_` → member access, so the dot is left for the parser (`3.foo`, `5.double`);
-    //   - anything else (EOF, space, operator, another `.`) → a bare `3.`, which is malformed: the
+    //   - another `.` → a range (`0..<n`), so both dots are left for the token after the number;
+    //   - anything else (EOF, space, operator) → a bare `3.`, which is malformed: the
     //     author meant either a `Double` (`3.0`) or a member access (`3.name`). Report and skip the dot.
     private mutating func lexNumber() -> TokenKind {
         let start = pos
@@ -201,8 +210,9 @@ public struct Lexer {
                 while pos < src.count && isDigit(src[pos]) { pos += 1 }
                 return .doubleLit(Double(slice(start, pos))!)
             }
-            // A member name after the dot leaves it for the parser (`3.foo`); anything else is a bare `3.`.
-            if !(hasNext && isIdentStartASCII(src[pos + 1])) {
+            // A member name after the dot leaves it for the parser (`3.foo`), and a second dot for the range
+            // (`0..<n`); anything else is a bare `3.`.
+            if !(hasNext && (isIdentStartASCII(src[pos + 1]) || src[pos + 1] == 0x2E)) {
                 let digits = slice(start, digitsEnd)
                 error("a bare '\(digits).' is not a number: write '\(digits).0' for a Double, or '\(digits).<name>' for member access", at: pos)
                 pos += 1                            // skip the stray '.' so it doesn't cascade
@@ -236,6 +246,7 @@ public struct Lexer {
             if eq(lo, "in") { return .kwIn }
         case 3:
             if eq(lo, "fun") { return .kwFunc }
+            if eq(lo, "for") { return .kwFor }
             if eq(lo, "let") { return .kwLet }
             if eq(lo, "var") { return .kwVar }
         case 4:

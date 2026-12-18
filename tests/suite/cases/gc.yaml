@@ -1057,6 +1057,36 @@ cases:
     collections:
       - min: 1
 
+  # A loop reading a string's bytes, strip-mined in release once the byte read inlines (tasks 117.2.6, 182), while
+  # another carrier's allocation moves the strings: every sum must be the string's. Debug keeps the poll in the loop.
+  - name: string-bytes-moving
+    fixture: tests/fixtures/string_bytes_moving
+    run_settings:
+      nursery_blocks: 1
+    expect:
+      stdout: "bad 0 1\n"
+    carriers:
+      - 4
+    iterations: 2
+    full_iterations: 6
+    collections:
+      - min: 1
+
+  - name: string-bytes-moving-release
+    fixture: tests/fixtures/string_bytes_moving
+    compile_settings:
+      optimize: true
+    run_settings:
+      nursery_blocks: 1
+    expect:
+      stdout: "bad 0 1\n"
+    carriers:
+      - 4
+    iterations: 2
+    full_iterations: 6
+    collections:
+      - min: 1
+
   - name: base-pointer-frame
     fixture: tests/fixtures/base_pointer_frame
     run_settings:

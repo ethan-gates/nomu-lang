@@ -1,0 +1,50 @@
+// A join that nothing reaches: every branch of an `if` or a `switch` returns or breaks, and a variable defined before
+// it is read after it. The join ends in `unreachable`, and takes no edge to the enclosing join or loop.
+
+fun nestedIf(a: Bool, b: Bool, k: Int) -> Int {
+    let m = k + 1
+    if a {
+        if b {
+            return 1
+        } else {
+            return 2
+        }
+    }
+    return m
+}
+
+fun switchInLoop(o: Option<Int>, k: Int) -> Int {
+    let m = k * 2
+    while true {
+        switch o {
+        case .some(let v): return v + m
+        case .none: break
+        }
+    }
+    return m
+}
+
+fun first(xs: Array<Int>, base: Int) -> Int {
+    let k = base * 2
+    for x in xs {
+        return x + k
+    }
+    return k
+}
+
+fun main() {
+    print(nestedIf(a: true, b: true, k: 5))
+    print(",")
+    print(nestedIf(a: true, b: false, k: 5))
+    print(",")
+    print(nestedIf(a: false, b: true, k: 5))
+    print(" ")
+    print(switchInLoop(o: .some(value: 3), k: 1))
+    print(",")
+    print(switchInLoop(o: .none, k: 1))
+    print(" ")
+    print(first(xs: [4, 5], base: 1))
+    print(",")
+    print(first(xs: [], base: 1))
+    print("\n")
+}

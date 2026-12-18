@@ -5,6 +5,11 @@ import std/time
 // hoisted; each prints `kernel <name> ns <total>`, and the program ends with `checksum <n>`, which every build
 // configuration must print the same. `tools/loopbench.py` builds it with and without loop polls and compares.
 //
+// Arrays are values (task 276), so a kernel that writes an array owns it: a `var` it fills before its timer, then
+// its rounds, each the original loop code over that `var`. A kernel that only reads takes its arrays as parameters.
+// A loop a range or an array states is a `for … in` (task 117.3); the others (a stride, a loop that ends on data) stay
+// `while`.
+//
 //   sieve      flags over 2,000,000 integers (frames_loops)
 //   matmul     a 160x160 integer matrix product (frames_loops)
 //   sum        the sum of a 1,000,000-element array: a counted loop
@@ -14,65 +19,74 @@ import std/time
 //   bytes      a byte histogram over a 1 MB string
 //   spectral   spectral-norm's A·v and Aᵀ·v over 500 doubles
 
-fun sieve(flags: Array<Int>, n: Int) -> Int {
-    var i = 0
-    while i < n {
-        flags[i] = 1
-        i = i + 1
+// Round `r` sieves the first `size - r` integers.
+fun sieve(size: Int, rounds: Int) -> Int {
+    var flags: Array<Int> = []
+    for i in 0..<size {
+        flags.append(0)
     }
-    var count = 0
-    var p = 2
-    while p < n {
-        if flags[p] == 1 {
-            count = count + 1
-            var m = p + p
-            while m < n {
-                flags[m] = 0
-                m = m + p
+    let t = Time().now
+    var check = 0
+    for round in 0..<rounds {
+        let n = size - round
+        for i in 0..<n {
+            flags[i] = 1
+        }
+        var count = 0
+        for p in 2..<n {
+            if flags[p] == 1 {
+                count = count + 1
+                var m = p + p
+                while m < n {
+                    flags[m] = 0
+                    m = m + p
+                }
             }
         }
-        p = p + 1
+        check = check + count
     }
-    return count
+    report(name: "sieve", ns: Time().now - t)
+    return check
 }
 
-fun matmul(a: Array<Int>, b: Array<Int>, c: Array<Int>, n: Int, k0: Int) -> Int {
-    var i = 0
-    while i < n {
-        var j = 0
-        while j < n {
-            var s = 0
-            var k = 0
-            while k < n {
-                s = s + a[i * n + k] * (b[k * n + j] + k0)
-                k = k + 1
-            }
-            c[i * n + j] = s % 1000003
-            j = j + 1
-        }
-        i = i + 1
+// Round `k0` multiplies `a` by `b` plus `k0`, into `c`.
+fun matmul(a: Array<Int>, b: Array<Int>, n: Int, rounds: Int) -> Int {
+    var c: Array<Int> = []
+    for i in 0..<n * n {
+        c.append(0)
     }
-    return c[n * n - 1]
+    let t = Time().now
+    var check = 0
+    for k0 in 0..<rounds {
+        for i in 0..<n {
+            for j in 0..<n {
+                var s = 0
+                for k in 0..<n {
+                    s = s + a[i * n + k] * (b[k * n + j] + k0)
+                }
+                c[i * n + j] = s % 1000003
+            }
+        }
+        check = check + c[n * n - 1]
+    }
+    report(name: "matmul", ns: Time().now - t)
+    return check
 }
 
 fun sum(a: Array<Int>, k0: Int) -> Int {
     var s = k0
-    var i = 0
-    while i < a.count {
-        s = s + a[i]
-        i = i + 1
+    for x in a {
+        s = s + x
     }
     return s
 }
 
 fun count(a: Array<Int>, threshold: Int) -> Int {
     var n = 0
-    var i = 0
-    while i < a.count {
-        if a[i] > threshold {
+    for x in a {
+        if x > threshold {
             n = n + 1
         }
-        i = i + 1
     }
     return n
 }
@@ -91,85 +105,100 @@ fun find(table: Array<Int>, mask: Int, key: Int) -> Int {
 
 fun probe(table: Array<Int>, mask: Int, keys: Int, k0: Int) -> Int {
     var found = 0
-    var k = 0
-    while k < keys {
+    for k in 0..<keys {
         if find(table: table, mask: mask, key: (k * 7 + k0) % (keys * 2)) >= 0 {
             found = found + 1
         }
-        k = k + 1
     }
     return found
 }
 
-// Sort each 64-element run of `a` in place by insertion, after refilling it from the round.
-fun insertion(a: Array<Int>, k0: Int) -> Int {
-    var i = 0
-    while i < a.count {
-        a[i] = (i * 2654435761 + k0) % 100003
-        i = i + 1
+// Each round refills `a` from the round, then sorts each 64-element run of it in place by insertion.
+fun insertion(size: Int, rounds: Int) -> Int {
+    var a: Array<Int> = []
+    for i in 0..<size {
+        a.append(0)
     }
-    var start = 0
-    while start + 64 <= a.count {
-        var j = start + 1
-        while j < start + 64 {
-            let v = a[j]
-            var h = j - 1
-            while h >= start && a[h] > v {
-                a[h + 1] = a[h]
-                h = h - 1
-            }
-            a[h + 1] = v
-            j = j + 1
+    let t = Time().now
+    var check = 0
+    for k0 in 0..<rounds {
+        for i in 0..<a.count {
+            a[i] = (i * 2654435761 + k0) % 100003
         }
-        start = start + 64
+        var start = 0
+        while start + 64 <= a.count {
+            for j in start + 1..<start + 64 {
+                let v = a[j]
+                var h = j - 1
+                while h >= start && a[h] > v {
+                    a[h + 1] = a[h]
+                    h = h - 1
+                }
+                a[h + 1] = v
+            }
+            start = start + 64
+        }
+        check = check + a[a.count - 1]
     }
-    return a[a.count - 1]
+    report(name: "insertion", ns: Time().now - t)
+    return check
 }
 
-fun bytes(s: String, hist: Array<Int>, k0: Int) -> Int {
-    var i = 0
-    while i < 256 {
-        hist[i] = 0
-        i = i + 1
+// Each round counts the bytes of `s`, from an offset the round sets, into a histogram.
+fun bytes(s: String, rounds: Int) -> Int {
+    var hist: Array<Int> = []
+    for i in 0..<256 {
+        hist.append(0)
     }
-    i = k0 % 7
-    while i < s.count {
-        let b = s.byte(at: i).int
-        hist[b] = hist[b] + 1
-        i = i + 1
+    let t = Time().now
+    var check = 0
+    for k0 in 0..<rounds {
+        for i in 0..<256 {
+            hist[i] = 0
+        }
+        for i in k0 % 7..<s.count {
+            let b = s.byte(at: i).int
+            hist[b] = hist[b] + 1
+        }
+        check = check + hist[97] + hist[101]
     }
-    return hist[97] + hist[101]
+    report(name: "bytes", ns: Time().now - t)
+    return check
 }
 
 fun spectralA(i: Int, j: Int) -> Double {
     return 1.0 / ((i + j) * (i + j + 1) / 2 + i + 1).double
 }
 
-// out = A·v, then v = Aᵀ·out; returns a scaled sample of v.
-fun spectral(v: Array<Double>, out: Array<Double>, n: Int) -> Int {
-    var i = 0
-    while i < n {
-        var s = 0.0
-        var j = 0
-        while j < n {
-            s = s + spectralA(i: i, j: j) * v[j]
-            j = j + 1
-        }
-        out[i] = s
-        i = i + 1
+// Each round computes out = A·v, then v = Aᵀ·out, and samples v, scaled.
+fun spectral(n: Int, rounds: Int) -> Int {
+    var v: Array<Double> = []
+    var out: Array<Double> = []
+    for i in 0..<n {
+        v.append(1.0)
+        out.append(0.0)
     }
-    i = 0
-    while i < n {
-        var s = 0.0
-        var j = 0
-        while j < n {
-            s = s + spectralA(i: j, j: i) * out[j]
-            j = j + 1
+    let t = Time().now
+    var check = 0
+    for round in 0..<rounds {
+        for i in 0..<n {
+            var s = 0.0
+            for j in 0..<n {
+                s = s + spectralA(i: i, j: j) * v[j]
+            }
+            out[i] = s
         }
-        v[i] = s
-        i = i + 1
+        for i in 0..<n {
+            var s = 0.0
+            for j in 0..<n {
+                s = s + spectralA(i: j, j: i) * out[j]
+            }
+            v[i] = s
+        }
+        check = check + (v[0] * 1000000.0).int
     }
-    return (v[0] * 1000000.0).int
+    report(name: "spectral", ns: Time().now - t)
+    return check
 }
 
 fun report(name: String, ns: Int) {
@@ -183,49 +212,27 @@ fun report(name: String, ns: Int) {
 fun main() {
     var check = 0
 
-    let n = 2000000
-    var flags: Array<Int> = []
-    var big: Array<Int> = []
+    check = check + sieve(size: 2000000, rounds: 10)
+
+    let m = 160
+    var a: Array<Int> = []
+    var b: Array<Int> = []
     var i = 0
-    while i < n {
-        flags.append(0)
+    while i < m * m {
+        a.append(i % 97)
+        b.append(i % 89)
         i = i + 1
     }
+    check = check + matmul(a: a, b: b, n: m, rounds: 20)
+
+    var big: Array<Int> = []
     i = 0
     while i < 1000000 {
         big.append((i * 2654435761) % 1000003)
         i = i + 1
     }
-
     var t = Time().now
     var round = 0
-    while round < 10 {
-        check = check + sieve(flags: flags, n: n - round)
-        round = round + 1
-    }
-    report(name: "sieve", ns: Time().now - t)
-
-    let m = 160
-    var a: Array<Int> = []
-    var b: Array<Int> = []
-    var c: Array<Int> = []
-    i = 0
-    while i < m * m {
-        a.append(i % 97)
-        b.append(i % 89)
-        c.append(0)
-        i = i + 1
-    }
-    t = Time().now
-    round = 0
-    while round < 20 {
-        check = check + matmul(a: a, b: b, c: c, n: m, k0: round)
-        round = round + 1
-    }
-    report(name: "matmul", ns: Time().now - t)
-
-    t = Time().now
-    round = 0
     while round < 200 {
         check = check + sum(a: big, k0: round)
         round = round + 1
@@ -265,54 +272,15 @@ fun main() {
     }
     report(name: "probe", ns: Time().now - t)
 
-    var runs: Array<Int> = []
-    i = 0
-    while i < 65536 {
-        runs.append(0)
-        i = i + 1
-    }
-    t = Time().now
-    round = 0
-    while round < 50 {
-        check = check + insertion(a: runs, k0: round)
-        round = round + 1
-    }
-    report(name: "insertion", ns: Time().now - t)
+    check = check + insertion(size: 65536, rounds: 50)
 
     var text = "the quick brown fox jumps over the lazy dog; "
     while text.count < 1000000 {
         text = text.concat(text)
     }
-    var hist: Array<Int> = []
-    i = 0
-    while i < 256 {
-        hist.append(0)
-        i = i + 1
-    }
-    t = Time().now
-    round = 0
-    while round < 50 {
-        check = check + bytes(s: text, hist: hist, k0: round)
-        round = round + 1
-    }
-    report(name: "bytes", ns: Time().now - t)
+    check = check + bytes(s: text, rounds: 50)
 
-    let sn = 500
-    var v: Array<Double> = []
-    var out: Array<Double> = []
-    i = 0
-    while i < sn {
-        v.append(1.0)
-        out.append(0.0)
-        i = i + 1
-    }
-    t = Time().now
-    round = 0
-    while round < 10 {
-        check = check + spectral(v: v, out: out, n: sn)
-        round = round + 1
-    }
-    report(name: "spectral", ns: Time().now - t)
+    check = check + spectral(n: 500, rounds: 10)
 
     print("checksum ")
     print(check)

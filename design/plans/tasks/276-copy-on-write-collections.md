@@ -41,7 +41,11 @@ out stack references and are applied in batches. Instead:
   could see its parameter change; marking instead would make `log(obj.items); obj.items.append(x)` in a loop copy
   every time. Elided when the callee cannot reach the place; plain locals never need it.
 - **A mutation copies** when the shared or lent bit is set, into a fresh unmarked buffer, then mutates in place.
-  The test is hoisted out of loops: after the first mutation the buffer is unshared.
+  A mutation is a write to the buffer: an element store (a class element's reference included), a change to part
+  of a value element, or a change of the count; a write through a class element changes the object, and copies
+  nothing (`c-types.md` §3). In a loop that writes a local array and shares it with nothing, the test is hoisted
+  out of the loop: the buffer is made unique before it, and the writes skip the test (SSAIR's `ArrayUniqueness`,
+  [117](117-loop-improvements.md).2.1).
 - **An exclusive bit** for a mutation that runs code the compiler cannot see while it writes the buffer in place
   (see "Mutation that runs unseen code" below).
 - **The collector restores uniqueness:** during a collection it counts the holders of each buffer up to two and
@@ -245,7 +249,10 @@ counts. One cost is extra: a share that ends at run time, before the collector s
   `tools/loopbench.py` runs, for 117.2 and 245) and `benchmarks/frames_loops` write through array parameters
   ("cannot assign through a subscript of an immutable array"). Each needs its arrays held where it writes them
   (a `var` it owns, or a class field), keeping each kernel's work per element the same, and its timings taken
-  again.
+  again. **Done:** a kernel that writes an array owns it, a `var` it fills before its timer, with its rounds
+  inside it, each the original loop code; a class field would have added a store back and a barrier to each
+  write. `frames_loops`' two loops run in `main`. The timings, taken again, are in
+  [117](117-loop-improvements.md).2.
 
 ## Refs
 

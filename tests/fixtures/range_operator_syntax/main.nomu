@@ -1,0 +1,7 @@
+// The range operator's syntax errors (task 117.1.2): Nomu's one range is the half-open `..<`, and it does not chain.
+
+fun main() {
+    let a = 0..5
+    let b = 0...5
+    let c = 0..<3..<5
+}

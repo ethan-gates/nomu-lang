@@ -1,0 +1,15 @@
+// `+ - *` on integer constants that overflows is an error in every build (task 122.1), at each type: a global's
+// initializer, a product, a `UInt8` sum and a `UInt64` difference, and a constant made of constants. Wrapping
+// operations and constants that fit compile.
+
+let big = 9223372036854775807 + 1
+
+fun main() {
+    let a = 4611686018427387904 * 2
+    let b: UInt8 = 200 + 100
+    let c: UInt64 = 0 - 1
+    let d = 0 - 9223372036854775807 - 2
+    let wraps = 9223372036854775807 &+ 1
+    let fits = (3 + 4) * 5 + (0 - 9223372036854775807 - 1)
+    print(wraps + fits)
+}

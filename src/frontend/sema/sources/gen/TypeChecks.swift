@@ -66,6 +66,78 @@ enum TypeChecks {
                 s.diags.error("logical '\(sym)' requires Bool, got '\(rhs.type)'", at: rhs.span)
             }
             return .bool
+        case .range:
+            preconditionFailure("'..<' is always a call of an operator function (OperatorCalls.checkBinary)")
+        }
+    }
+
+    // MARK: - Constant overflow
+
+    // `+ - *` on two integer constants is an error when the result overflows its type, in every build; whether one
+    // found at run time traps or wraps is `opt.overflow_checks`'s (`EgressArithmetic`). A constant is a literal, or
+    // `+ - *` and their wrapping forms over constants, all in the one expression.
+    static func checkConstantOverflow(_ s: borrowing Sema, _ e: NOIRExpr) {
+        guard case .binary(let op, let l, let r) = e.kind, op == .add || op == .sub || op == .mul,
+              l.type == e.type, r.type == e.type, let a = constant(l), let b = constant(r),
+              fold(op, a, b, e.type) == nil else { return }
+        func shown(_ v: Int) -> String { e.type == .uint64 ? String(UInt64(bitPattern: Int64(v))) : String(v) }
+        s.diags.error("arithmetic overflow: '\(shown(a)) \(op.spelling) \(shown(b))' does not fit in '\(e.type)'", at: e.span)
+    }
+
+    // An integer constant's value, its type's bits in an `Int`; nil for anything else, and for a constant
+    // operation that overflows (reported where it was checked).
+    private static func constant(_ e: NOIRExpr) -> Int? {
+        switch e.kind {
+        case .intLit(let v) where e.type == .int || e.type == .uint8 || e.type == .uint64:
+            return v
+        case .binary(let op, let l, let r) where l.type == e.type && r.type == e.type:
+            guard let a = constant(l), let b = constant(r) else { return nil }
+            return fold(op, a, b, e.type)
+        default:
+            return nil
+        }
+    }
+
+    // `a op b` at integer type `t` for `+ - *` and their wrapping forms, or nil when a checked one overflows or `op`
+    // is another operator.
+    private static func fold(_ op: BinOp, _ a: Int, _ b: Int, _ t: Type) -> Int? {
+        switch t {
+        case .int:
+            switch op {
+            case .add: let (r, o) = a.addingReportingOverflow(b); return o ? nil : r
+            case .sub: let (r, o) = a.subtractingReportingOverflow(b); return o ? nil : r
+            case .mul: let (r, o) = a.multipliedReportingOverflow(by: b); return o ? nil : r
+            case .wrapAdd: return a &+ b
+            case .wrapSub: return a &- b
+            case .wrapMul: return a &* b
+            default: return nil
+            }
+        case .uint64:
+            let x = UInt64(bitPattern: Int64(a)), y = UInt64(bitPattern: Int64(b))
+            let r: UInt64, o: Bool
+            switch op {
+            case .add: (r, o) = x.addingReportingOverflow(y)
+            case .sub: (r, o) = x.subtractingReportingOverflow(y)
+            case .mul: (r, o) = x.multipliedReportingOverflow(by: y)
+            case .wrapAdd: (r, o) = (x &+ y, false)
+            case .wrapSub: (r, o) = (x &- y, false)
+            case .wrapMul: (r, o) = (x &* y, false)
+            default: return nil
+            }
+            return o ? nil : Int(Int64(bitPattern: r))
+        case .uint8:
+            let x = a & 0xff, y = b & 0xff
+            let r: Int
+            switch op {
+            case .add, .wrapAdd: r = x + y
+            case .sub, .wrapSub: r = x - y
+            case .mul, .wrapMul: r = x * y
+            default: return nil
+            }
+            if (op == .add || op == .sub || op == .mul) && !(0...255).contains(r) { return nil }
+            return r & 0xff
+        default:
+            return nil
         }
     }
 

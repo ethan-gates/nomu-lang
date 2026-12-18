@@ -3,9 +3,10 @@ import ast
 import support
 import LLVM_C
 
-// SSAIR→LLVM egress — integer arithmetic (`syntax.md` §3, Operators; Swift's rules):
-//   • `+ - *` trap on overflow, signed for `Int` and unsigned for `UInt8` and `UInt64`: the `with.overflow`
-//     intrinsic, then a branch to the runtime's `rtOverflowTrap`. `&+ &- &*` wrap.
+// SSAIR→LLVM egress — integer arithmetic (`syntax.md` §3, Operators; Rust's rules):
+//   • `+ - *` trap on overflow in a build with overflow checks (`opt.overflow_checks`, debug), signed for `Int`
+//     and unsigned for `UInt8` and `UInt64`: the `with.overflow` intrinsic, then a branch to the runtime's
+//     `rtOverflowTrap`. Without them (release) they wrap, as `&+ &- &*` always do.
 //   • `/` and `%` trap on a zero divisor (`rtDivisionByZeroTrap`), and on `Int.min / -1` and `Int.min % -1`.
 //   • `<<` and `>>` are smart shifts: a count at or past the width gives 0, or for `>>` on `Int` the sign fill; a
 //     negative count shifts the other way. `&<<` and `&>>` mask the count to the width.
@@ -17,12 +18,12 @@ enum EgressArithmetic {
     static func lower(_ g: SSAIRToLLVM, _ op: BinOp, _ lv: LLVMValueRef, _ rv: LLVMValueRef, unsigned: Bool) -> LLVMValueRef? {
         let b = g.b
         switch op {
-        case .add: return checked(g, unsigned ? "uadd" : "sadd", lv, rv)
-        case .sub: return checked(g, unsigned ? "usub" : "ssub", lv, rv)
-        case .mul: return checked(g, unsigned ? "umul" : "smul", lv, rv)
-        case .wrapAdd: return LLVMBuildAdd(b, lv, rv, "add")
-        case .wrapSub: return LLVMBuildSub(b, lv, rv, "sub")
-        case .wrapMul: return LLVMBuildMul(b, lv, rv, "mul")
+        case .add where g.e.overflowChecks: return checked(g, unsigned ? "uadd" : "sadd", lv, rv)
+        case .sub where g.e.overflowChecks: return checked(g, unsigned ? "usub" : "ssub", lv, rv)
+        case .mul where g.e.overflowChecks: return checked(g, unsigned ? "umul" : "smul", lv, rv)
+        case .add, .wrapAdd: return LLVMBuildAdd(b, lv, rv, "add")
+        case .sub, .wrapSub: return LLVMBuildSub(b, lv, rv, "sub")
+        case .mul, .wrapMul: return LLVMBuildMul(b, lv, rv, "mul")
         case .div, .mod:
             divisorCheck(g, lv, rv, unsigned: unsigned)
             if op == .div { return unsigned ? LLVMBuildUDiv(b, lv, rv, "div") : LLVMBuildSDiv(b, lv, rv, "div") }

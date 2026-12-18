@@ -233,6 +233,27 @@ func selectForDial(_ templates: [ImportedTemplate], mode: MonoMode, consumer: NO
     return selected
 }
 
+// The dependencies' small bodies to inject for cross-module inlining (task 182): those the module's own code names (a
+// function by the name it calls, a method by its type's name), and those the selected bodies name in turn. In the
+// order the dependencies ship them, so the module's functions come out in the same order on every build.
+func selectInlinable(_ bodies: [ImportedTemplate], consumer: NOIRModule) -> [ImportedTemplate] {
+    guard !bodies.isEmpty else { return [] }
+    func key(_ b: ImportedTemplate) -> String { ExternalName.encode(origin: b.origin, name: noirDeclName(b.decl)) }
+    var byKey: [String: [ImportedTemplate]] = [:]
+    for b in bodies { byKey[key(b), default: []].append(b) }
+    var named = Set<String>()
+    for decl in consumer.decls { named.formUnion(collectReferencedNames(decl)) }
+    var selected = Set<String>()
+    var work = named.filter { byKey[$0] != nil }.sorted()
+    while let k = work.popLast() {
+        guard selected.insert(k).inserted else { continue }
+        for b in byKey[k]! {
+            work += collectReferencedNames(b.decl).filter { byKey[$0] != nil && !selected.contains($0) }.sorted()
+        }
+    }
+    return bodies.filter { selected.contains(key($0)) }
+}
+
 private func noirDeclName(_ d: NOIRDecl) -> String {
     switch d {
     case .funcDecl(let f):   return f.name

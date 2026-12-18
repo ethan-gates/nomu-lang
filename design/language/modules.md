@@ -404,8 +404,15 @@ build materializes them. (Layout: [190](../plans/tasks/190-explicit-module-build
   `mutating`-keyword argument lives here.)
 - Dependencies by mode: **debug depends on deps' `.nmi` only** (a dep body edit that leaves its `.nmi`
   identical does not rebuild dependents — the fast loop); **release additionally depends on deps'
-  `.bir`** to specialize. Cross-module specialization happens inside the consuming module's compile;
-  duplicate instances fold at link (COMDAT). No per-instance build actions.
+  `.bir`** to specialize and to inline. Cross-module specialization happens inside the consuming module's compile;
+  duplicate instances fold at link (COMDAT). No per-instance build actions. A job's cache key covers a dependency's
+  `.bir` only when the compile reads it.
+- **Cross-module inlining (release; task [182](../plans/tasks/182-cross-module-inlining.md)).** A library's `.bir`
+  also carries its small non-generic bodies: those an importer can call (a `package` or `public` function, a member
+  of an exported type) that the SSAIR inliner's size caps admit, measured on the library's own lowering, with the
+  non-exported functions they call. The `.bir` is therefore written with the `.nmi`, after module inference. An
+  importer inlines them before LLVM and returns any it still calls to declarations of the library's symbol, so a
+  binary holds one copy (Swift's `@inlinable` model). No annotation chooses the bodies, and no LTO is involved.
 
 **Interface / IR serialization — Decided: bespoke binary** (v1 sketch in task
 [100](../plans/tasks/100-modules.md); optimization in task
@@ -438,8 +445,7 @@ version. **No compression**, preserving read-without-a-demangler; revisitable if
 public signatures are its interface; visibility tiers map to linkage (`private`/`internal`/`package`
 hidden/internal, `public` external); single-version policy repo-wide (external deps, when added).
 
-**Still deferred:** the release specialization threshold (task 145), cross-module inlining
-(release-mode, needs `.bir` + LTO), prelude/implicit-import emission (task
+**Still deferred:** the release specialization threshold (task 145), prelude/implicit-import emission (task
 [136](../plans/tasks/136-incremental-compilation.md)), distribution format, and the dependency
 resolver algorithm. None are on the near-term single-package path.
 

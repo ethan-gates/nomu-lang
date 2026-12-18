@@ -1,0 +1,164 @@
+// An array a loop writes and shares with nothing is made unique once before the loop, and the loop's writes skip the
+// copy-on-write test (SSAIR's `ArrayUniqueness`, task 117.2). Each case checks that no other holder sees the loop's
+// writes: a copy made before the loop, one made in it, an array passed to a call, captured, sent to a fiber, an
+// array of arrays, a class's field, nested loops, a loop that runs no iteration on the shared empty array. A debug
+// build tests every write the pass let skip the test, and traps if its buffer is marked.
+
+class Holder {
+    var items: Array<Int>
+}
+
+fun total(xs: Array<Int>) -> Int {
+    var t = 0
+    for x in xs {
+        t = t &+ x
+    }
+    return t
+}
+
+fun keep(ch: Channel<Array<Int>>, xs: Array<Int>) {
+    ch.send(xs)
+}
+
+fun filled(n: Int) -> Array<Int> {
+    var a: Array<Int> = []
+    var i = 0
+    while i < n {
+        a.append(i)
+        i = i + 1
+    }
+    return a
+}
+
+fun main() {
+    // A copy before the loop: the loop copies the array once, before it starts.
+    var a = filled(n: 5)
+    let before = a
+    var i = 0
+    while i < a.count {
+        a[i] = a[i] * 10
+        i = i + 1
+    }
+    print(total(xs: before))
+    print(",")
+    print(total(xs: a))
+    print(" ")
+
+    // A copy in the loop: each iteration's copy holds the array as it was.
+    var b = filled(n: 4)
+    var seen = 0
+    i = 0
+    while i < b.count {
+        let snap = b
+        b[i] = 100
+        seen = seen + snap[i]
+        i = i + 1
+    }
+    print(seen)
+    print(",")
+    print(total(xs: b))
+    print(" ")
+
+    // Passed to a call in the loop.
+    var c = filled(n: 4)
+    var sums = 0
+    i = 0
+    while i < c.count {
+        sums = sums + total(xs: c)
+        c[i] = 0
+        i = i + 1
+    }
+    print(sums)
+    print(" ")
+
+    // Captured in the loop.
+    var d = filled(n: 3)
+    var fs: Array<() -> Int> = []
+    i = 0
+    while i < d.count {
+        fs.append({ () -> Int in return total(xs: d) })
+        d[i] = 0
+        i = i + 1
+    }
+    for f in fs {
+        print(f())
+        print(";")
+    }
+    print(" ")
+
+    // Sent to another fiber in the loop.
+    var e = filled(n: 3)
+    let ch = Channel<Array<Int>>.make(capacity: 3)
+    i = 0
+    while i < e.count {
+        fiber keep(ch, e)
+        e[i] = 0
+        i = i + 1
+    }
+    var got = 0
+    i = 0
+    while i < 3 {
+        switch ch.receive() {
+        case .some(let xs): got = got + total(xs: xs)
+        case .none: got = got - 1000
+        }
+        i = i + 1
+    }
+    print(got)
+    print(" ")
+
+    // An array of arrays, written through an element.
+    let row = filled(n: 2)
+    var grid = [row, row]
+    i = 0
+    while i < grid.count {
+        grid[i][0] = 7
+        i = i + 1
+    }
+    print(total(xs: row))
+    print(",")
+    print(total(xs: grid[0]) + total(xs: grid[1]))
+    print(" ")
+
+    // A class's field.
+    let h = Holder(items: filled(n: 3))
+    let fieldBefore = h.items
+    i = 0
+    while i < h.items.count {
+        h.items[i] = 9
+        i = i + 1
+    }
+    print(total(xs: fieldBefore))
+    print(",")
+    print(total(xs: h.items))
+    print(" ")
+
+    // Nested loops: the inner one writes, the outer one copies between them.
+    var m = filled(n: 3)
+    var copies = 0
+    var r = 0
+    while r < 3 {
+        let atRound = m
+        var j = 0
+        while j < m.count {
+            m[j] = m[j] + 1
+            j = j + 1
+        }
+        copies = copies + total(xs: atRound)
+        r = r + 1
+    }
+    print(copies)
+    print(",")
+    print(total(xs: m))
+    print(" ")
+
+    // No iteration, on the shared empty array.
+    var none: Array<Int> = []
+    i = 0
+    while i < none.count {
+        none[i] = 1
+        i = i + 1
+    }
+    print(none.count)
+    print("\n")
+}

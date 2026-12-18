@@ -22,7 +22,7 @@ public enum TokenKind: Hashable {
     case kwSwitch, kwCase, kwReturn
     case kwIf, kwElse
     case kwIn
-    case kwWhile, kwBreak, kwContinue
+    case kwWhile, kwFor, kwBreak, kwContinue
     case kwType, kwWhere   // associated types and their constraints (task 118)
 
     // Punctuation
@@ -32,6 +32,7 @@ public enum TokenKind: Hashable {
     case colon                // :
     case arrow                // ->
     case dot                  // .
+    case dotDotLt             // ..< — the half-open range
     case comma                // ,
 
     // Operators
@@ -91,6 +92,7 @@ extension TokenKind {
         case .kwElse: return "else"
         case .kwIn: return "in"
         case .kwWhile: return "while"
+        case .kwFor: return "for"
         case .kwType: return "type"
         case .kwWhere: return "where"
         case .kwBreak: return "break"

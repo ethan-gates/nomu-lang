@@ -7,7 +7,8 @@
 
 Bitwise `& | ^`, shift `<< >>`, and prefix `- ! ~` (Int + UInt8; `- ! ~` desugar to binary forms in
 `Sema.checkUnary`). Overflow was raw wrapping arithmetic; [274](274-operators-as-functions.md).5.2 replaced it with
-Swift's rules (checked `+ - *`, `&+ &- &*` wrapping). Comparison
+Swift's rules (checked `+ - *`, `&+ &- &*` wrapping), and [122](122-numeric-semantics.md).1 with Rust's (checked in
+debug builds only). Comparison
 type-checking rejects non-numeric `== != < >` with a clean error (`Sema.binaryResult`).
 
 Logical `&&` / `||` (short-circuit). Both operands `Bool`, result `Bool` (`Sema.binaryResult`). They

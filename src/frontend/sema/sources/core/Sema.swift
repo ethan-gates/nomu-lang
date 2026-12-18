@@ -134,6 +134,7 @@ public struct Sema {
     var taskCounter = 0              // names each `task` site's `Task` binding (`$taskN`)
     var selectCounter = 0            // names each `select` site's temporaries (`$selN`)
     var compoundCounter = 0          // names each compound assignment's temporaries (`$cN`)
+    var forCounter = 0               // names each `for` loop's sequence and iterator (`$seqN`, `$itN`)
 
     // M5 5.2.1: the generic type parameters (`T`, `U`) in scope while resolving a generic
     // decl's signatures — a bare name here resolves to `.typeParam`, not an unknown type.
@@ -1487,6 +1488,12 @@ public struct Sema {
     // Whether `name` is an immutable local: a `let` binding or a parameter, not a field of `self`.
     func isImmutableLocal(_ name: String) -> Bool {
         for scope in scopes.reversed() { if let l = scope[name] { return l.fieldIsMutable == nil && !l.isMutable } }
+        return false
+    }
+
+    // Whether `name` is a field of `self` read by its bare name.
+    func isSelfField(_ name: String) -> Bool {
+        for scope in scopes.reversed() { if let l = scope[name] { return l.fieldIsMutable != nil } }
         return false
     }
 

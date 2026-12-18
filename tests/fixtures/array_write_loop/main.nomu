@@ -1,0 +1,29 @@
+// A loop that reads and writes an array it owns, bounded by its count (task 117.2): built optimized, the array is
+// made unique before the loop, so the loop has no copy-on-write call, and the count is read once, since an element
+// store cannot change it, so the bound proves each index in range and the loop keeps no bounds check. The results
+// are read with `for`, which has none either. With `array_uniqueness` off, the copy-on-write call stays in the loop,
+// the count is read on every iteration, and the bounds check stays.
+
+fun scaled(n: Int, k: Int) -> Int {
+    var a: Array<Int> = []
+    var i = 0
+    while i < n {
+        a.append(i)
+        i = i &+ 1
+    }
+    i = 0
+    while i < a.count {
+        a[i] = a[i] &* k
+        i = i &+ 1
+    }
+    var t = 0
+    for x in a {
+        t = t &+ x
+    }
+    return t
+}
+
+fun main() {
+    print(scaled(n: 100, k: 3))
+    print("\n")
+}

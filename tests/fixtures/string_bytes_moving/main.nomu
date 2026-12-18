@@ -1,0 +1,66 @@
+// A loop reading a string's bytes, call-free once `String.count` and `byte(at:)` inline (task 182), is strip-mined
+// in release (task 117.2.6): its poll moves to the chunk's end while each byte's address is made in the loop. One
+// fiber allocates to force minor collections; another sums the bytes of freshly built heap strings, which a
+// collection at a poll moves. Every sum must be the string's.
+class Box {
+  var v: Int
+}
+
+fun churner(n: Int) -> Int {
+  var i = 0
+  var s = 0
+  while i < n {
+    let b = Box(v: i)
+    s = s + b.v
+    i = i + 1
+  }
+  return s % 7
+}
+
+// 10,240 bytes: 256 runs of `x` and 39 `y`s, whose bytes sum to 1,238,784.
+fun mk() -> String {
+  var s = "x".concat("yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy")
+  var j = 0
+  while j < 8 {
+    s = s.concat(s)
+    j = j + 1
+  }
+  return s
+}
+
+fun byteSum(s: String) -> Int {
+  var sum = 0
+  var i = 0
+  while i < s.count {
+    sum = sum &+ s.byte(at: i).int
+    i = i &+ 1
+  }
+  return sum
+}
+
+fun summer(rounds: Int) -> Int {
+  var bad = 0
+  var r = 0
+  while r < rounds {
+    let s = mk()
+    var k = 0
+    while k < 20 {
+      if byteSum(s) != 1238784 {
+        bad = bad + 1
+      }
+      k = k + 1
+    }
+    r = r + 1
+  }
+  return bad
+}
+
+fun main() {
+  let c = task churner(20000000)
+  let x = task summer(2000)
+  print("bad ")
+  print(x.join())
+  print(" ")
+  print(c.join())
+  print("\n")
+}

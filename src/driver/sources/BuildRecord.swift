@@ -107,7 +107,11 @@ enum CompileReason {
             if rest.hasSuffix(".nmi") {
                 return "dependency \(module(rest.dropLast(4))): " + interfaceChange(name, oldDetails, newDetails)
             }
-            if rest.hasSuffix(".bir") { return "dependency \(module(rest.dropLast(4))): templates (.bir) changed" }
+            // A `.bir` enters a key only when the compile reads it (`JobKeyer.key`), so one side may lack it.
+            if rest.hasSuffix(".bir") {
+                let what = old[name] == nil ? "now read" : new[name] == nil ? "no longer read" : "changed"
+                return "dependency \(module(rest.dropLast(4))): bodies (.bir) \(what)"
+            }
             if rest.hasSuffix(".package") { return "dependency \(module(rest.dropLast(8))): package changed" }
         }
         switch name {

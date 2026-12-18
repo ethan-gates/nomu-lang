@@ -23,9 +23,9 @@ enum EgressArrays {
         let start = const(g, g.e.arrayElementStart)
         let n = const(g, elements.count)
         let buf = g.e.rtAllocManaged(LLVMBuildAdd(g.b, start, LLVMBuildMul(g.b, n, stride, "lit.nb"), "lit.bytes"))
-        LLVMBuildStore(g.b, header, buf)
-        LLVMBuildStore(g.b, n, g.e.gepByte(buf, const(g, 8)))
-        LLVMBuildStore(g.b, n, g.e.gepByte(buf, const(g, g.e.arrayCountOffset)))
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, header, buf)!)
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, n, g.e.gepByte(buf, const(g, 8)))!)
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, n, g.e.gepByte(buf, const(g, g.e.arrayCountOffset)))!)
         for (i, el) in elements.enumerated() {
             let off = LLVMBuildAdd(g.b, start, LLVMBuildMul(g.b, const(g, i), stride, "lit.mul"), "lit.off")!
             g.storeArrayElement(buf, g.e.gepByte(buf, off), el, elem, span)
@@ -50,7 +50,9 @@ enum EgressArrays {
 
     // The buffer's element count.
     static func count(_ g: SSAIRToLLVM, _ buf: LLVMValueRef) -> LLVMValueRef {
-        LLVMBuildLoad2(g.b, g.e.i64, g.e.gepByte(buf, const(g, g.e.arrayCountOffset)), "arr.count")!
+        let n = LLVMBuildLoad2(g.b, g.e.i64, g.e.gepByte(buf, const(g, g.e.arrayCountOffset)), "arr.count")!
+        g.e.tagArrayHeader(n)
+        return n
     }
 
     static func elementAddr(_ g: SSAIRToLLVM, _ buf: SSAValue, _ index: SSAValue, _ elemType: Type, _ span: Span) -> LLVMValueRef {
@@ -72,8 +74,38 @@ enum EgressArrays {
         return buf
     }
 
+    // `__arraySetUnique(buf, i, x)`: `__arraySet` in a loop that made the buffer unique before it began and shares it
+    // with nothing (`ArrayUniqueness`): check `i` and store, with no copy-on-write test. A debug build tests the
+    // header anyway and traps on a marked buffer (`rtUniqueWriteTrap`), which would be a compiler bug.
+    static func emitArraySetUnique(_ g: SSAIRToLLVM, _ args: [SSAValue], _ span: Span) -> LLVMValueRef? {
+        guard args.count == 3, case .array(let elem) = args[0].type else {
+            g.e.fail("__arraySetUnique expects an array, an index and an element", span); return nil
+        }
+        let buf = g.val(args[0]), idxV = g.val(args[1])
+        emitBoundscheck(g, idxV, count(g, buf))
+        if g.e.checksUniqueWrites, let fn = g.e.currentFn {
+            let trapBB = LLVMAppendBasicBlockInContext(g.ctx, fn, "uniq.wrong")!
+            let okBB = LLVMAppendBasicBlockInContext(g.ctx, fn, "uniq.ok")!
+            g.e.setBranchWeights(LLVMBuildCondBr(g.b, isMarked(g, loadHeader(g, buf, "uniq.header")), trapBB, okBB)!,
+                                 taken: 1, notTaken: 1 << 20)
+            LLVMPositionBuilderAtEnd(g.b, trapBB)
+            let trap = g.e.runtimePreludeFn("rtUniqueWriteTrap", ret: g.e.voidTy, params: [])
+            let pending = g.e.pendingDeopt
+            g.e.pendingDeopt = nil
+            g.e.markCallGCLeaf(g.e.buildCall(trap.fn, trap.ty, [])!)
+            g.e.pendingDeopt = pending
+            LLVMBuildUnreachable(g.b)
+            LLVMPositionBuilderAtEnd(g.b, okBB)
+        }
+        guard let stride = g.arrayStride(elem, span) else { return nil }
+        let off = LLVMBuildAdd(g.b, const(g, g.e.arrayElementStart), LLVMBuildMul(g.b, idxV, stride, "arr.mul"), "arr.off")!
+        g.storeArrayElement(buf, g.e.gepByte(buf, off), args[2], elem, span)
+        return buf
+    }
+
     // `__arrayUnique(buf)`: the buffer, or a copy of it when its header is marked. The caller checks its index
-    // first, so the static empty buffer never reaches the copy.
+    // first, so the static empty buffer never reaches the copy; a loop that writes an array makes it unique with no
+    // index (`ArrayUniqueness`), and an empty buffer stays as it is.
     static func emitArrayUnique(_ g: SSAIRToLLVM, _ args: [SSAValue], _ span: Span) -> LLVMValueRef? {
         guard args.count == 1, case .array(let elem) = args[0].type, let stride = g.arrayStride(elem, span) else {
             g.e.fail("__arrayUnique expects an array", span); return nil
@@ -92,6 +124,7 @@ enum EgressArrays {
         let word = loadHeader(g, buf0, "app.header")
         let len = count(g, buf0)
         let cap = LLVMBuildLoad2(g.b, g.e.i64, g.e.gepByte(buf0, const(g, 8)), "app.cap")!
+        g.e.tagArrayHeader(cap)
         let full = LLVMBuildICmp(g.b, LLVMIntUGE, len, cap, "app.full")!
         let marked = isMarked(g, word)
         let fresh = LLVMBuildOr(g.b, full, marked, "app.fresh")!
@@ -116,12 +149,15 @@ enum EgressArrays {
         let buf = phi(g, [(buf0, fromBB), (newBuf, grewBB)], "app.buf")
         let off = LLVMBuildAdd(g.b, const(g, g.e.arrayElementStart), LLVMBuildMul(g.b, len, strideV, "app.mul"), "app.off")!
         g.storeArrayElement(buf, g.e.gepByte(buf, off), args[1], elem, span)
-        LLVMBuildStore(g.b, LLVMBuildAdd(g.b, len, const(g, 1), "app.inc"), g.e.gepByte(buf, const(g, g.e.arrayCountOffset)))
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, LLVMBuildAdd(g.b, len, const(g, 1), "app.inc"),
+                                          g.e.gepByte(buf, const(g, g.e.arrayCountOffset)))!)
         return buf
     }
 
     // `buf`, or, when its header carries the shared or lent bit, a fresh unmarked buffer holding its elements with
-    // room for exactly those. The exclusive bit traps.
+    // room for exactly those. The exclusive bit traps. An empty buffer is `buf` itself, marked or not: no element can
+    // be written in it (every write checks its index first), and the static empty buffer, marked for good, is not
+    // copied each time a loop that writes an array makes it unique (`ArrayUniqueness`).
     private static func unique(_ g: SSAIRToLLVM, _ buf: LLVMValueRef, _ elem: Type, _ stride: LLVMValueRef,
                                _ span: Span) -> LLVMValueRef? {
         guard let fn = g.e.currentFn else { return nil }
@@ -134,6 +170,10 @@ enum EgressArrays {
         LLVMPositionBuilderAtEnd(g.b, copyBB)
         trapIfExclusive(g, word)
         let len = count(g, buf)
+        let emptyBB = LLVMGetInsertBlock(g.b)!
+        let fullBB = LLVMAppendBasicBlockInContext(g.ctx, fn, "uniq.full")!
+        LLVMBuildCondBr(g.b, LLVMBuildICmp(g.b, LLVMIntEQ, len, const(g, 0), "uniq.empty")!, contBB, fullBB)
+        LLVMPositionBuilderAtEnd(g.b, fullBB)
         let typeId = LLVMBuildAnd(g.b, word, const(g, 0xFFFF_FFFF), "uniq.typeid")!
         let newBuf = copy(g, buf, header: typeId, count: len, cap: len, elem: elem, stride: stride,
                           marking: g.e.holdsArrays(elem) ? len : nil, span)
@@ -142,7 +182,7 @@ enum EgressArrays {
         LLVMBuildBr(g.b, contBB)
 
         LLVMPositionBuilderAtEnd(g.b, contBB)
-        return phi(g, [(buf, fromBB), (newBuf, copiedBB)], "uniq.buf")
+        return phi(g, [(buf, fromBB), (buf, emptyBB), (newBuf, copiedBB)], "uniq.buf")
     }
 
     // A fresh buffer with `header` (a descriptor, no copy-on-write bits), `cap` and `count`, holding the first
@@ -154,9 +194,9 @@ enum EgressArrays {
                              _ span: Span) -> LLVMValueRef {
         let start = const(g, g.e.arrayElementStart)
         let newBuf = g.e.rtAllocManaged(LLVMBuildAdd(g.b, start, LLVMBuildMul(g.b, cap, stride, "cow.nb"), "cow.bytes"))
-        LLVMBuildStore(g.b, header, newBuf)
-        LLVMBuildStore(g.b, cap, g.e.gepByte(newBuf, const(g, 8)))
-        LLVMBuildStore(g.b, count, g.e.gepByte(newBuf, const(g, g.e.arrayCountOffset)))
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, header, newBuf)!)
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, cap, g.e.gepByte(newBuf, const(g, 8)))!)
+        g.e.tagArrayHeader(LLVMBuildStore(g.b, count, g.e.gepByte(newBuf, const(g, g.e.arrayCountOffset)))!)
         let (memcpy, mty) = g.e.runtimeFn("memcpy", ret: g.e.i8ptr, params: [g.e.i8ptr, g.e.i8ptr, g.e.i64], varArg: false)
         _ = g.e.buildCall(memcpy, mty, [g.e.toUnmanaged(g.e.gepByte(newBuf, start)),
                                         g.e.toUnmanaged(g.e.gepByte(buf, start)),
@@ -276,6 +316,7 @@ enum EgressArrays {
     // A buffer's header word, read relaxed: another fiber may set a copy-on-write bit in it at the same time.
     private static func loadHeader(_ g: SSAIRToLLVM, _ buf: LLVMValueRef, _ name: String) -> LLVMValueRef {
         let word = LLVMBuildLoad2(g.b, g.e.i64, buf, name)!
+        g.e.tagArrayHeader(word)
         LLVMSetOrdering(word, LLVMAtomicOrderingMonotonic)
         LLVMSetAlignment(word, 8)
         return word

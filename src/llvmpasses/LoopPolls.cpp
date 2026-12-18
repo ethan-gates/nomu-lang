@@ -26,6 +26,8 @@
 
 #include "NomuLLVMPasses.h"
 
+#include <optional>
+
 #include "llvm/Analysis/CFG.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ScalarEvolution.h"
@@ -151,12 +153,19 @@ constexpr unsigned MaxChunk = 1000;
 constexpr unsigned ChunkBudget = 16384;
 
 
-// Whether `I` is a call the inner loop may not keep: any call but debug and lifetime markers and the program's
-// side-effect-free intrinsics. Such a loop keeps its poll where it is.
+// Whether `I` is a call the inner loop may not keep: any call but debug and lifetime markers, the program's
+// side-effect-free intrinsics and the frame-address markers. Such a loop keeps its poll where it is. A marker is an
+// identity (a string's byte address, `nomu.raw.interior`), which `nomu-track-frame-addresses` makes a tracked value
+// after optimization, so a stop at the chunk's poll records it as at any other.
 bool blocksStripMining(const Instruction &I) {
   auto *CB = dyn_cast<CallBase>(&I);
   if (!CB || isa<DbgInfoIntrinsic>(CB) || CB->isLifetimeStartOrEnd() || isLoopPoll(I))
     return false;
+  if (const Function *Callee = CB->getCalledFunction()) {
+    StringRef Name = Callee->getName();
+    if (Name == "nomu.frame.addr" || Name == "nomu.raw.interior")
+      return false;
+  }
   if (auto *II = dyn_cast<IntrinsicInst>(CB))
     return !II->onlyAccessesInaccessibleMemOrArgMem() && II->mayHaveSideEffects();
   return true;
@@ -194,15 +203,100 @@ CallInst *candidate(Loop *L, unsigned &Chunk) {
   return Chunk >= 2 ? Poll : nullptr;
 }
 
+// An uncounted loop whose latch compares an induction variable with a bound the loop does not change, the variable
+// stepping by one toward the bound: the loop goes on while `V Stay Inv`. Wrapping arithmetic leaves many such loops
+// with no trip count (`h >= start` while `h - 1` may wrap past it), yet a chunk can still be bounded on the variable
+// itself. `Phi` is the header φ `V` moves with, `Delta` their difference in one iteration.
+struct IVExit {
+  Value *V;
+  Value *Inv;
+  CmpInst::Predicate Stay;
+  PHINode *Phi;
+  int64_t Delta;
+  int64_t Step;   // +1 going up to the bound, -1 going down to it
+};
+
+std::optional<IVExit> ivExit(Loop *L, BranchInst *LatchBr, unsigned Back, ScalarEvolution &SE) {
+  auto *Cmp = dyn_cast<ICmpInst>(LatchBr->getCondition());
+  if (!Cmp)
+    return std::nullopt;
+  CmpInst::Predicate Stay = Back == 0 ? Cmp->getPredicate() : Cmp->getInversePredicate();
+  Value *V = Cmp->getOperand(0), *Inv = Cmp->getOperand(1);
+  if (!L->isLoopInvariant(Inv)) {
+    std::swap(V, Inv);
+    Stay = CmpInst::getSwappedPredicate(Stay);
+  }
+  if (!L->isLoopInvariant(Inv) || !V->getType()->isIntegerTy() || V->getType()->getIntegerBitWidth() > 64)
+    return std::nullopt;
+  auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(V));
+  if (!AR || AR->getLoop() != L || !AR->isAffine())
+    return std::nullopt;
+  auto *StepC = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+  if (!StepC)
+    return std::nullopt;
+  int64_t Step = StepC->getAPInt().getSExtValue();
+  bool Up = Stay == ICmpInst::ICMP_SLT || Stay == ICmpInst::ICMP_SLE || Stay == ICmpInst::ICMP_ULT ||
+            Stay == ICmpInst::ICMP_ULE;
+  bool Down = Stay == ICmpInst::ICMP_SGT || Stay == ICmpInst::ICMP_SGE || Stay == ICmpInst::ICMP_UGT ||
+              Stay == ICmpInst::ICMP_UGE;
+  if (!(Up && Step == 1) && !(Down && Step == -1))
+    return std::nullopt;
+  for (PHINode &Phi : L->getHeader()->phis()) {
+    if (Phi.getType() != V->getType())
+      continue;
+    auto *PAR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&Phi));
+    if (!PAR || PAR->getLoop() != L)
+      continue;
+    if (auto *D = dyn_cast<SCEVConstant>(SE.getMinusSCEV(AR, PAR)))
+      return IVExit{V, Inv, Stay, &Phi, D->getAPInt().getSExtValue(), Step};
+  }
+  return std::nullopt;
+}
+
+// The bound a chunk of `IV`'s loop stays within, computed at the chunk's start from `First`, the variable's value in
+// the chunk's first iteration: the variable's value `Chunk - 1` steps on, met with the loop's own bound (the smaller
+// going up, the larger going down), so the latch's one test `V Stay bound` leaves after at most `Chunk` iterations.
+// A `<=` or `>=` test goes on at the bound itself, so its chunk bound is one step nearer. Where `Chunk - 1` steps
+// would wrap (near the type's end) the bound is one the first iteration already fails, and those chunks run once each.
+// `Ends` is whether the loop's own bound is the chunk's: the loop ends in this chunk, unless another exit leaves first.
+Value *chunkBound(IRBuilder<> &B, const IVExit &IV, Value *First, unsigned Chunk, Value **Ends) {
+  Type *Ty = IV.V->getType();
+  unsigned W = Ty->getIntegerBitWidth();
+  bool Signed = ICmpInst::isSigned(IV.Stay);
+  bool Incl = ICmpInst::isNonStrictPredicate(IV.Stay);
+  uint64_t Reach = Chunk - (Incl ? 2 : 1);
+  APInt Room(W, Chunk - 1);
+  if (IV.Step == 1) {
+    APInt Max = Signed ? APInt::getSignedMaxValue(W) : APInt::getMaxValue(W);
+    Value *Fits = B.CreateICmp(Signed ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_ULE, First, ConstantInt::get(Ty, Max - Room),
+                               "chunk.fits");
+    Value *Far = B.CreateAdd(First, ConstantInt::get(Ty, Reach), "chunk.far");
+    Value *Met = B.CreateBinaryIntrinsic(Signed ? Intrinsic::smin : Intrinsic::umin, IV.Inv, Far, nullptr, "chunk.met");
+    Value *Once = Incl ? B.CreateSub(First, ConstantInt::get(Ty, 1), "chunk.once") : First;
+    *Ends = B.CreateAnd(Fits, B.CreateICmpEQ(Met, IV.Inv), "chunk.last");
+    return B.CreateSelect(Fits, Met, Once, "chunk.bound");
+  }
+  APInt Min = Signed ? APInt::getSignedMinValue(W) : APInt::getMinValue(W);
+  Value *Fits = B.CreateICmp(Signed ? ICmpInst::ICMP_SGE : ICmpInst::ICMP_UGE, First, ConstantInt::get(Ty, Min + Room),
+                             "chunk.fits");
+  Value *Far = B.CreateSub(First, ConstantInt::get(Ty, Reach), "chunk.far");
+  Value *Met = B.CreateBinaryIntrinsic(Signed ? Intrinsic::smax : Intrinsic::umax, IV.Inv, Far, nullptr, "chunk.met");
+  Value *Once = Incl ? B.CreateAdd(First, ConstantInt::get(Ty, 1), "chunk.once") : First;
+  *Ends = B.CreateAnd(Fits, B.CreateICmpEQ(Met, IV.Inv), "chunk.last");
+  return B.CreateSelect(Fits, Met, Once, "chunk.bound");
+}
+
 // Strip-mine `L` around its poll `Poll`, `Chunk` iterations a chunk. With preheader P, header H and latch T:
 //
 //   P → O (the outer header: the header's values as φs, then the poll) → H … T → X (a chunk's end) → O or out
 //
-// A counter c, 0 at O, counts the chunk's iterations. When the latch's exit count (`BTC`, the back edges taken, expanded in P), each chunk runs `min(BTC - done, Chunk - 1) + 1`
+// A counter c counts the chunk's iterations. When the latch's exit count (`BTC`, the back edges taken, expanded in P), each chunk runs `min(BTC - done, Chunk - 1) + 1`
 // iterations and the inner latch tests only c, so the inner loop has one countable exit and vectorizes; X leaves
-// once every iteration has run (HotSpot's C2 does the same). Otherwise the latch's own test is `and`ed with c's,
-// and X returns to O while the loop's own test holds. Exits other than the latch's are untouched: they leave
-// both loops.
+// once every iteration has run (HotSpot's C2 does the same). Otherwise, when the latch compares an induction
+// variable stepping by one with a bound the loop does not change (`IVExit`), each chunk narrows that bound
+// (`chunkBound`), the latch tests only the variable against it, as the loop did, and needs no counter; X returns to
+// O while the loop's own test holds. Otherwise the latch's own test is `and`ed with c's, and X returns to O likewise.
+// Exits other than the latch's are untouched: they leave both loops.
 void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
   BasicBlock *P = L->getLoopPreheader();
   BasicBlock *H = L->getHeader();
@@ -230,14 +324,22 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
     }
   }
 
+  // An uncounted loop bounded by an induction variable needs no counter.
+  std::optional<IVExit> IV;
+  if (!Trips && LatchBr->isConditional() && L->isLoopExiting(T))
+    IV = ivExit(L, LatchBr, LatchBr->getSuccessor(0) == H ? 0 : 1, SE);
+
   BasicBlock *O = BasicBlock::Create(C, H->getName() + ".chunk", F, H);
   P->getTerminator()->replaceUsesOfWith(H, O);
   IRBuilder<> B(O);
+  PHINode *IVOuter = nullptr;
   for (PHINode &Phi : H->phis()) {
     PHINode *Outer = B.CreatePHI(Phi.getType(), 2, Phi.getName() + ".outer");
     Outer->addIncoming(Phi.getIncomingValueForBlock(P), P);
     Phi.setIncomingBlock(Phi.getBasicBlockIndex(P), O);
     Phi.setIncomingValue(Phi.getBasicBlockIndex(O), Outer);
+    if (IV && &Phi == IV->Phi)
+      IVOuter = Outer;
   }
   // A counted loop: the iterations already run, and this chunk's last iteration (from 0).
   PHINode *Done = nullptr;
@@ -252,15 +354,37 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
     Value *Rem = B.CreateSub(Trips, Done, "chunk.rem", /*HasNUW=*/true);
     Last = B.CreateBinaryIntrinsic(Intrinsic::umin, Rem, B.getInt64(Chunk - 1), nullptr, "chunk.last");
   }
-  B.CreateBr(H);
+  Value *Bound = nullptr;
+  Value *Ends = nullptr;
+  if (IV) {
+    Value *First = B.CreateAdd(IVOuter, ConstantInt::get(IV->V->getType(), IV->Delta, /*IsSigned=*/true), "chunk.first");
+    Bound = chunkBound(B, *IV, First, Chunk, &Ends);
+  }
+  Value *NotLast = Ends ? B.CreateNot(Ends, "chunk.notlast") : nullptr;
+  Instruction *ToH = B.CreateBr(H);
+  // A chunk the loop ends in skips its poll: the chunk before it polled, and a loop around this one keeps its own,
+  // since a poll that does not run on every iteration of that loop never stands in for its poll. A short inner loop
+  // then polls not at all on most entries.
+  if (NotLast) {
+    Poll->moveBefore(ToH->getIterator());
+    Instruction *Then = SplitBlockAndInsertIfThen(NotLast, Poll->getIterator(), /*Unreachable=*/false);
+    Poll->moveBefore(Then->getIterator());
+  }
 
-  // The chunk counter, first among H's φs.
+  // The chunk counter, first among H's φs, unless the variable bounds the chunk. A counted loop's counts the
+  // iterations run; an uncounted loop's counts down to 0 from `Chunk - 1`, so its latch tests it against zero, which
+  // the subtraction's flags give.
   Type *CountTy = Trips ? I64 : Type::getInt32Ty(C);
-  PHINode *Count = PHINode::Create(CountTy, 2, "chunk.n", H->begin());
-  Count->addIncoming(ConstantInt::get(CountTy, 0), O);
-  B.SetInsertPoint(LatchBr);
-  Value *Next = B.CreateAdd(Count, ConstantInt::get(CountTy, 1), "chunk.next", /*HasNUW=*/true, /*HasNSW=*/true);
-  Count->addIncoming(Next, T);
+  PHINode *Count = nullptr;
+  Value *Next = nullptr;
+  if (!IV) {
+    Count = PHINode::Create(CountTy, 2, "chunk.n", H->begin());
+    Count->addIncoming(ConstantInt::get(CountTy, Trips ? 0 : Chunk - 1), O);
+    B.SetInsertPoint(LatchBr);
+    Next = Trips ? B.CreateAdd(Count, ConstantInt::get(CountTy, 1), "chunk.next", /*HasNUW=*/true, /*HasNSW=*/true)
+                 : B.CreateSub(Count, ConstantInt::get(CountTy, 1), "chunk.next");
+    Count->addIncoming(Next, T);
+  }
 
   // X: the chunk's end. A value of the inner loop used past it passes through a φ in X, keeping the inner loop
   // in LCSSA form for the vectorizer.
@@ -280,7 +404,7 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
     return It->second;
   };
   // Each outer φ takes, from X, what the header's φ takes from the latch.
-  auto HP = std::next(H->phis().begin());   // past the counter
+  auto HP = Count ? std::next(H->phis().begin()) : H->phis().begin();   // past the counter
   for (PHINode &Outer : O->phis()) {
     if (&Outer == Done)
       continue;
@@ -294,10 +418,12 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
     Value *Cond = LatchBr->getCondition();
     B.SetInsertPoint(LatchBr);
     Value *Stay;
-    if (Trips) {
+    if (IV) {
+      Stay = B.CreateICmp(IV->Stay, IV->V, Bound, "chunk.stay");
+    } else if (Trips) {
       Stay = B.CreateICmpULT(Count, Last, "chunk.stay");
     } else {
-      Value *More = B.CreateICmpULT(Next, ConstantInt::get(CountTy, Chunk), "chunk.more");
+      Value *More = B.CreateICmpNE(Count, ConstantInt::get(CountTy, 0), "chunk.more");
       Stay = Back == 0 ? B.CreateAnd(Cond, More, "chunk.stay") : B.CreateAnd(B.CreateNot(Cond), More, "chunk.stay");
     }
     BranchInst::Create(H, X, Stay, LatchBr->getIterator());
@@ -307,7 +433,12 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
           Phi.setIncomingValue(I, close(Phi.getIncomingValue(I)));
           Phi.setIncomingBlock(I, X);
         }
-    if (Trips) {
+    if (IV) {
+      // The loop goes on past the chunk (back to O) while its own test holds, or it is done (the old exit).
+      Value *VAtEnd = close(IV->V);
+      XB.SetInsertPoint(X);
+      XB.CreateCondBr(XB.CreateICmp(IV->Stay, VAtEnd, IV->Inv, "chunk.again"), O, Exit);
+    } else if (Trips) {
       // Every iteration has run once `done` passes the back edges taken.
       Value *Ran = close(Next);
       XB.SetInsertPoint(X);
@@ -324,7 +455,7 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
         XB.CreateCondBr(XCond, Exit, O);
     }
   } else {
-    Value *More = B.CreateICmpULT(Next, ConstantInt::get(CountTy, Chunk), "chunk.more");
+    Value *More = B.CreateICmpNE(Count, ConstantInt::get(CountTy, 0), "chunk.more");
     BranchInst::Create(H, X, More, LatchBr->getIterator());
     XB.SetInsertPoint(X);
     XB.CreateBr(O);

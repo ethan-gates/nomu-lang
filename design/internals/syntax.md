@@ -60,29 +60,35 @@ Surface decisions that belong to a subsystem live with that subsystem, so the sy
   lowercase-identifier path components. — **Decided.**
 - **Operators** — the shipped set and its precedence:
   - Arithmetic `+ - * / %`, wrapping `&+ &- &*`, comparison `== != < > <= >=`, bitwise `& | ^`, shift `<< >>`,
-    masking shift `&<< &>>`, prefix `- ! ~`; each arithmetic, wrapping, bitwise and shift operator has a compound
-    assignment (`+=`, `&<<=`). `&+ &- &*` sit with `+ - *`, `&<< &>>` with the shifts.
-  - **Integer overflow (Swift's rules):** `+ - *` trap when the result does not fit (signed on `Int`, unsigned on
-    `UInt8` and `UInt64`), and so does negating `Int.min`; `/` and `%` trap on a zero divisor and on `Int.min / -1`.
-    `&+ &- &*` wrap. `<<` and `>>` are smart shifts: a count at or past the width gives 0, or the sign fill for `>>`
+    masking shift `&<< &>>`, the range `..<`, prefix `- ! ~`; each arithmetic, wrapping, bitwise and shift operator
+    has a compound assignment (`+=`, `&<<=`). `&+ &- &*` sit with `+ - *`, `&<< &>>` with the shifts.
+  - **Integer overflow (Rust's rules):** in a build with overflow checks (`opt.overflow_checks`: debug, or release
+    with the `overflow_checks` config) `+ - *` trap when the result does not fit (signed on `Int`, unsigned on
+    `UInt8` and `UInt64`), and so does negating `Int.min`; without them (release) they wrap. `+ - *` on integer
+    constants that overflows is a compile error in every build. `/` and `%` trap on a zero divisor and on
+    `Int.min / -1` in every build. `&+ &- &*` wrap in every build, and say that wrapping is meant
+    (`plans/tasks/122-numeric-semantics.md` 122.1). `<<` and `>>` are smart shifts: a count at or past the width gives 0, or the sign fill for `>>`
     on `Int`, and a negative count shifts the other way; `&<<` and `&>>` mask the count to the width. Unsigned
     values have no prefix `-`. A trap prints `fatal error: arithmetic overflow` or `fatal error: division by zero`
     and aborts. — **Decided.**
   - **Compound assignment:** `a += b` is `a = a + b`, the target's base and index evaluated once; a type that
     defines `+=` as an instance function (`fun +=(rhs: Vec)`) gets that instead, which changes the target in place.
     `Array`'s `+=` appends. — **Decided.**
-  - Precedence, loosest to tightest: comparison < `|` < `^` < `&` < shift < additive < multiplicative < prefix < postfix. Bitwise and shift bind **tighter** than comparison (Go-style), so `x & mask == 0` reads as `(x & mask) == 0`.
+  - Precedence, loosest to tightest: comparison < `..<` < `|` < `^` < `&` < shift < additive < multiplicative < prefix < postfix. Bitwise and shift bind **tighter** than comparison (Go-style), so `x & mask == 0` reads as `(x & mask) == 0`. `..<` does not chain, and `0..<n - 1` is `0..<(n - 1)`.
+  - **Range:** `a..<b` is the half-open range, `Int`'s operator function in the prelude, returning a `Range`; `..` and
+    `...` are errors that name it (`plans/tasks/117-loop-improvements.md` 117.1.2). — **Decided.**
   - `&` is bitwise-and in expression position and interface composition (`any A & B`) in type position — the two parse contexts are separate. `<<`/`>>` are recombined from two adjacent `<`/`>` tokens in the parser, so nested generic closes (`Box<Box<Int>>`) are unaffected.
   - `- ! ~` desugar in Sema to binary forms (`0 - x`, `x == false`, `x ^ allOnes`), so no unary node reaches NOIR/SSAIR.
   - **Operator functions:** a type defines an operator as a `static fun` named by its token, in its body or an
     extension: `static fun +(lhs: Vec, rhs: Vec) -> Vec`, prefix `static fun -(v: Vec) -> Vec`. The operators are
-    the arithmetic, comparison, bitwise and shift ones above, and prefix `- ! ~`; `&&` and `||` stay built in.
+    the arithmetic, comparison, bitwise, shift and range ones above, and prefix `- ! ~`; `&&` and `||` stay built in.
     One takes one parameter for a prefix operator and two for the others, takes the enclosing type as one of
     them, and returns `Bool` when it is a comparison; a type may define one operator for several parameter types.
     There is no way to declare a new operator. An interface requires one the same way (`static fun <(lhs: Self, rhs:
     Self) -> Bool`, `interfaces.md` §6.1). — **Decided.**
   - **Resolution:** an operator with an operand of a user type is a call of one of these functions; on two scalars
-    it is the built-in operation; `&&` and `||` are built in on `Bool` only. The candidates are the functions of
+    it is the built-in operation, but for `..<`, which calls the scalars' own functions (`Int`'s); `&&` and `||` are
+    built in on `Bool` only. The candidates are the functions of
     the two operand types; the operands are typed first and the expected type picks nothing; an exact match on both
     parameter types wins, and two matches are an error. An untyped number literal or a leading-dot case takes its
     type from the other operand's candidates, preferring the literal's default type (`Int`, `Double`) when several
@@ -91,7 +97,7 @@ Surface decisions that belong to a subsystem live with that subsystem, so the sy
   - Open: grouping parentheses `(a + b)` do not parse yet (`plans/tasks/114-grouping-parens.md`).
 - **Iteration and associated types** — agreed: `for x in e { … }` over a `Sequence` and the range operator `a..<b`
   (`loops.md`, `plans/tasks/117-loop-improvements.md` 117.1; the prelude's `Iterator` and `Sequence` are built,
-  117.1.1); `type` declarations and bindings and `where` clauses (built, `plans/tasks/118-associated-types.md`).
+  117.1.1, `a..<b`, 117.1.2, and `for`, 117.1.3); `type` declarations and bindings and `where` clauses (built, `plans/tasks/118-associated-types.md`).
   Keywords `for`, `type`, `where`; `..<` sits between comparison and `|` in precedence, non-associative. A `where`
   clause also follows a generic type's conformance
   clause, an associated type (`type Iter: Iterator where Iter.Element == Element`) and a conformance extension

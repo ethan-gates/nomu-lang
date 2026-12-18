@@ -96,6 +96,7 @@ public func storedOperands(_ k: SSAInstKind) -> [SSAValue] {
     case .call(let c):
         if case .direct("__arrayAppend") = c.kind, c.args.count == 2 { return [c.args[1]] }
         if case .direct("__arraySet") = c.kind, c.args.count == 3 { return [c.args[2]] }
+        if case .direct("__arraySetUnique") = c.kind, c.args.count == 3 { return [c.args[2]] }
         return []
     default:                                return []
     }
