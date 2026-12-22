@@ -227,18 +227,103 @@ extension LLVMGen {
                 elems = Array(repeating: intType(bytes: region.align), count: tagOffset / region.align)
             }
             setStructBody(et, elems + [intType(bytes: w)])
-        case .spareBits:
+        case .spareBits(_, let tagOffset):
             // The payload region's words, a pointer where every payload case holds a reference (one of them
             // carrying the case in its low bits).
             let pointers = Set(shapes.shape(.named(name, .enum_)).managed)
             let size = shapes.size(.named(name, .enum_))
             setStructBody(et, stride(from: 0, to: size, by: 8).map { pointers.contains($0) ? p1 : i64 })
+            spareBitCaseElements[et] = UInt32(tagOffset / 8)
         }
         return et
     }
 
     // The integer type of `bytes` bytes: a tag, or the field an extra inhabitant is written to.
     func intType(bytes: Int) -> LLVMTypeRef { LLVMIntTypeInContext(ctx, UInt32(bytes * 8))! }
+
+    // An aggregate LLVM type's element types; nil for a scalar type.
+    func elementTypes(_ t: LLVMTypeRef) -> [LLVMTypeRef]? {
+        switch LLVMGetTypeKind(t) {
+        case LLVMStructTypeKind: return (0..<LLVMCountStructElementTypes(t)).map { LLVMStructGetTypeAtIndex(t, $0)! }
+        case LLVMArrayTypeKind:  return Array(repeating: LLVMGetElementType(t)!, count: Int(LLVMGetArrayLength2(t)))
+        default:                 return nil
+        }
+    }
+
+    // An LLVM type's alignment and size in bytes under its natural layout (the layout `checkLayout` holds codegen
+    // to), for the types codegen builds values from: `i1` and `i8` one byte, `i64`, `double` and pointers eight,
+    // structs and arrays from their parts.
+    func naturalAlign(_ t: LLVMTypeRef) -> Int {
+        switch LLVMGetTypeKind(t) {
+        case LLVMStructTypeKind, LLVMArrayTypeKind: return (elementTypes(t) ?? []).reduce(1) { max($0, naturalAlign($1)) }
+        case LLVMIntegerTypeKind:                   return max(Int(LLVMGetIntTypeWidth(t)) / 8, 1)
+        default:                                    return 8
+        }
+    }
+
+    func naturalSize(_ t: LLVMTypeRef) -> Int {
+        guard let elements = elementTypes(t) else {
+            return LLVMGetTypeKind(t) == LLVMIntegerTypeKind ? max(Int(LLVMGetIntTypeWidth(t)) / 8, 1) : 8
+        }
+        return ShapeEnv.alignUp(elementOffsets(t).last.map { $0 + naturalSize(elements.last!) } ?? 0, naturalAlign(t))
+    }
+
+    // Each element's byte offset in an aggregate LLVM type, under its natural layout.
+    func elementOffsets(_ t: LLVMTypeRef) -> [Int] {
+        var at = 0
+        return (elementTypes(t) ?? []).map { et in
+            at = ShapeEnv.alignUp(at, naturalAlign(et))
+            defer { at += naturalSize(et) }
+            return at
+        }
+    }
+
+    // A load of a value of type `t` from `p`; an aggregate is loaded one scalar at a time. InstCombine splits an
+    // aggregate load into its fields only when the type has no padding (a `Bool` field beside words), and LLVM's
+    // loop passes read an aggregate load as one value: a loop holding one does not vectorize. `each` sees every load
+    // made, with its byte offset from `p`. Given the value's type `of`, for memory that holds a value of it (never
+    // memory a `Ptr` or `RawPtr` reads), each integer that holds only some of its values states them (`!range`,
+    // `ShapeEnv.scalarBounds`): a test of a loaded `Bool` against an `Option`'s `.none` then folds.
+    func loadValue(_ t: LLVMTypeRef, _ p: LLVMValueRef, _ name: String, of type: Type? = nil,
+                   each: (LLVMValueRef, Int) -> Void = { _, _ in }) -> LLVMValueRef {
+        loadValue(t, p, name, at: 0, type.map { shapes.scalarBounds($0) } ?? [:], each)
+    }
+
+    private func loadValue(_ t: LLVMTypeRef, _ p: LLVMValueRef, _ name: String, at offset: Int,
+                           _ bounds: [Int: ScalarBound], _ each: (LLVMValueRef, Int) -> Void) -> LLVMValueRef {
+        guard let elements = elementTypes(t) else {
+            let load = LLVMBuildLoad2(b, t, p, name)!
+            if let bound = bounds[offset], LLVMGetTypeKind(t) == LLVMIntegerTypeKind,
+               LLVMGetIntTypeWidth(t) == UInt32(8 * bound.width) {
+                let kind = "range"
+                var ops = [LLVMValueAsMetadata(LLVMConstInt(t, 0, 0)), LLVMValueAsMetadata(LLVMConstInt(t, bound.bound, 0))]
+                let node = ops.withUnsafeMutableBufferPointer { LLVMMDNodeInContext2(ctx, $0.baseAddress, $0.count) }
+                LLVMSetMetadata(load, LLVMGetMDKindIDInContext(ctx, kind, UInt32(kind.utf8.count)),
+                                LLVMMetadataAsValue(ctx, node))
+            }
+            each(load, offset)
+            return load
+        }
+        var value = LLVMGetPoison(t)!
+        for (i, (et, off)) in zip(elements, elementOffsets(t)).enumerated() {
+            let field = loadValue(et, structGEP(t, p, i), name, at: offset + off, bounds, each)
+            value = LLVMBuildInsertValue(b, value, field, UInt32(i), name)!
+        }
+        return value
+    }
+
+    // A store of `v` at `p`; an aggregate is stored one scalar at a time, as `loadValue` loads it. `each` sees every
+    // store made.
+    func storeValue(_ v: LLVMValueRef, _ p: LLVMValueRef, each: (LLVMValueRef) -> Void = { _ in }) {
+        let t = LLVMTypeOf(v)!
+        guard let elements = elementTypes(t) else {
+            each(LLVMBuildStore(b, v, p)!)
+            return
+        }
+        for i in elements.indices {
+            storeValue(LLVMBuildExtractValue(b, v, UInt32(i), "st")!, structGEP(t, p, i), each: each)
+        }
+    }
 
     private func caseFieldTypes(_ c: NOIREnumCase) -> [LLVMTypeRef]? {
         var elems: [LLVMTypeRef] = []

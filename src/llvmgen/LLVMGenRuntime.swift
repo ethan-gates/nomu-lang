@@ -1264,14 +1264,15 @@ extension LLVMGen {
     // seam, and an aggregate (a `String`, or a struct or enum value) is stored plainly and its object
     // remembered. `type` refines the aggregate case: given, only a type with a non-empty shape is
     // remembered; absent, every aggregate is. Everything else is a plain store.
-    func storeField(_ objBase: LLVMValueRef!, _ slot: LLVMValueRef!, _ val: LLVMValueRef!, type: Type? = nil) {
+    func storeField(_ objBase: LLVMValueRef!, _ slot: LLVMValueRef!, _ val: LLVMValueRef!, type: Type? = nil,
+                    each: (LLVMValueRef) -> Void = { _ in }) {
         let heap = LLVMGetPointerAddressSpace(LLVMTypeOf(objBase)) == 1
         if LLVMTypeOf(val) == p1, heap {
             let bar = nomuWriteBarrier()
             _ = buildCall(bar.0, bar.1, [objBase, slot, val])
             return
         }
-        LLVMBuildStore(b, val, slot)
+        storeValue(val, slot, each: each)
         let kind = LLVMGetTypeKind(LLVMTypeOf(val))
         guard heap, kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind else { return }
         if let t = type, shapes.shape(t).isEmpty { return }

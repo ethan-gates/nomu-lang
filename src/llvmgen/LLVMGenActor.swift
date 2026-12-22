@@ -88,7 +88,7 @@ extension LLVMGen {
             var argVals: [LLVMValueRef?] = [selfV]
             for (i, p) in h.params.enumerated() {
                 guard let t = llvmType(p.type, p.span) else { continue }
-                argVals.append(LLVMBuildLoad2(b, t, structGEP(mt, msg, msgArgIndex(i)), p.name))
+                argVals.append(loadValue(t, structGEP(mt, msg, msgArgIndex(i)), p.name, of: p.type))
             }
             let free = runtimePreludeFn("rtMsgFree", ret: voidTy, params: [i8ptr])
             markCallGCLeaf(buildCall(free.fn, free.ty, [msg])!)

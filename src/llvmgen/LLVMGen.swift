@@ -167,6 +167,9 @@ final class LLVMGen {
     func isShapedWrapper(_ t: Type) -> Bool { shapes.isWrapper(t) }
     var enumMap: [String: NOIREnum] = [:]
     var enumTypes: [String: LLVMTypeRef] = [:]
+    // A spare-bits enum's LLVM type → the element holding the reference that carries the case in its low bits: a
+    // pointer derived from its object's start, where every other reference in a value is the start.
+    var spareBitCaseElements: [LLVMTypeRef: UInt32] = [:]
     var classMap: [String: NOIRClass] = [:]
     var classTypes: [String: LLVMTypeRef] = [:]
     var actorMap: [String: NOIRActor] = [:]

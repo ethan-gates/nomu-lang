@@ -158,6 +158,7 @@ public final class ShapeEnv {
     var layouts: [String: (size: Int, align: Int)] = [:]   // `Layout.swift`'s per-type cache
     var enumLayouts: [String: EnumLayout] = [:]
     var extras: [String: ExtraInhabitants?] = [:]
+    var bounds: [String: [Int: ScalarBound]] = [:]
     var inProgress = Set<String>()
 
     public init(structFields: @escaping (String) -> [Type]?,

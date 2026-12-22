@@ -1,0 +1,125 @@
+// Struct and enum values that meet at a join, held across collections (task 285). An inlined function with two
+// returns joins its result in a block parameter, which the egress gives LLVM as one φ per scalar: a struct holding
+// a reference, an `Option` of a reference (over the reference's extra inhabitants), an enum whose case rides in a
+// reference's low bits (spare bits), and an `Option<String>`, whose payload word is managed only in `.some`. Each
+// result is read after `churn` allocates, so a collection that moves or frees an object a φ holds shows as a wrong
+// value. Every box is stored into the keeper, so each is a heap object.
+class Box {
+  var v: Int
+}
+class Keeper {
+  var box: Box
+  var junk: Box
+}
+// A heap box: it escapes into the keeper.
+fun made(keep: Keeper, v: Int) -> Box {
+  let b = Box(v: v)
+  keep.box = b
+  return b
+}
+struct Pair {
+  let box: Box
+  let n: Int
+}
+enum Side {
+  case left(box: Box)
+  case right(box: Box)
+  case neither
+}
+fun pick(flag: Bool, a: Pair, b: Pair) -> Pair {
+  if flag {
+    return a
+  }
+  return b
+}
+fun maybeBox(i: Int, box: Box) -> Option<Box> {
+  if i % 2 == 0 {
+    return .some(value: box)
+  }
+  return .none
+}
+fun side(i: Int, box: Box) -> Side {
+  if i % 3 == 0 {
+    return Side.left(box: box)
+  }
+  if i % 3 == 1 {
+    return Side.right(box: box)
+  }
+  return Side.neither
+}
+fun found(i: Int, s: String) -> Option<String> {
+  if i % 2 == 1 {
+    return .some(value: s)
+  }
+  return .none
+}
+// Content fold over the String's bytes, read back after collections.
+fun strsum(s: String) -> Int {
+  var acc = 0
+  var i = 0
+  while i < s.count {
+    acc = acc + s.byte(at: i).int
+    i = i + 1
+  }
+  return acc
+}
+// Allocates garbage, so a collection lands between a join and the reads after it.
+fun churn(keep: Keeper, i: Int) -> Int {
+  var t = 0
+  var k = 0
+  while k < 8 {
+    keep.junk = Box(v: i + k)
+    t = t + keep.junk.v
+    k = k + 1
+  }
+  return t
+}
+fun report(bad: Int) {
+  print("bad ")
+  print(bad)
+  print("\n")
+}
+fun main() {
+  let s = "a string long enough for the heap, ".concat("held across collections")
+  let want = strsum(s)
+  let keep = Keeper(box: Box(v: 0), junk: Box(v: 0))
+  var bad = 0
+  var t = 0
+  var i = 0
+  while i < 30000 {
+    let p = pick(flag: i % 2 == 0, a: Pair(box: made(keep: keep, v: i), n: i),
+                 b: Pair(box: made(keep: keep, v: i + 1), n: i + 1))
+    let m = maybeBox(i: i, box: made(keep: keep, v: i + 2))
+    let d = side(i: i, box: made(keep: keep, v: i + 3))
+    let o = found(i: i, s: s)
+    t = t + churn(keep: keep, i: i)
+    var expect = i + 1
+    if i % 2 == 0 {
+      expect = i
+    }
+    if p.box.v != expect || p.n != expect { bad = bad + 1 }
+    switch m {
+    case .some(let b):
+      if i % 2 != 0 || b.v != i + 2 { bad = bad + 1 }
+    case .none:
+      if i % 2 == 0 { bad = bad + 1 }
+    }
+    switch d {
+    case .left(let b):
+      if i % 3 != 0 || b.v != i + 3 { bad = bad + 1 }
+    case .right(let b):
+      if i % 3 != 1 || b.v != i + 3 { bad = bad + 1 }
+    case .neither:
+      if i % 3 != 2 { bad = bad + 1 }
+    }
+    switch o {
+    case .some(let v):
+      if i % 2 != 1 || strsum(v) != want { bad = bad + 1 }
+    case .none:
+      if i % 2 == 1 { bad = bad + 1 }
+    }
+    i = i + 1
+  }
+  if t < 0 { bad = bad + 1 }
+  report(bad: bad)
+}

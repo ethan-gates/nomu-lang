@@ -39,9 +39,11 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
     │   │    write loops; uncounted loops strip-mined on their variable; a loop reading a string's bytes too, 117.2.6);
     │   │    117.3 done (re-measured: range and array loops miss their `while`'s speed, `sum` 7×); open: 117.4
     │   │    (`for` loops reach their `while`'s speed: 117.4.1 strip mining a range loop, 117.4.2 an array loop's
-    │   │    `Option`, 117.4.3 `probe`)
-    │   └── 285  struct and enum values as scalars in the egress's LLVM IR (117.4.2 waits on it; an array `for`
-    │            loop 101 ms against its `while`'s 14): 285.1 design  ◀ next
+    │   │    `Option`, 117.4.3 `probe`, 117.4.4 the barrier on an inlined receiver's slot)
+    │   └── 285  struct and enum values as scalars in the egress's LLVM IR — done: block parameters as scalars,
+    │            loads and stores field by field, range facts on loads (range loop 109 → 15 ms, its `while`'s;
+    │            `for x in a` 110 → 82, the rest 117.4.4  ◀ next); B′'s rest, 286 (parameters as scalars) and 287
+    │            (the egress holds values as their scalars, and `!nonnull` on references), comes after 117.4
     ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3
     ├── 276  copy-on-write collections — 276.1 agreed, 276.2–276.8 built (value arrays, marking, moves, lending, mutating calls on elements and their window, the collector restoring uniqueness, arrays crossing fibers, the copy lint and the copy report); 276.9–276.10 in the performance phase
     ├── 269  generic language features — done: a method's own type parameters (269.1), operators as requirements
@@ -79,8 +81,8 @@ which led to it. Then [274](tasks/274-operators-as-functions.md) and [269](tasks
 done). [118](tasks/118-associated-types.md) (associated types) is done, every step; [117](tasks/117-loop-improvements.md).1
 (`for … in`) builds on it and is done: the iteration protocol, `a..<b` and `for x in e`; range loops across modules
 went to [182](tasks/182-cross-module-inlining.md), now done. 117.3's re-measure found `for` loops well behind their
-`while`s, which 117.4 fixes; its array half waits on [285](tasks/285-scalar-aggregates.md) (struct and enum values as
-scalars in the LLVM IR), the work in progress. Performance: [254](tasks/254-scheduler-performance.md),
+`while`s, which 117.4 fixes. [285](tasks/285-scalar-aggregates.md) (struct and enum values as scalars in the LLVM
+IR) is done and brought the range loop to its `while`'s speed; the array loop's rest is 117.4.4, next. Performance: [254](tasks/254-scheduler-performance.md),
 which tunes the paths preemption and 237 changed, then
 [268](tasks/268-compiled-once-performance.md). All come before the benchmark against Go and Swift.
 [273](tasks/273-iteration-speed.md) (iteration speed) is done: `--select collector` runs the suite's collector
@@ -107,7 +109,8 @@ ways:
 - **Perf-accuracy** — [171](tasks/171-modules-cleanup.md) (cross-module generics residuals, now in
   [268](tasks/268-compiled-once-performance.md) and [269](tasks/269-generic-language-features.md)) and
   [182](tasks/182-cross-module-inlining.md) (cross-module inlining + inlinable stdlib, done), and
-  [285](tasks/285-scalar-aggregates.md) (struct and enum values as scalars, so `for x in a` vectorizes). They change
+  [285](tasks/285-scalar-aggregates.md) (struct and enum values as scalars, so `for x in a` vectorizes), with
+  [286](tasks/286-scalar-parameters.md) and [287](tasks/287-egress-value-explosion.md) completing it. They change
   performance enough that a benchmark taken before them would mislead.
 
 Remote-workspace builds, [189](tasks/189-multi-remote-workspace-builds.md) (registries, version resolution,

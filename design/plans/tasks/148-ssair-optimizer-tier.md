@@ -151,10 +151,12 @@ Screen each against the guiding principle above — most plain scalar opts are L
 
 - **Known-constructor threading** `[M · evaluate]` `[new]` — when a block receives an enum a predecessor built
   with `makeEnum` and tests its tag at once, branch that predecessor straight to the matching case with the payload
-  (Swift SIL's `switch_enum` jump threading, GHC's case-of-known-constructor). Weighed in 117.4.2 for array `for`
-  loops and set aside for [285](285-scalar-aggregates.md), which lets LLVM thread such tags itself. Left for it: escape
-  analysis counts a `makeEnum` operand as escaping, so an object returned in an `Option` stays on the heap; §148.1's
-  precise query relaxing aggregate containment reaches the same. Rules: never thread past a loop header (its poll,
+  (Swift SIL's `switch_enum` jump threading, GHC's case-of-known-constructor). Weighed for array `for` loops in
+  117.4.2 and again in [285](285-scalar-aggregates.md) (*Spare values at a join*), which chose facts on scalars for
+  loops: LLVM threads such tests itself once a block parameter is scalars and each scalar's values are stated (285.4's
+  ranges, 287's `!nonnull`). Its value is to escape analysis: a `makeEnum` operand counts as escaping, so an object
+  returned in an `Option` and matched at once stays on the heap; §148.1's precise query relaxing aggregate
+  containment reaches the same. Rules: never thread past a loop header (its poll,
   I9); repair SSA for the case block's uses of the enum.
 
 ## 148.6 · Analysis framework & infrastructure

@@ -1,7 +1,7 @@
 # Loop improvements: `for … in`, iteration, and loops that keep a bounds check
 
 **Avenue:** Usability · **Type/Lifecycle:** `language-feature · perf · design agreed` · **Size:** M–L ·
-**Status:** 117.1 done (117.1.5 moved to [182](182-cross-module-inlining.md), done there); 117.2 done (117.2.4 folded into 117.2.5); 117.3 done; 117.4 open, 117.4.2 waiting on [285](285-scalar-aggregates.md) ·
+**Status:** 117.1 done (117.1.5 moved to [182](182-cross-module-inlining.md), done there); 117.2 done (117.2.4 folded into 117.2.5); 117.3 done; 117.4 open ([285](285-scalar-aggregates.md) done), 117.4.4 next ·
 **Source:** deferred.md (frontend surface group); 117.2 from [245](245-loop-strip-mining.md)
 
 ## Phases
@@ -284,15 +284,27 @@
     (no strip mining) LLVM makes it the `while`'s loop. `LoopPolls`' counted path meets the `for` loop's shape (its
     exit test in the header, ahead of the body) where the `while`'s differs; find which step makes the conditional
     step.
-  - **117.4.2 An array loop's `Option`.** Waits on [285](285-scalar-aggregates.md). The inlined `ArrayIterator.next`
+    - **Found in 285.1:** the conditional step comes from `RangeIterator.next`'s `Option<Int>` meeting at a join, as in
+      117.4.2. With 285 done the micro-test's range loop takes 15 ms, its `while`'s (285.5). The kernels'
+      re-measure (below) confirms it; if it holds, 117.4.1 closes with no change of its own.
+  - **117.4.2 An array loop's `Option`.** Fixed by [285](285-scalar-aggregates.md). The inlined `ArrayIterator.next`
     returns its `Option<Int>` through a join: LLVM sees a phi of the enum's aggregate with a constant `none` coming
     in, which it does not thread, so the loop never takes the counted form the vectorizer needs. Polls or not.
     - **Decided: the egress hands LLVM struct and enum values as scalars** (285), so LLVM threads the tag itself; the
       same aggregate phis appear wherever a struct or enum value meets at a join. Set aside: threading known
       constructors in SSAIR, which fixes this one pattern (kept in [148](148-ssair-optimizer-tier.md) to evaluate).
-    - Once 285 lands: re-measure `sum` and `count`.
+    - After 285 (285.5): `sum` 111 → 82 ms, `count` 111 → 75, `for x in a` 110 → 82; the rest is 117.4.4.
   - **117.4.3 `probe`.** 38% slower as a range loop, polls or not; its body calls `find`. Not yet looked at.
-  - **Order:** 285 first, then 117.4.1 and 117.4.3, then the kernels again against the table above.
+  - **117.4.4 The barrier on an inlined receiver's slot.** Found in 285.1. Once `ArrayIterator.next` is inlined, its
+    store to `self.index` keeps a `writeBarrier` whose object is the iterator's `stackAlloc` slot. The egress lowers
+    it as a plain store, but `recordedSlots` counts the barrier as an escaping use, so the slot is recorded, its
+    address rides each poll's `deopt` bundle, and LLVM keeps the iterator in memory and reloads the array's count
+    every iteration. With 285's prototype, `sum` takes 83 ms and `count` 76; with the barrier dropped too, 16 each,
+    the `while`'s. A prototype dropped every barrier whose object is a `stackAlloc` in `BarrierElision` (I7 already
+    accepts an unbarriered store into a slot); the other fix is for `recordedSlots` to read a barrier as a
+    non-escaping use.
+  - **Order:** 285 (done), then 117.4.4, then 117.4.1's re-measure and 117.4.3, then the kernels again against the
+    table above.
 
 ## 117.1 · `for … in` (agreed)
 

@@ -174,6 +174,40 @@ final class ShapeTests: XCTestCase {
                        ExtraInhabitants(offset: 16, width: 8, shift: 60, first: 4, count: 12))
     }
 
+    // The integers a value holds only some values of, which loads state as `!range`: below the first extra
+    // inhabitant, raised past the ones an enum's empty cases use.
+    func testScalarBounds() {
+        let e = env()
+        func b(_ width: Int, _ bound: UInt64) -> ScalarBound { ScalarBound(width: width, bound: bound) }
+        XCTAssertEqual(e.scalarBounds(.int), [:])
+        XCTAssertEqual(e.scalarBounds(obj), [:], "a reference holds any value")
+        XCTAssertEqual(e.scalarBounds(.bool), [0: b(1, 2)])
+        XCTAssertEqual(e.scalarBounds(st("String")), [8: b(8, 3 << 60)], "the tag word's top nibble")
+        XCTAssertEqual(e.scalarBounds(st("Trio")), [8: b(8, 3 << 60), 16: b(1, 2), 17: b(1, 2)], "every field's")
+        XCTAssertEqual(e.scalarBounds(en("Color")), [0: b(1, 3)])
+        XCTAssertEqual(e.scalarBounds(en("OptColor")), [0: b(1, 4)], "the empty case is Color's first unused tag")
+        XCTAssertEqual(e.scalarBounds(en("OptBool")), [0: b(1, 3)])
+        XCTAssertEqual(e.scalarBounds(en("OptS")), [8: b(8, 4 << 60)])
+        XCTAssertEqual(e.scalarBounds(en("OptPair")), [16: b(8, 4 << 60)])
+        XCTAssertEqual(e.scalarBounds(en("OptObj")), [:], "null is a reference's")
+        XCTAssertEqual(e.scalarBounds(en("Flags")), [8: b(8, 2)], "the tag word")
+        XCTAssertEqual(e.scalarBounds(en("Mixed")), [24: b(8, 3)], "payload words, where cases overlap, hold any value")
+        XCTAssertEqual(e.scalarBounds(en("OptMixed")), [24: b(8, 4)])
+        XCTAssertEqual(e.scalarBounds(en("Small")), [2: b(1, 3)], "a byte tag past byte payloads")
+        XCTAssertEqual(e.scalarBounds(en("Shape")), [:], "spare bits ride in a reference")
+        let wide = ShapeEnv(structFields: { $0 == "String" ? [.stringBase] : nil }, enumCases: { n in
+            switch n {
+            case "Wide": return Array(repeating: [], count: 256)
+            case "S12": return [[.named("String", .struct_)]] + Array(repeating: [], count: 12)
+            case "S13": return [[.named("String", .struct_)]] + Array(repeating: [], count: 13)
+            default: return nil
+            }
+        })
+        XCTAssertEqual(wide.scalarBounds(en("Wide")), [:], "a byte tag using all 256 values")
+        XCTAssertEqual(wide.scalarBounds(en("S12")), [8: b(8, 15 << 60)])
+        XCTAssertEqual(wide.scalarBounds(en("S13")), [:], "every value of the tag word is used")
+    }
+
     func testObjectFields() {
         let e = env()
         // A class body `{ header, a: Bool, s: String, r: Array }` lays its fields out from byte 8.

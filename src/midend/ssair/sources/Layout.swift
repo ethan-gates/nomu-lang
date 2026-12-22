@@ -40,6 +40,17 @@ public struct ExtraInhabitants: Equatable {
     }
 }
 
+// An integer of `width` bytes in a value that holds only the unsigned values below `bound`: where a type keeps its
+// extra inhabitants, below the first (`ShapeEnv.scalarBounds`).
+public struct ScalarBound: Equatable {
+    public let width: Int
+    public let bound: UInt64
+
+    public init(width: Int, bound: UInt64) {
+        self.width = width; self.bound = bound
+    }
+}
+
 // How an enum is laid out:
 // - `tagOnly`: no case has a payload; the case index in the smallest integer that fits, at byte 0.
 // - `overExtraInhabitants`: one case has a payload, laid out from byte 0 in declared order; the other cases are
@@ -285,6 +296,74 @@ extension ShapeEnv {
         default:
             return nil
         }
+    }
+
+    // The integers of a value of type `t` that hold only some of their values, by byte offset; codegen states them on
+    // loads (`!range`). An integer where a type keeps its extra inhabitants holds the values below the first of
+    // them: a `Bool` below 2, a tag below the case count, `String`'s tag word below `3 << 60`. An enum over its
+    // payload's extra inhabitants raises that bound past the ones its cases use. A tagged enum's payload words,
+    // where cases overlap, and references hold any value. Writing an extra inhabitant zeroes the whole value
+    // first, and 0 is below every bound.
+    public func scalarBounds(_ t: Type) -> [Int: ScalarBound] {
+        switch t {
+        case .bool, .stringBase:
+            guard let x = extraInhabitants(t), let b = ShapeEnv.bound(width: x.width, x.first, shift: x.shift)
+            else { return [:] }
+            return [x.offset: b]
+        case .named(let n, .struct_):
+            guard let fields = structFields(n) else { return [:] }
+            return cachedBounds("bs:" + n) { fieldBounds(fields, offsets: structLayout(n).offsets) }
+        case .named(let n, .enum_):
+            guard let cases = enumCases(n) else { return [:] }
+            return cachedBounds("be:" + n) {
+                switch enumLayout(n) {
+                case .tagOnly(let w):
+                    return ShapeEnv.bound(width: w, cases.count).map { [0: $0] } ?? [:]
+                case .tagged(let off, let w):
+                    return ShapeEnv.bound(width: w, cases.count).map { [off: $0] } ?? [:]
+                case .spareBits:
+                    return [:]
+                case .overExtraInhabitants(let p):
+                    var out = fieldBounds(cases[p], offsets: fieldsLayout(cases[p], base: 0).offsets)
+                    // The payload-free cases are the payload's first extra inhabitants, so the integer holding
+                    // them holds them too; where they overflow it, it holds any value.
+                    if let x = payloadExtraInhabitants(cases[p]), let b = out[x.offset], b.width == x.width {
+                        out[x.offset] = ShapeEnv.bound(width: x.width, x.first + cases.count - 1, shift: x.shift)
+                    }
+                    return out
+                }
+            }
+        case .opaque:
+            let c = concrete(t)
+            if case .opaque = c { return [:] }
+            return scalarBounds(c)
+        default:
+            return [:]
+        }
+    }
+
+    // The bound `first << shift` on an integer of `width` bytes; nil when it bounds nothing (0, or all its values).
+    private static func bound(width: Int, _ first: Int, shift: Int = 0) -> ScalarBound? {
+        guard first > 0, Int.bitWidth - first.leadingZeroBitCount + shift <= 8 * width else { return nil }
+        return ScalarBound(width: width, bound: UInt64(first) << UInt64(shift))
+    }
+
+    private func fieldBounds(_ fields: [Type], offsets: [Int]) -> [Int: ScalarBound] {
+        var out: [Int: ScalarBound] = [:]
+        for (f, off) in zip(fields, offsets) {
+            for (at, b) in scalarBounds(f) { out[off + at] = b }
+        }
+        return out
+    }
+
+    private func cachedBounds(_ key: String, _ compute: () -> [Int: ScalarBound]) -> [Int: ScalarBound] {
+        if let b = bounds[key] { return b }
+        guard !inProgress.contains(key) else { return [:] }
+        inProgress.insert(key)
+        defer { inProgress.remove(key) }
+        let b = compute()
+        bounds[key] = b
+        return b
     }
 
     public static func alignUp(_ v: Int, _ align: Int) -> Int { (v + align - 1) / align * align }

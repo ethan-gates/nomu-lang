@@ -1,0 +1,293 @@
+// Values whose integers sit at the top of what their types hold, read back from array elements and class fields.
+// Loads state each integer's bound (`!range`), and a `for` loop's `.none` test reads the loaded integer, so a bound
+// one too low turns a valid value into another or ends a loop early. An `Option<Bool>` element's byte holds 0 to
+// 2 and the loop's `Option<Option<Bool>>` 0 to 3; an `Option<Color>`'s tag 0 to 3; an `Option<String>`'s tag word
+// up to `3 << 60`; an `Option<Flags>`'s `.none` zeroes the second `Bool`; a tagged enum's payload word holds
+// bytes no `Bool` would. `churn` allocates between the loads and the reads after them.
+enum Color {
+  case red
+  case green
+  case blue
+}
+
+struct Flags {
+  let a: Bool
+  let b: Bool
+  let n: Int
+}
+
+enum Mix {
+  case num(v: Int)
+  case two(a: Bool, b: Bool)
+  case nothing
+}
+
+class Cell {
+  var ob: Option<Option<Bool>>
+  var oc: Option<Option<Color>>
+}
+
+fun ob(i: Int) -> Option<Bool> {
+  if i % 3 == 0 {
+    return .none
+  }
+  return .some(value: i % 3 == 1)
+}
+
+fun obCode(o: Option<Bool>) -> Int {
+  switch o {
+  case .some(let b):
+    if b {
+      return 1
+    }
+    return 2
+  case .none:
+    return 0
+  }
+}
+
+fun color(i: Int) -> Color {
+  if i % 3 == 0 {
+    return Color.red
+  }
+  if i % 3 == 1 {
+    return Color.green
+  }
+  return Color.blue
+}
+
+fun colorCode(c: Color) -> Int {
+  switch c {
+  case .red:
+    return 0
+  case .green:
+    return 1
+  case .blue:
+    return 2
+  }
+}
+
+fun oc(i: Int) -> Option<Color> {
+  if i % 4 == 3 {
+    return .none
+  }
+  return .some(value: color(i))
+}
+
+fun ocCode(o: Option<Color>) -> Int {
+  switch o {
+  case .some(let c):
+    return colorCode(c)
+  case .none:
+    return 3
+  }
+}
+
+fun ooc(i: Int) -> Option<Option<Color>> {
+  if i % 5 == 4 {
+    return .none
+  }
+  return .some(value: oc(i))
+}
+
+fun oocCode(o: Option<Option<Color>>) -> Int {
+  switch o {
+  case .some(let c):
+    return ocCode(c)
+  case .none:
+    return 4
+  }
+}
+
+fun oob(i: Int) -> Option<Option<Bool>> {
+  if i % 4 == 3 {
+    return .none
+  }
+  return .some(value: ob(i))
+}
+
+fun oobCode(o: Option<Option<Bool>>) -> Int {
+  switch o {
+  case .some(let b):
+    return obCode(b)
+  case .none:
+    return 3
+  }
+}
+
+fun os(i: Int) -> Option<String> {
+  if i % 3 == 0 {
+    return .none
+  }
+  if i % 3 == 1 {
+    return .some(value: "small")
+  }
+  return .some(value: "a string long enough for the heap, ".concat("built at run time"))
+}
+
+fun osCode(o: Option<String>) -> Int {
+  switch o {
+  case .some(let s):
+    return s.count
+  case .none:
+    return 0
+  }
+}
+
+fun flags(i: Int) -> Option<Flags> {
+  if i % 5 == 0 {
+    return .none
+  }
+  return .some(value: Flags(a: i % 2 == 0, b: i % 3 == 0, n: i))
+}
+
+fun flagsCode(o: Option<Flags>) -> Int {
+  switch o {
+  case .some(let f):
+    var c = f.n * 4 + 1
+    if f.a {
+      c = c + 2
+    }
+    if f.b {
+      c = c + 4
+    }
+    return c
+  case .none:
+    return 0
+  }
+}
+
+// A payload word whose low bytes are 2 and 3, where `two`'s `Bool`s sit.
+fun mix(i: Int) -> Mix {
+  if i % 3 == 0 {
+    return Mix.num(v: 770 + i * 65536)
+  }
+  if i % 3 == 1 {
+    return Mix.two(a: i % 2 == 0, b: true)
+  }
+  return Mix.nothing
+}
+
+fun mixCode(m: Mix) -> Int {
+  switch m {
+  case .num(let v):
+    return v
+  case .two(let a, let b):
+    if a && b {
+      return 1
+    }
+    if b {
+      return 2
+    }
+    return 3
+  case .nothing:
+    return 4
+  }
+}
+
+// Allocates garbage, so collections land between the loads and the reads after them.
+fun churn(n: Int) -> Int {
+  var k = 0
+  var i = 0
+  while i < n {
+    let s = "churn-string-long-enough-for-the-heap-".concat("x")
+    k = k + s.count
+    i = i + 1
+  }
+  return k
+}
+
+fun report(bad: Int) {
+  print("bad ")
+  print(bad)
+  print("\n")
+}
+
+fun main() {
+  let n = 600
+  var obs: Array<Option<Bool>> = []
+  var cs: Array<Color> = []
+  var ocs: Array<Option<Color>> = []
+  var oocs: Array<Option<Option<Color>>> = []
+  var oss: Array<Option<String>> = []
+  var fs: Array<Option<Flags>> = []
+  var ms: Array<Mix> = []
+  var cells: Array<Cell> = []
+  var i = 0
+  while i < n {
+    obs.append(ob(i))
+    cs.append(color(i))
+    ocs.append(oc(i))
+    oocs.append(ooc(i))
+    oss.append(os(i))
+    fs.append(flags(i))
+    ms.append(mix(i))
+    cells.append(Cell(ob: oob(i), oc: ooc(i)))
+    i = i + 1
+  }
+  var bad = 0
+  var t = 0
+  var k = 0
+  for o in obs {
+    if obCode(o: o) != obCode(o: ob(k)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for c in cs {
+    if colorCode(c: c) != k % 3 { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for o in ocs {
+    if ocCode(o: o) != ocCode(o: oc(k)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for o in oocs {
+    if oocCode(o: o) != oocCode(o: ooc(k)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for o in oss {
+    if osCode(o: o) != osCode(o: os(k)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for o in fs {
+    if flagsCode(o: o) != flagsCode(o: flags(k)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for m in ms {
+    if mixCode(m: m) != mixCode(m: mix(k)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  k = 0
+  for c in cells {
+    if oobCode(o: c.ob) != oobCode(o: oob(k)) { bad = bad + 1 }
+    if oocCode(o: c.oc) != oocCode(o: ooc(k)) { bad = bad + 1 }
+    c.ob = oob(k + 1)
+    c.oc = ooc(k + 1)
+    if oobCode(o: c.ob) != oobCode(o: oob(k + 1)) { bad = bad + 1 }
+    if oocCode(o: c.oc) != oocCode(o: ooc(k + 1)) { bad = bad + 1 }
+    t = t + churn(n: 16)
+    k = k + 1
+  }
+  if k != n { bad = bad + 1 }
+  if t < 0 { bad = bad + 1 }
+  report(bad: bad)
+}

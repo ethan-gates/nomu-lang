@@ -388,8 +388,9 @@ extension LLVMGen {
 
     // A value of requirement type `t` read from its buffer, with `Self` as the conformer.
     func loadConformer(_ buffer: LLVMValueRef, _ t: Type, _ type: String) -> LLVMValueRef? {
-        guard let lt = llvmType(withSelf(t, type), zeroSpan) else { return nil }
-        return LLVMBuildLoad2(b, lt, buffer, "conformer")
+        let ct = withSelf(t, type)
+        guard let lt = llvmType(ct, zeroSpan) else { return nil }
+        return loadValue(lt, buffer, "conformer", of: ct)
     }
 
     // Requirement type `t` with `Self` as the conformer, an applied generic named as its specialized instance
@@ -492,7 +493,7 @@ extension LLVMGen {
         let operand = paramTys.count > 1 ? (viaBuffer ? markFrameAddress(LLVMGetParam(fn, 1)!) : LLVMGetParam(fn, 1)!) : nil
         func newValue() -> LLVMValueRef? { isSelf ? loadConformer(operand!, p.selfType, type) : operand }
         func give(_ v: LLVMValueRef) {
-            if viaBuffer { LLVMBuildStore(b, v, operand!); LLVMBuildRetVoid(b) } else { LLVMBuildRet(b, v) }
+            if viaBuffer { storeValue(v, operand!); LLVMBuildRetVoid(b) } else { LLVMBuildRet(b, v) }
         }
 
         if let info = aggInfo(type), let pos = info.fields.firstIndex(where: { $0.name == p.name }) {
@@ -503,11 +504,11 @@ extension LLVMGen {
             let addr = structGEP(info.ty, base, llvmFieldIndex(type, pos))
             if setter {
                 guard let v = newValue() else { return nil }
-                if info.kind == .classRef { storeField(base, addr, v) } else { LLVMBuildStore(b, v, addr) }
+                if info.kind == .classRef { storeField(base, addr, v) } else { storeValue(v, addr) }
                 LLVMBuildRetVoid(b)
             } else {
                 guard let fieldTy = isSelf ? llvmType(withSelf(p.selfType, type), zeroSpan) : propTy else { return nil }
-                give(LLVMBuildLoad2(b, fieldTy, addr, "fld"))
+                give(loadValue(fieldTy, addr, "fld"))
             }
             return fn
         }
