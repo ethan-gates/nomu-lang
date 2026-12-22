@@ -189,11 +189,13 @@ private func verifyFunction(_ f: SSAFunction, _ shapes: ShapeEnv,
     }
 
     // I7 — a managed store into a heap object's field must be barriered. The barrier is elided only for
-    // a `stackAlloc` slot (a scanned root); a store whose address is a `fieldAddr` off an `alloc` is a
-    // heap-object store and needs a `writeBarrier` for the same object+value in the block. (I8 is this
+    // an address into the frame (`frameAddresses`: a `stackAlloc` slot, a scanned root, or an address into one);
+    // a store whose address is a `fieldAddr` off an `alloc` is a heap-object store and needs a `writeBarrier`
+    // for the same object+value in the block. (I8 is this
     // holding after any store-moving transform.) Array element stores go through the `__arraySet`
     // builtin, or through an element modify access's `elementAddr`, whose store carries a barrier on the
     // buffer; `elementAddr` is not treated as a heap-field store here.
+    let frame = frameAddresses(f)
     for blk in f.blocks {
         var barriered = Set<String>()   // "object.id:value.id" seen so far in this block
         var young = Set<Int>()          // allocated in this block with no safepoint since
@@ -204,11 +206,12 @@ private func verifyFunction(_ f: SSAFunction, _ shapes: ShapeEnv,
             case .writeBarrier(let object, let value):
                 barriered.insert("\(object.id):\(value.id)")
             case .store(let addr, let value) where isManaged(value.type):
-                // A managed field store needs a barrier unless the object is a stack slot. The object
-                // is `fieldAddr`'s base; a `stackAlloc` base (a value aggregate or a promoted object)
-                // is a scanned root and skips the barrier, any other managed base is a heap object.
+                // A managed field store needs a barrier unless the object is in the frame. The object
+                // is `fieldAddr`'s base; a frame base (a value aggregate's or a promoted object's slot, or
+                // an address into one) is a scanned root and skips the barrier, any other managed base is a
+                // heap object.
                 guard case .fieldAddr(let base, _)? = defKind[addr.id] else { break }
-                if case .stackAlloc(_)? = defKind[base.id] { break }
+                if frame.contains(base.id) { break }
                 if young.contains(base.id) { break }
                 guard isManaged(base.type) else { break }
                 if !barriered.contains("\(base.id):\(value.id)") {

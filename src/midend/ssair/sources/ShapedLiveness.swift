@@ -139,6 +139,54 @@ public func addressValues(_ f: SSAFunction) -> Set<Int> {
     return addrs
 }
 
+// The addresses into a function's own frame: `stackAlloc` slots, `fieldAddr` and `elementAddr` chains into one,
+// and block parameters that every incoming edge passes one of these. The collector reads a slot's content as roots
+// at every collection, so a store through one needs no write barrier (`BarrierElision`, the verifier's I7). A
+// mutating method's `self` is an address into storage the method does not know, a slot or a heap object, so it is
+// left out; inlined, its owner is its caller's address. The largest set closed under these rules: every candidate
+// is assumed, and one is dropped when its base or an incoming value is outside, so a loop that passes a slot
+// around keeps it.
+public func frameAddresses(_ f: SSAFunction) -> Set<Int> {
+    var frame = Set<Int>()
+    var base: [Int: Int] = [:]          // an address into a slot → the address it is computed from
+    var incoming: [Int: [Int]] = [:]    // a block parameter → the values its incoming edges pass
+    for blk in f.blocks {
+        for inst in blk.insts {
+            guard let r = inst.result else { continue }
+            switch inst.kind {
+            case .stackAlloc:
+                frame.insert(r.id)
+            case .fieldAddr(let b, _), .elementAddr(let b, _):
+                frame.insert(r.id)
+                base[r.id] = b.id
+            default:
+                break
+            }
+        }
+    }
+    var paramsOf: [Int: [SSAValue]] = [:]
+    for blk in f.blocks { paramsOf[blk.id] = blk.params }
+    for blk in f.blocks {
+        for (target, args) in termEdges(blk.terminator.kind) {
+            guard let ps = paramsOf[target] else { continue }
+            for (k, a) in args.enumerated() where k < ps.count { incoming[ps[k].id, default: []].append(a.id) }
+        }
+    }
+    frame.formUnion(incoming.keys)
+    var changed = true
+    while changed {
+        changed = false
+        for id in frame {
+            let inside: Bool
+            if let b = base[id] { inside = frame.contains(b) }
+            else if let values = incoming[id] { inside = values.allSatisfy(frame.contains) }
+            else { inside = true }   // a slot
+            if !inside { frame.remove(id); changed = true }
+        }
+    }
+    return frame
+}
+
 private func termEdges(_ term: SSATermKind) -> [(Int, [SSAValue])] {
     switch term {
     case .br(let t, let args):                    return [(t, args)]

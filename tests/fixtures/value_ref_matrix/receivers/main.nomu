@@ -1,0 +1,91 @@
+// A mutating method storing a young object into its receiver, inlined into callers whose receiver lives in the
+// frame and in the heap. In a local, a field of a local and a slot passed around a loop, the receiver's owner is
+// the caller's frame, and barrier elision drops the barrier. In a field of a mature object, the barrier stays:
+// the next minor finds the young object only if the barrier remembered the holder, and the heap verifier's legs
+// check the remembered set before every minor.
+class Box {
+  var v: Int
+}
+class Keeper {
+  var box: Box
+  var junk: Box
+  var hold: Holder
+}
+// A heap box: it escapes into the keeper.
+fun made(keep: Keeper, v: Int) -> Box {
+  let b = Box(v: v)
+  keep.box = b
+  return b
+}
+struct Slot {
+  var box: Box
+  var n: Int
+  fun put(b: Box) {
+    box = b
+    n = n + 1
+  }
+}
+struct Pair {
+  var s: Slot
+  var k: Int
+}
+class Holder {
+  var s: Slot
+  var p: Pair
+}
+// Allocates garbage, so a collection lands between a store and the reads after it.
+fun churn(keep: Keeper, i: Int) -> Int {
+  var t = 0
+  var k = 0
+  while k < 8 {
+    keep.junk = Box(v: i + k)
+    t = t + keep.junk.v
+    k = k + 1
+  }
+  return t
+}
+fun report(bad: Int) {
+  print("bad ")
+  print(bad)
+  print("\n")
+}
+fun main() {
+  let keep = Keeper(box: Box(v: 0), junk: Box(v: 0),
+                    hold: Holder(s: Slot(box: Box(v: 0), n: 0), p: Pair(s: Slot(box: Box(v: 0), n: 0), k: 0)))
+  // Read back from the keeper, so a heap object the collections that follow promote.
+  let h = keep.hold
+  var local = Slot(box: Box(v: 0), n: 0)
+  var p = Pair(s: Slot(box: Box(v: 0), n: 0), k: 0)
+  var a = Slot(box: Box(v: 0), n: 0)
+  var b = Slot(box: Box(v: 0), n: 0)
+  var bad = 0
+  var t = 0
+  var i = 0
+  while i < 20000 {
+    local.put(b: made(keep: keep, v: i))
+    p.s.put(b: made(keep: keep, v: i + 1))
+    h.s.put(b: made(keep: keep, v: i + 2))
+    h.p.s.put(b: made(keep: keep, v: i + 3))
+    // The same slot on every pass, chosen at a join.
+    if i % 2 == 0 {
+      a.put(b: made(keep: keep, v: i + 4))
+    } else {
+      b.put(b: made(keep: keep, v: i + 4))
+    }
+    t = t + churn(keep: keep, i: i)
+    if local.box.v != i { bad = bad + 1 }
+    if p.s.box.v != i + 1 { bad = bad + 1 }
+    if h.s.box.v != i + 2 { bad = bad + 1 }
+    if h.p.s.box.v != i + 3 { bad = bad + 1 }
+    if i % 2 == 0 {
+      if a.box.v != i + 4 { bad = bad + 1 }
+    } else {
+      if b.box.v != i + 4 { bad = bad + 1 }
+    }
+    i = i + 1
+  }
+  if local.n != 20000 || p.s.n != 20000 || h.s.n != 20000 || h.p.s.n != 20000 { bad = bad + 1 }
+  if a.n + b.n != 20000 { bad = bad + 1 }
+  if t < 0 { bad = bad + 1 }
+  report(bad: bad)
+}

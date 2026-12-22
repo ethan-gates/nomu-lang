@@ -1,7 +1,7 @@
 # Loop improvements: `for … in`, iteration, and loops that keep a bounds check
 
 **Avenue:** Usability · **Type/Lifecycle:** `language-feature · perf · design agreed` · **Size:** M–L ·
-**Status:** 117.1 done (117.1.5 moved to [182](182-cross-module-inlining.md), done there); 117.2 done (117.2.4 folded into 117.2.5); 117.3 done; 117.4 open ([285](285-scalar-aggregates.md) done), 117.4.4 next ·
+**Status:** 117.1 done (117.1.5 moved to [182](182-cross-module-inlining.md), done there); 117.2 done (117.2.4 folded into 117.2.5); 117.3 done; 117.4 open: 117.4.2 done by [285](285-scalar-aggregates.md), 117.4.4 done; next 117.4.1's re-measure, then 117.4.3 ·
 **Source:** deferred.md (frontend surface group); 117.2 from [245](245-loop-strip-mining.md)
 
 ## Phases
@@ -303,8 +303,33 @@
     the `while`'s. A prototype dropped every barrier whose object is a `stackAlloc` in `BarrierElision` (I7 already
     accepts an unbarriered store into a slot); the other fix is for `recordedSlots` to read a barrier as a
     non-escaping use.
-  - **Order:** 285 (done), then 117.4.4, then 117.4.1's re-measure and 117.4.3, then the kernels again against the
-    table above.
+    - **Decided: `BarrierElision` drops a barrier whose object is an address into the frame.** A frame slot's
+      content is read as roots at every collection, so its barrier has nothing to remember; `StackPromotion`
+      already drops the barriers on the slots it makes, and Go's compiler skips the barrier on a store to a stack
+      address after inlining. The SSAIR then holds a plain store, for every later pass. Set aside: `recordedSlots`
+      reading a barrier as a non-escaping use, which fixes slot recording alone and leaves the barrier for every
+      other consumer.
+    - **The frame addresses** (`frameAddresses`, `ShapedLiveness.swift`): `stackAlloc` slots, `fieldAddr` and
+      `elementAddr` chains into one, and block parameters that every incoming edge passes one of these, as the
+      largest set closed under those rules (a loop passing a slot around keeps it). A receiver that is a field of a
+      local struct (`w.it.next()`) has an address into the slot as its owner, which a rule on `stackAlloc` alone
+      misses: 83 ms against 15. A mutating method's own `self` stays out; inlined, its owner is the caller's.
+      The verifier's I7 accepts an unbarriered store through exactly these, so the pass and the check agree.
+    - **Done.** Unit tests `BarrierElisionTests.testDropsBarrierIntoFrameSlot` and
+      `testDropsBarrierIntoAddressIntoFrame` (a nested receiver, a slot around a loop, a join with an address into
+      a heap object, which keeps its barrier). Suite case `value-refs/receivers`
+      (`tests/fixtures/value_ref_matrix/receivers`), across every pipeline and collector leg: a mutating method
+      storing young objects into receivers in a local, a field of a local, slots chosen at a join, and fields of a
+      mature heap object. With every barrier dropped, I7 rejects the build after `barrier-elision`; with I7
+      silenced too, its `stress-mixed` and `stress-promote-all` legs fail. Full suite 4,560 cases green; unit tests
+      green but `//src/planner:planner_tests`.
+    - Against 285 (snapshot `after-285.4`), release, one carrier, medians of 11 interleaved runs, every output the
+      same: the micro-test's `for x in a` 81 → 15 ms, its `while`'s; `sum` 81.8 → 15.7, `count` 74.4 →
+      15.6; loops over an array of a struct (285.3's `Array<Flagged>`, an enum field, two `Int`s) 72 → 34, with an
+      `if x.flag` 80 → 45; a receiver inside a local struct 83 → 15; the other kernels and the `frames_*`,
+      `binary_tree`, `micro_dispatch`, `mem_routines` and `alloc_live` benchmarks within 1.4%.
+  - **Order:** 285 (done), then 117.4.4 (done), then 117.4.1's re-measure and 117.4.3, then the kernels again
+    against the table above.
 
 ## 117.1 · `for … in` (agreed)
 
