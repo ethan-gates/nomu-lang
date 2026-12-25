@@ -28,3 +28,7 @@ measure what finding roots costs: references and `String` values live across cal
 control with neither, and a pointer into a caller's frame (a field-writing method's `self`) live across calls.
 `tools/frames-ceiling.py` runs them under the `measure_*` configs (task 243.1); each allocates little enough
 to finish without a collection under `NOMU_NURSERY_RESERVE=7000`.
+
+`scalar_params` times out-of-line calls that take a struct holding a reference against the same calls taking
+the struct's fields, the form a struct parameter passed as its scalars would give (task 286). Three kernels:
+the callee reads through the reference, also writes another object, or runs almost nothing.

@@ -286,11 +286,27 @@ Value *chunkBound(IRBuilder<> &B, const IVExit &IV, Value *First, unsigned Chunk
   return B.CreateSelect(Fits, Met, Once, "chunk.bound");
 }
 
+// Whether the latch's exit count divides by a step known only at run time: the latch compares an induction variable
+// whose step is no constant (`while m < n { m = m + p }`). The count is then a division each time the loop starts,
+// which costs more than the counter the uncounted form keeps when the loop runs a few iterations; and the loop's
+// accesses through the variable stride by the step, which the vectorizer rarely takes. A bound that divides
+// (`i < n / k`) is computed before the loop, and its count takes no division of its own.
+bool countDividesByStep(Loop *L, BranchInst *LatchBr, ScalarEvolution &SE) {
+  auto *Cmp = dyn_cast<ICmpInst>(LatchBr->getCondition());
+  if (!Cmp)
+    return false;
+  for (Value *Op : Cmp->operands())
+    if (auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(Op)); AR && AR->getLoop() == L)
+      return !isa<SCEVConstant>(AR->getStepRecurrence(SE));
+  return false;
+}
+
 // Strip-mine `L` around its poll `Poll`, `Chunk` iterations a chunk. With preheader P, header H and latch T:
 //
 //   P → O (the outer header: the header's values as φs, then the poll) → H … T → X (a chunk's end) → O or out
 //
-// A counter c counts the chunk's iterations. When the latch's exit count (`BTC`, the back edges taken, expanded in P), each chunk runs `min(BTC - done, Chunk - 1) + 1`
+// A counter c counts the chunk's iterations. When the latch's exit count is known (`BTC`, the back edges taken,
+// expanded in P) and takes no division by the step, each chunk runs `min(BTC - done, Chunk - 1) + 1`
 // iterations and the inner latch tests only c, so the inner loop has one countable exit and vectorizes; X leaves
 // once every iteration has run (HotSpot's C2 does the same). Otherwise, when the latch compares an induction
 // variable stepping by one with a bound the loop does not change (`IVExit`), each chunk narrows that bound
@@ -307,9 +323,10 @@ void stripMine(Loop *L, CallInst *Poll, unsigned Chunk, ScalarEvolution &SE) {
   Type *I64 = Type::getInt64Ty(C);
 
   // The trip count, when the latch's exit is counted: the back edges taken before the latch leaves, if no
-  // other exit leaves first (another exit leaves both loops, so it needs no count).
+  // other exit leaves first (another exit leaves both loops, so it needs no count). A count that divides by the
+  // step is left uncounted (`countDividesByStep`).
   Value *Trips = nullptr;
-  if (LatchBr->isConditional() && L->isLoopExiting(T)) {
+  if (LatchBr->isConditional() && L->isLoopExiting(T) && !countDividesByStep(L, LatchBr, SE)) {
     const SCEV *BTC = SE.getExitCount(L, T);
     if (!isa<SCEVCouldNotCompute>(BTC) && BTC->getType()->isIntegerTy() &&
         BTC->getType()->getIntegerBitWidth() <= 64) {

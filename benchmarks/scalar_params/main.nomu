@@ -1,0 +1,599 @@
+import std/time
+
+// Out-of-line calls taking a struct that holds a reference, against the same calls taking the struct's fields,
+// which is what passing a struct parameter as its scalars gives the callee. Each `…Struct` callee takes `Ref`; its
+// `…Scalars` twin takes `cell` and `k`. The callees are too large for either inliner, and the key is known only at
+// run time. Each kernel makes 100 million calls in a loop that reads through the reference around the call.
+//
+//   read   the callee reads through the reference and writes nothing
+//   write  the callee reads through the reference and writes another object
+//   hold   the callee runs almost nothing; the caller holds the reference across the call
+//
+// The two write kernels run apart: back to back, whichever runs second takes three times as long in either form.
+
+class Cell {
+    var v: Int
+    var w: Int
+}
+
+class Log {
+    var n: Int
+}
+
+struct Ref {
+    let cell: Cell
+    let k: Int
+}
+
+fun readStruct(r: Ref) -> Int {
+    var s = r.cell.w
+    if r.k == 1 {
+        s = s + r.cell.v * 1
+    }
+    if r.k == 2 {
+        s = s + r.cell.v * 2
+    }
+    if r.k == 3 {
+        s = s + r.cell.v * 3
+    }
+    if r.k == 4 {
+        s = s + r.cell.v * 4
+    }
+    if r.k == 5 {
+        s = s + r.cell.v * 5
+    }
+    if r.k == 6 {
+        s = s + r.cell.v * 6
+    }
+    if r.k == 7 {
+        s = s + r.cell.v * 7
+    }
+    if r.k == 8 {
+        s = s + r.cell.v * 8
+    }
+    if r.k == 9 {
+        s = s + r.cell.v * 9
+    }
+    if r.k == 10 {
+        s = s + r.cell.v * 10
+    }
+    if r.k == 11 {
+        s = s + r.cell.v * 11
+    }
+    if r.k == 12 {
+        s = s + r.cell.v * 12
+    }
+    if r.k == 13 {
+        s = s + r.cell.v * 13
+    }
+    if r.k == 14 {
+        s = s + r.cell.v * 14
+    }
+    if r.k == 15 {
+        s = s + r.cell.v * 15
+    }
+    if r.k == 16 {
+        s = s + r.cell.v * 16
+    }
+    if r.k == 17 {
+        s = s + r.cell.v * 17
+    }
+    if r.k == 18 {
+        s = s + r.cell.v * 18
+    }
+    if r.k == 19 {
+        s = s + r.cell.v * 19
+    }
+    if r.k == 20 {
+        s = s + r.cell.v * 20
+    }
+    if r.k == 21 {
+        s = s + r.cell.v * 21
+    }
+    if r.k == 22 {
+        s = s + r.cell.v * 22
+    }
+    if r.k == 23 {
+        s = s + r.cell.v * 23
+    }
+    if r.k == 24 {
+        s = s + r.cell.v * 24
+    }
+    return s
+}
+
+fun readScalars(cell: Cell, k: Int) -> Int {
+    var s = cell.w
+    if k == 1 {
+        s = s + cell.v * 1
+    }
+    if k == 2 {
+        s = s + cell.v * 2
+    }
+    if k == 3 {
+        s = s + cell.v * 3
+    }
+    if k == 4 {
+        s = s + cell.v * 4
+    }
+    if k == 5 {
+        s = s + cell.v * 5
+    }
+    if k == 6 {
+        s = s + cell.v * 6
+    }
+    if k == 7 {
+        s = s + cell.v * 7
+    }
+    if k == 8 {
+        s = s + cell.v * 8
+    }
+    if k == 9 {
+        s = s + cell.v * 9
+    }
+    if k == 10 {
+        s = s + cell.v * 10
+    }
+    if k == 11 {
+        s = s + cell.v * 11
+    }
+    if k == 12 {
+        s = s + cell.v * 12
+    }
+    if k == 13 {
+        s = s + cell.v * 13
+    }
+    if k == 14 {
+        s = s + cell.v * 14
+    }
+    if k == 15 {
+        s = s + cell.v * 15
+    }
+    if k == 16 {
+        s = s + cell.v * 16
+    }
+    if k == 17 {
+        s = s + cell.v * 17
+    }
+    if k == 18 {
+        s = s + cell.v * 18
+    }
+    if k == 19 {
+        s = s + cell.v * 19
+    }
+    if k == 20 {
+        s = s + cell.v * 20
+    }
+    if k == 21 {
+        s = s + cell.v * 21
+    }
+    if k == 22 {
+        s = s + cell.v * 22
+    }
+    if k == 23 {
+        s = s + cell.v * 23
+    }
+    if k == 24 {
+        s = s + cell.v * 24
+    }
+    return s
+}
+
+fun writeStruct(r: Ref, log: Log) -> Int {
+    log.n = log.n + 1
+    var s = r.cell.w
+    if r.k == 1 {
+        s = s + r.cell.v * 1
+    }
+    if r.k == 2 {
+        s = s + r.cell.v * 2
+    }
+    if r.k == 3 {
+        s = s + r.cell.v * 3
+    }
+    if r.k == 4 {
+        s = s + r.cell.v * 4
+    }
+    if r.k == 5 {
+        s = s + r.cell.v * 5
+    }
+    if r.k == 6 {
+        s = s + r.cell.v * 6
+    }
+    if r.k == 7 {
+        s = s + r.cell.v * 7
+    }
+    if r.k == 8 {
+        s = s + r.cell.v * 8
+    }
+    if r.k == 9 {
+        s = s + r.cell.v * 9
+    }
+    if r.k == 10 {
+        s = s + r.cell.v * 10
+    }
+    if r.k == 11 {
+        s = s + r.cell.v * 11
+    }
+    if r.k == 12 {
+        s = s + r.cell.v * 12
+    }
+    if r.k == 13 {
+        s = s + r.cell.v * 13
+    }
+    if r.k == 14 {
+        s = s + r.cell.v * 14
+    }
+    if r.k == 15 {
+        s = s + r.cell.v * 15
+    }
+    if r.k == 16 {
+        s = s + r.cell.v * 16
+    }
+    if r.k == 17 {
+        s = s + r.cell.v * 17
+    }
+    if r.k == 18 {
+        s = s + r.cell.v * 18
+    }
+    if r.k == 19 {
+        s = s + r.cell.v * 19
+    }
+    if r.k == 20 {
+        s = s + r.cell.v * 20
+    }
+    if r.k == 21 {
+        s = s + r.cell.v * 21
+    }
+    if r.k == 22 {
+        s = s + r.cell.v * 22
+    }
+    if r.k == 23 {
+        s = s + r.cell.v * 23
+    }
+    if r.k == 24 {
+        s = s + r.cell.v * 24
+    }
+    return s
+}
+
+fun writeScalars(cell: Cell, k: Int, log: Log) -> Int {
+    log.n = log.n + 1
+    var s = cell.w
+    if k == 1 {
+        s = s + cell.v * 1
+    }
+    if k == 2 {
+        s = s + cell.v * 2
+    }
+    if k == 3 {
+        s = s + cell.v * 3
+    }
+    if k == 4 {
+        s = s + cell.v * 4
+    }
+    if k == 5 {
+        s = s + cell.v * 5
+    }
+    if k == 6 {
+        s = s + cell.v * 6
+    }
+    if k == 7 {
+        s = s + cell.v * 7
+    }
+    if k == 8 {
+        s = s + cell.v * 8
+    }
+    if k == 9 {
+        s = s + cell.v * 9
+    }
+    if k == 10 {
+        s = s + cell.v * 10
+    }
+    if k == 11 {
+        s = s + cell.v * 11
+    }
+    if k == 12 {
+        s = s + cell.v * 12
+    }
+    if k == 13 {
+        s = s + cell.v * 13
+    }
+    if k == 14 {
+        s = s + cell.v * 14
+    }
+    if k == 15 {
+        s = s + cell.v * 15
+    }
+    if k == 16 {
+        s = s + cell.v * 16
+    }
+    if k == 17 {
+        s = s + cell.v * 17
+    }
+    if k == 18 {
+        s = s + cell.v * 18
+    }
+    if k == 19 {
+        s = s + cell.v * 19
+    }
+    if k == 20 {
+        s = s + cell.v * 20
+    }
+    if k == 21 {
+        s = s + cell.v * 21
+    }
+    if k == 22 {
+        s = s + cell.v * 22
+    }
+    if k == 23 {
+        s = s + cell.v * 23
+    }
+    if k == 24 {
+        s = s + cell.v * 24
+    }
+    return s
+}
+
+fun holdStruct(r: Ref) -> Int {
+    var s = r.k
+    if r.k != 30 {
+        if r.k == 1 {
+            s = s + r.cell.v * 1
+        }
+        if r.k == 2 {
+            s = s + r.cell.v * 2
+        }
+        if r.k == 3 {
+            s = s + r.cell.v * 3
+        }
+        if r.k == 4 {
+            s = s + r.cell.v * 4
+        }
+        if r.k == 5 {
+            s = s + r.cell.v * 5
+        }
+        if r.k == 6 {
+            s = s + r.cell.v * 6
+        }
+        if r.k == 7 {
+            s = s + r.cell.v * 7
+        }
+        if r.k == 8 {
+            s = s + r.cell.v * 8
+        }
+        if r.k == 9 {
+            s = s + r.cell.v * 9
+        }
+        if r.k == 10 {
+            s = s + r.cell.v * 10
+        }
+        if r.k == 11 {
+            s = s + r.cell.v * 11
+        }
+        if r.k == 12 {
+            s = s + r.cell.v * 12
+        }
+        if r.k == 13 {
+            s = s + r.cell.v * 13
+        }
+        if r.k == 14 {
+            s = s + r.cell.v * 14
+        }
+        if r.k == 15 {
+            s = s + r.cell.v * 15
+        }
+        if r.k == 16 {
+            s = s + r.cell.v * 16
+        }
+        if r.k == 17 {
+            s = s + r.cell.v * 17
+        }
+        if r.k == 18 {
+            s = s + r.cell.v * 18
+        }
+        if r.k == 19 {
+            s = s + r.cell.v * 19
+        }
+        if r.k == 20 {
+            s = s + r.cell.v * 20
+        }
+        if r.k == 21 {
+            s = s + r.cell.v * 21
+        }
+        if r.k == 22 {
+            s = s + r.cell.v * 22
+        }
+        if r.k == 23 {
+            s = s + r.cell.v * 23
+        }
+        if r.k == 24 {
+            s = s + r.cell.v * 24
+        }
+    }
+    return s
+}
+
+fun holdScalars(cell: Cell, k: Int) -> Int {
+    var s = k
+    if k != 30 {
+        if k == 1 {
+            s = s + cell.v * 1
+        }
+        if k == 2 {
+            s = s + cell.v * 2
+        }
+        if k == 3 {
+            s = s + cell.v * 3
+        }
+        if k == 4 {
+            s = s + cell.v * 4
+        }
+        if k == 5 {
+            s = s + cell.v * 5
+        }
+        if k == 6 {
+            s = s + cell.v * 6
+        }
+        if k == 7 {
+            s = s + cell.v * 7
+        }
+        if k == 8 {
+            s = s + cell.v * 8
+        }
+        if k == 9 {
+            s = s + cell.v * 9
+        }
+        if k == 10 {
+            s = s + cell.v * 10
+        }
+        if k == 11 {
+            s = s + cell.v * 11
+        }
+        if k == 12 {
+            s = s + cell.v * 12
+        }
+        if k == 13 {
+            s = s + cell.v * 13
+        }
+        if k == 14 {
+            s = s + cell.v * 14
+        }
+        if k == 15 {
+            s = s + cell.v * 15
+        }
+        if k == 16 {
+            s = s + cell.v * 16
+        }
+        if k == 17 {
+            s = s + cell.v * 17
+        }
+        if k == 18 {
+            s = s + cell.v * 18
+        }
+        if k == 19 {
+            s = s + cell.v * 19
+        }
+        if k == 20 {
+            s = s + cell.v * 20
+        }
+        if k == 21 {
+            s = s + cell.v * 21
+        }
+        if k == 22 {
+            s = s + cell.v * 22
+        }
+        if k == 23 {
+            s = s + cell.v * 23
+        }
+        if k == 24 {
+            s = s + cell.v * 24
+        }
+    }
+    return s
+}
+
+fun readLoopStruct(c: Cell, k: Int, rounds: Int) -> Int {
+    let r = Ref(cell: c, k: k)
+    var s = 0
+    for i in 0..<rounds {
+        c.v = i
+        s = s + readStruct(r: r)
+        s = s + c.v + c.w
+    }
+    return s
+}
+
+fun readLoopScalars(c: Cell, k: Int, rounds: Int) -> Int {
+    let r = Ref(cell: c, k: k)
+    var s = 0
+    for i in 0..<rounds {
+        c.v = i
+        s = s + readScalars(cell: r.cell, k: r.k)
+        s = s + c.v + c.w
+    }
+    return s
+}
+
+fun writeLoopStruct(c: Cell, log: Log, k: Int, rounds: Int) -> Int {
+    let r = Ref(cell: c, k: k)
+    var s = 0
+    for i in 0..<rounds {
+        c.v = i
+        s = s + writeStruct(r: r, log: log)
+        s = s + c.v + c.w
+    }
+    return s
+}
+
+fun writeLoopScalars(c: Cell, log: Log, k: Int, rounds: Int) -> Int {
+    let r = Ref(cell: c, k: k)
+    var s = 0
+    for i in 0..<rounds {
+        c.v = i
+        s = s + writeScalars(cell: r.cell, k: r.k, log: log)
+        s = s + c.v + c.w
+    }
+    return s
+}
+
+fun holdLoopStruct(c: Cell, k: Int, rounds: Int) -> Int {
+    let r = Ref(cell: c, k: k)
+    var s = 0
+    for i in 0..<rounds {
+        s = s + holdStruct(r: r)
+        s = s + c.w
+    }
+    return s
+}
+
+fun holdLoopScalars(c: Cell, k: Int, rounds: Int) -> Int {
+    let r = Ref(cell: c, k: k)
+    var s = 0
+    for i in 0..<rounds {
+        s = s + holdScalars(cell: r.cell, k: r.k)
+        s = s + c.w
+    }
+    return s
+}
+
+fun report(name: String, t: Int) {
+    print(name)
+    print(" ms ")
+    print((Time().now - t) / 1000000)
+    print("\n")
+}
+
+fun main() {
+    let rounds = 100000000
+    let c = Cell(v: 1, w: 2)
+    let log = Log(n: 0)
+    var k = 30
+    if Time().now < 0 {
+        k = 3
+    }
+    var check = 0
+    for pass in 0..<5 {
+        var t = Time().now
+        check = check + writeLoopStruct(c: c, log: log, k: k, rounds: rounds)
+        report(name: "write-struct", t: t)
+        t = Time().now
+        check = check + readLoopStruct(c: c, k: k, rounds: rounds)
+        report(name: "read-struct", t: t)
+        t = Time().now
+        check = check + holdLoopStruct(c: c, k: k, rounds: rounds)
+        report(name: "hold-struct", t: t)
+        t = Time().now
+        check = check + writeLoopScalars(c: c, log: log, k: k, rounds: rounds)
+        report(name: "write-scalars", t: t)
+        t = Time().now
+        check = check + readLoopScalars(c: c, k: k, rounds: rounds)
+        report(name: "read-scalars", t: t)
+        t = Time().now
+        check = check + holdLoopScalars(c: c, k: k, rounds: rounds)
+        report(name: "hold-scalars", t: t)
+    }
+    print("checksum ")
+    print(check + log.n)
+    print("\n")
+}

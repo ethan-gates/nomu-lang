@@ -1,0 +1,73 @@
+import std/time
+
+// Loops stepping by a value known only at run time toward a bound the compiler knows, so the exit count is a
+// division by the step (task 292): built optimized, each is strip-mined in the uncounted form, its latch's test and'ed
+// with the chunk counter. Each loop's result is the same as a debug build's, which does not strip mine: a step of one
+// (loops of many chunks), a step that ends within a chunk, a step past the bound (one iteration), counting down, and
+// a sieve's marking loops over a constant size.
+
+fun up(step: Int) -> Int {
+    var t = 0
+    if step > 0 {
+        var m = step
+        while m < 300000 {
+            t = t &* 31 &+ m
+            m = m + step
+        }
+    }
+    return t
+}
+
+fun down(step: Int) -> Int {
+    var t = 0
+    if step > 0 {
+        var h = 250000
+        while h > 0 {
+            t = t &* 3 &+ h
+            h = h - step
+        }
+    }
+    return t
+}
+
+fun sieve() -> Int {
+    let size = 100000
+    var flags: Array<Int> = []
+    for i in 0..<size {
+        flags.append(1)
+    }
+    var count = 0
+    for p in 2..<size {
+        if flags[p] == 1 {
+            count = count + 1
+            var m = p + p
+            while m < size {
+                flags[m] = 0
+                m = m + p
+            }
+        }
+    }
+    return count
+}
+
+fun main() {
+    // One, unless the clock reads before 1970: a value the optimizer cannot see.
+    var one = 1
+    if Time().now < 0 {
+        one = 2
+    }
+    print(up(step: one))
+    print(" ")
+    print(up(step: one * 7))
+    print(" ")
+    print(up(step: one * 1000000))
+    print(" ")
+    print(down(step: one))
+    print(" ")
+    print(down(step: one * 13))
+    print(" ")
+    print(down(step: one * 999999))
+    print(" ")
+    print(sieve())
+    print("\n")
+}

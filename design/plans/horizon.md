@@ -43,7 +43,10 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
     │   └── 285  struct and enum values as scalars in the egress's LLVM IR — done: block parameters as scalars,
     │            loads and stores field by field, range facts on loads (range loop 109 → 15 ms, its `while`'s;
     │            `for x in a` 110 → 82, the rest 117.4.4's); B′'s rest: 287 done (the egress holds values as their
-    │            scalars, and `!nonnull` on references), then 286 (parameters as scalars) ◀ next;
+    │            scalars, and `!nonnull` on references); 286 (parameters as scalars): 286.1 found nothing reads
+    │            the facts a split gives, so it waits on 292 (strip mining a loop whose trip count divides,
+    │            done), then 290 (local linkage; 290.1 done, Richards −14%) ◀ next, then 291 (`noalias` fresh
+    │            allocations);
     │            288 (channel programs under stack moves, a bug from before 287) found on the way, done: the entry
     │            stack check was placed above a fiber's environment becoming managed; 289 (zero-sized fields) from it
     ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3

@@ -485,6 +485,23 @@ cases:
       stdout: "6250643374437 26759546934 0 4501490 7316172560251127421 0 9278102877564603249 3381300 260045 898221 17 -1\n"
     carriers: []
 
+  # Loops stepping by a value known only at run time toward a bound the compiler knows, whose exit count divides by
+  # the step, are strip-mined in the uncounted form, which divides nothing (task 292). The optimized build's results
+  # match the debug build's: up and down, steps of one, of several and past the bound, and a sieve over a constant size.
+  - name: strip-mine-steps
+    fixture: tests/fixtures/strip_mine_steps
+    expect:
+      stdout: "-3861518604384048656 -35475518687804941 0 1988572697051872760 9101592954417539601 250000 9592\n"
+    carriers: []
+
+  - name: strip-mine-steps-release
+    fixture: tests/fixtures/strip_mine_steps
+    compile_settings:
+      optimize: true
+    expect:
+      stdout: "-3861518604384048656 -35475518687804941 0 1988572697051872760 9101592954417539601 250000 9592\n"
+    carriers: []
+
   # A join nothing reaches: every branch of an `if` or `switch` returns or breaks, and a variable from before it is
   # read after it (nested `if`s, a `switch` in a loop, a `for` whose body returns). Found with `for`, which makes it
   # common.
