@@ -144,11 +144,17 @@ extension LLVMGen {
     // A store into storage held by `obj`, which may lie outside the heap (`inImmixHeap`): the plain store, then the
     // barrier's remembering only for an object in the heap. An unmanaged `obj` is a slot or a global.
     func storeFieldMaybeOutsideHeap(_ obj: LLVMValueRef, _ slot: LLVMValueRef, _ val: LLVMValueRef, type: Type?) {
-        LLVMBuildStore(b, val, slot)
+        storeFieldMaybeOutsideHeap(obj, slot, LLVMTypeOf(val), scalarsOf(val), type: type)
+    }
+
+    // The same for a value given as its scalars (`scalarsOf`), stored one at a time.
+    func storeFieldMaybeOutsideHeap(_ obj: LLVMValueRef, _ slot: LLVMValueRef, _ t: LLVMTypeRef,
+                                    _ scalars: [LLVMValueRef], type: Type?) {
+        storeScalars(t, scalars, slot)
         guard LLVMGetPointerAddressSpace(LLVMTypeOf(obj)) == 1 else { return }
-        let kind = LLVMGetTypeKind(LLVMTypeOf(val))
-        guard LLVMTypeOf(val) == p1 || kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind else { return }
-        if let t = type, LLVMTypeOf(val) != p1, shapes.shape(t).isEmpty { return }
+        let kind = LLVMGetTypeKind(t)
+        guard t == p1 || kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind else { return }
+        if let type, t != p1, shapes.shape(type).isEmpty { return }
         rememberIfInHeap(obj)
     }
 
@@ -1266,16 +1272,22 @@ extension LLVMGen {
     // remembered; absent, every aggregate is. Everything else is a plain store.
     func storeField(_ objBase: LLVMValueRef!, _ slot: LLVMValueRef!, _ val: LLVMValueRef!, type: Type? = nil,
                     each: (LLVMValueRef) -> Void = { _ in }) {
+        storeField(objBase, slot, LLVMTypeOf(val), scalarsOf(val), type: type, each: each)
+    }
+
+    // The same for a value given as its scalars (`scalarsOf`), stored one at a time.
+    func storeField(_ objBase: LLVMValueRef, _ slot: LLVMValueRef, _ t: LLVMTypeRef, _ scalars: [LLVMValueRef],
+                    type: Type? = nil, each: (LLVMValueRef) -> Void = { _ in }) {
         let heap = LLVMGetPointerAddressSpace(LLVMTypeOf(objBase)) == 1
-        if LLVMTypeOf(val) == p1, heap {
+        if t == p1, heap {
             let bar = nomuWriteBarrier()
-            _ = buildCall(bar.0, bar.1, [objBase, slot, val])
+            _ = buildCall(bar.0, bar.1, [objBase, slot, scalars[0]])
             return
         }
-        storeValue(val, slot, each: each)
-        let kind = LLVMGetTypeKind(LLVMTypeOf(val))
+        storeScalars(t, scalars, slot, each: each)
+        let kind = LLVMGetTypeKind(t)
         guard heap, kind == LLVMStructTypeKind || kind == LLVMArrayTypeKind else { return }
-        if let t = type, shapes.shape(t).isEmpty { return }
+        if let type, shapes.shape(type).isEmpty { return }
         let remember = nomuRememberBarrier()
         _ = buildCall(remember.0, remember.1, [objBase])
     }

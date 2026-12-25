@@ -283,15 +283,31 @@ extension LLVMGen {
     // loop passes read an aggregate load as one value: a loop holding one does not vectorize. `each` sees every load
     // made, with its byte offset from `p`. Given the value's type `of`, for memory that holds a value of it (never
     // memory a `Ptr` or `RawPtr` reads), each integer that holds only some of its values states them (`!range`,
-    // `ShapeEnv.scalarBounds`): a test of a loaded `Bool` against an `Option`'s `.none` then folds.
+    // `ShapeEnv.scalarBounds`): a test of a loaded `Bool` against an `Option`'s `.none` then folds. A reference that
+    // is never null states it (`!nonnull`, `ShapeEnv.nonNullReferences`), and a test of it against null folds.
     func loadValue(_ t: LLVMTypeRef, _ p: LLVMValueRef, _ name: String, of type: Type? = nil,
                    each: (LLVMValueRef, Int) -> Void = { _, _ in }) -> LLVMValueRef {
-        loadValue(t, p, name, at: 0, type.map { shapes.scalarBounds($0) } ?? [:], each)
+        assemble(t, loadScalars(t, p, name, of: type, each: each))
     }
 
-    private func loadValue(_ t: LLVMTypeRef, _ p: LLVMValueRef, _ name: String, at offset: Int,
-                           _ bounds: [Int: ScalarBound], _ each: (LLVMValueRef, Int) -> Void) -> LLVMValueRef {
+    // The loads `loadValue` makes, as the value's scalars (`scalarsOf`'s order), with no aggregate built; given
+    // `only`, just the scalars at those positions.
+    func loadScalars(_ t: LLVMTypeRef, _ p: LLVMValueRef, _ name: String, of type: Type? = nil,
+                     only: Range<Int>? = nil, each: (LLVMValueRef, Int) -> Void = { _, _ in }) -> [LLVMValueRef] {
+        var out: [LLVMValueRef] = []
+        var next = 0
+        loadScalars(t, p, name, at: 0, type.map { shapes.scalarBounds($0) } ?? [:],
+                    measureNoNonNull ? [] : type.map { shapes.nonNullReferences($0) } ?? [], only ?? 0..<scalarCount(t),
+                    &next, each, &out)
+        return out
+    }
+
+    private func loadScalars(_ t: LLVMTypeRef, _ p: LLVMValueRef, _ name: String, at offset: Int,
+                             _ bounds: [Int: ScalarBound], _ nonNull: Set<Int>, _ only: Range<Int>, _ next: inout Int,
+                             _ each: (LLVMValueRef, Int) -> Void, _ out: inout [LLVMValueRef]) {
         guard let elements = elementTypes(t) else {
+            defer { next += 1 }
+            guard only.contains(next) else { return }
             let load = LLVMBuildLoad2(b, t, p, name)!
             if let bound = bounds[offset], LLVMGetTypeKind(t) == LLVMIntegerTypeKind,
                LLVMGetIntTypeWidth(t) == UInt32(8 * bound.width) {
@@ -301,28 +317,94 @@ extension LLVMGen {
                 LLVMSetMetadata(load, LLVMGetMDKindIDInContext(ctx, kind, UInt32(kind.utf8.count)),
                                 LLVMMetadataAsValue(ctx, node))
             }
+            if nonNull.contains(offset), LLVMGetTypeKind(t) == LLVMPointerTypeKind {
+                let kind = "nonnull"
+                LLVMSetMetadata(load, LLVMGetMDKindIDInContext(ctx, kind, UInt32(kind.utf8.count)),
+                                LLVMMetadataAsValue(ctx, LLVMMDNodeInContext2(ctx, nil, 0)))
+            }
             each(load, offset)
-            return load
+            out.append(load)
+            return
         }
-        var value = LLVMGetPoison(t)!
         for (i, (et, off)) in zip(elements, elementOffsets(t)).enumerated() {
-            let field = loadValue(et, structGEP(t, p, i), name, at: offset + off, bounds, each)
-            value = LLVMBuildInsertValue(b, value, field, UInt32(i), name)!
+            let n = scalarCount(et)
+            if next + n <= only.lowerBound || next >= only.upperBound { next += n; continue }
+            loadScalars(et, structGEP(t, p, i), name, at: offset + off, bounds, nonNull, only, &next, each, &out)
         }
-        return value
     }
 
     // A store of `v` at `p`; an aggregate is stored one scalar at a time, as `loadValue` loads it. `each` sees every
     // store made.
     func storeValue(_ v: LLVMValueRef, _ p: LLVMValueRef, each: (LLVMValueRef) -> Void = { _ in }) {
-        let t = LLVMTypeOf(v)!
+        storeScalars(LLVMTypeOf(v)!, scalarsOf(v), p, each: each)
+    }
+
+    // A store of a value of type `t`, given as its scalars, at `p`, one scalar at a time.
+    func storeScalars(_ t: LLVMTypeRef, _ scalars: [LLVMValueRef], _ p: LLVMValueRef,
+                      each: (LLVMValueRef) -> Void = { _ in }) {
+        var next = 0
+        storeScalars(t, scalars, &next, p, each)
+    }
+
+    private func storeScalars(_ t: LLVMTypeRef, _ scalars: [LLVMValueRef], _ next: inout Int, _ p: LLVMValueRef,
+                              _ each: (LLVMValueRef) -> Void) {
         guard let elements = elementTypes(t) else {
-            each(LLVMBuildStore(b, v, p)!)
+            each(LLVMBuildStore(b, scalars[next], p)!)
+            next += 1
             return
         }
-        for i in elements.indices {
-            storeValue(LLVMBuildExtractValue(b, v, UInt32(i), "st")!, structGEP(t, p, i), each: each)
+        for i in elements.indices { storeScalars(elements[i], scalars, &next, structGEP(t, p, i), each) }
+    }
+
+    // A value's scalars: an aggregate's elements in order, nested structs and arrays flattened; a scalar is its own.
+    // Given `only`, just the scalars at those positions, extracted with no others.
+    func scalarsOf(_ v: LLVMValueRef, only: Range<Int>? = nil) -> [LLVMValueRef] {
+        var out: [LLVMValueRef] = []
+        var next = 0
+        scalarsOf(v, only ?? 0..<scalarCount(LLVMTypeOf(v)), &next, &out)
+        return out
+    }
+
+    private func scalarsOf(_ v: LLVMValueRef, _ only: Range<Int>, _ next: inout Int, _ out: inout [LLVMValueRef]) {
+        guard let elements = elementTypes(LLVMTypeOf(v)) else {
+            if only.contains(next) { out.append(v) }
+            next += 1
+            return
         }
+        for (i, et) in elements.enumerated() {
+            let n = scalarCount(et)
+            if next + n <= only.lowerBound || next >= only.upperBound { next += n; continue }
+            scalarsOf(LLVMBuildExtractValue(b, v, UInt32(i), "sc")!, only, &next, &out)
+        }
+    }
+
+    // Each scalar of a value of type `t` (`scalarsOf`'s order): its type and byte offset under the natural layout.
+    func scalarLayout(_ t: LLVMTypeRef) -> [(type: LLVMTypeRef, offset: Int)] {
+        guard let elements = elementTypes(t) else { return [(t, 0)] }
+        return zip(elements, elementOffsets(t)).flatMap { et, off in scalarLayout(et).map { ($0.type, off + $0.offset) } }
+    }
+
+    // A value of type `t` built from its scalars (`scalarsOf`'s order).
+    func assemble(_ t: LLVMTypeRef, _ scalars: [LLVMValueRef]) -> LLVMValueRef {
+        var next = 0
+        return assemble(t, scalars, &next)
+    }
+
+    private func assemble(_ t: LLVMTypeRef, _ scalars: [LLVMValueRef], _ next: inout Int) -> LLVMValueRef {
+        guard let elements = elementTypes(t) else {
+            next += 1
+            return scalars[next - 1]
+        }
+        var agg = LLVMGetPoison(t)!
+        for (i, et) in elements.enumerated() {
+            agg = LLVMBuildInsertValue(b, agg, assemble(et, scalars, &next), UInt32(i), "v")!
+        }
+        return agg
+    }
+
+    // How many scalars a value of type `t` has.
+    func scalarCount(_ t: LLVMTypeRef) -> Int {
+        elementTypes(t).map { $0.reduce(0) { $0 + scalarCount($1) } } ?? 1
     }
 
     private func caseFieldTypes(_ c: NOIREnumCase) -> [LLVMTypeRef]? {

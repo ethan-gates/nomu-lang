@@ -98,3 +98,32 @@ public func successors(_ kind: SSATermKind) -> [Int] {
     case .ret, .unreachable:                  return []
     }
 }
+
+// The loop headers of a function: back-edge targets, found by a DFS that marks a node "on the recursion stack"; an
+// edge to such a node is a back-edge, and its target is a loop header. The egress polls at each (I9). Order matches
+// ssairgen's `blocks` (entry first). Iterative to avoid deep recursion on large CFGs.
+public func loopHeaders(_ f: SSAFunction) -> Set<Int> {
+    var succ: [Int: [Int]] = [:]
+    for blk in f.blocks { succ[blk.id] = successors(blk.terminator.kind) }
+    var headers = Set<Int>()
+    var state: [Int: Int] = [:]   // 0/absent = unvisited, 1 = on stack, 2 = done
+    guard let entry = f.blocks.first?.id else { return headers }
+    var stack: [(node: Int, next: Int)] = [(entry, 0)]
+    state[entry] = 1
+    while let top = stack.last {
+        let succs = succ[top.node] ?? []
+        if top.next < succs.count {
+            stack[stack.count - 1].next += 1
+            let s = succs[top.next]
+            switch state[s] ?? 0 {
+            case 0: state[s] = 1; stack.append((s, 0))
+            case 1: headers.insert(s)   // edge to a node on the stack → back-edge
+            default: break
+            }
+        } else {
+            state[top.node] = 2
+            stack.removeLast()
+        }
+    }
+    return headers
+}

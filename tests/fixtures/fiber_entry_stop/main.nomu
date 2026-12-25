@@ -1,0 +1,80 @@
+// Fibers that start while other fibers allocate, each joining a task first. A fiber's environment reaches its entry
+// as a raw pointer, which the entry makes managed before its stack check, so a collection that stops the fiber at
+// that check finds the environment and moves it. A check placed above that step would leave the environment
+// unrooted, and the fiber would read its captures from reused memory. A body that begins with a loop (here
+// `join`'s) leaves only the captures' loads between the entry and the check, which is where the check was moved.
+
+class Box {
+  let n: Int
+  let text: String
+}
+
+// Allocate enough to keep collections coming while fibers start.
+fun churn(count: Int, done: Channel<Int>) {
+  var keep: Array<Box> = []
+  var i = 0
+  while i < count {
+    keep.append(Box(n: i, text: "churn-".concat("abcdefghijklmnopqrstuvwxyz")))
+    if keep.count > 32 {
+      keep = []
+    }
+    i = i + 1
+  }
+  done.send(0)
+}
+
+fun reader(t: Task<Box>, out: Channel<Int>) {
+  let b = t.join()
+  if b.text.count == 30 {
+    out.send(b.n)
+  } else {
+    out.send(-1)
+  }
+}
+
+fun main() {
+  let done = Channel<Int>.make(capacity: 3)
+  var i = 0
+  while i < 3 {
+    fiber churn(20000, done)
+    i = i + 1
+  }
+  let out = Channel<Int>.make(capacity: 64)
+  let tasks = 200
+  let readers = 8
+  var sum = 0
+  var bad = 0
+  var k = 0
+  while k < tasks {
+    let t = Task<Box>.make()
+    i = 0
+    while i < readers {
+      fiber reader(t, out)
+      i = i + 1
+    }
+    t.fulfill(Box(n: k, text: "box-".concat("abcdefghijklmnopqrstuvwxyz")))
+    i = 0
+    while i < readers {
+      switch out.receive() {
+      case .some(let v):
+        if v < 0 { bad = bad + 1 } else { sum = sum + v }
+      case .none:
+        bad = bad + 1
+      }
+      i = i + 1
+    }
+    k = k + 1
+  }
+  i = 0
+  while i < 3 {
+    switch done.receive() {
+    case .some(let v):
+    case .none:
+    }
+    i = i + 1
+  }
+  print(sum)
+  print(" ")
+  print(bad)
+  print("\n")
+}

@@ -69,12 +69,15 @@ bool usesStack(const Instruction &I) {
   return true;
 }
 
-// Whether a check moved from `I`'s place to a later point may run after `I`. The check can stop for a collection
-// (task 236.4), and what a stop describes is the managed pointers the statepoint rewrite tracks and the shaped
-// values the check records, which codegen chose at the entry. A value made before the stop and used after it must
-// be one of those or hold no managed address: an integer or float computed from arguments, a comparison, an
-// address offset, a managed pointer loaded. A raw address of a managed object (`pinnedAddress`'s asm, a pointer
-// cast), a shaped value's words (an aggregate, a loaded integer) or a store is not, and keeps the check in place.
+// Whether the check and `I` may trade places: a check moved past `I` to a later point runs after it, and one moved
+// above it runs before it. The check can stop for a collection (task 236.4), and what a stop describes is the
+// managed pointers the statepoint rewrite tracks and the shaped values the check records, which codegen chose at
+// the entry. A value made before the stop and used after it must be one of those or hold no managed address: an
+// integer or float computed from arguments, a comparison, an address offset, a managed pointer loaded. A raw
+// address of a managed object (`pinnedAddress`'s asm, a pointer cast), a shaped value's words (an aggregate, a
+// loaded integer) or a store is not, and keeps the check in place. Above such an instruction the stop would fall
+// where its operand is live and undescribed: a fiber's entry takes its environment as a raw pointer, which its
+// first instruction makes managed.
 bool passable(const Instruction &I) {
   if (isa<PHINode>(I) || isa<BranchInst>(I) || isa<SwitchInst>(I) || isa<CmpInst>(I) || isa<BinaryOperator>(I) ||
       isa<SelectInst>(I) || isa<GetElementPtrInst>(I) || isa<AllocaInst>(I) || isa<FreezeInst>(I) ||
@@ -102,9 +105,9 @@ bool passable(const Instruction &I) {
   return false;
 }
 
-// Whether the check `CI` may move to `At`: every instruction on a path from it to `At` is passable.
-bool passable(CallInst *CI, Instruction *At) {
-  BasicBlock *From = CI->getParent(), *To = At->getParent();
+// Whether every instruction on a path from `Start` (included) to `End` (excluded) is passable.
+bool passableBetween(Instruction *Start, Instruction *End) {
+  BasicBlock *From = Start->getParent(), *To = End->getParent();
   // The blocks that reach `To`, found backwards, and those `From` reaches, forwards without leaving through `To`.
   SmallPtrSet<BasicBlock *, 16> Reaches;
   SmallVector<BasicBlock *, 16> Work{To};
@@ -121,9 +124,9 @@ bool passable(CallInst *CI, Instruction *At) {
     BasicBlock *B = Work.pop_back_val();
     if (!Seen.insert(B).second || !Reaches.count(B))
       continue;
-    auto I = B == From ? std::next(CI->getIterator()) : B->begin();
+    auto I = B == From ? Start->getIterator() : B->begin();
     for (; I != B->end(); ++I) {
-      if (B == To && &*I == At)
+      if (B == To && &*I == End)
         break;
       if (!passable(*I))
         return false;
@@ -135,13 +138,22 @@ bool passable(CallInst *CI, Instruction *At) {
   return true;
 }
 
+// Whether the check `CI` may move to `At`: every instruction it passes is passable. Moved later, it passes those
+// from it to `At`; moved earlier (`At` dominates it: the entry's first call comes before it, or it leaves a loop),
+// those from `At` to it.
+bool passable(CallInst *CI, Instruction *At, DominatorTree &DT) {
+  if (DT.dominates(At, CI))
+    return passableBetween(At, CI);
+  return passableBetween(&*std::next(CI->getIterator()), At);
+}
+
 // Where the check goes: before the function's first call on every path, since the reserve already holds
 // the function's own frame and the check only has to precede what it calls. That is the nearest common
 // dominator of its calls (before the first call there, else at its end), moved out of any loop to the
 // loop's preheader. Paths that call nothing pass no check, so LLVM's shrink-wrapping keeps them free of the
 // prologue too. Returns null when the function calls nothing (it needs no check). A placeholder whose recorded
-// values do not all dominate that point stays where it is, and so does one that would pass a value a stop does
-// not describe (`passable`).
+// values do not all dominate that point stays where it is, and so does one that would pass, moving later or
+// earlier, a value a stop does not describe (`passable`).
 Instruction *placement(CallInst *CI, DominatorTree &DT, LoopInfo &LI) {
   Function &F = *CI->getFunction();
   BasicBlock *Common = nullptr;
@@ -169,7 +181,7 @@ Instruction *placement(CallInst *CI, DominatorTree &DT, LoopInfo &LI) {
   for (const Use &Op : CI->operands())
     if (auto *Def = dyn_cast<Instruction>(Op.get()); Def && !DT.dominates(Def, At))
       return CI;
-  return passable(CI, At) ? At : CI;
+  return passable(CI, At, DT) ? At : CI;
 }
 
 // The room a check needs below its SP beyond the reserve: a wrapper's `!nomu.stack.need` (the frame of the

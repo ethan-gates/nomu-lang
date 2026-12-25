@@ -1,0 +1,112 @@
+// Enums with a zero-sized payload field (an empty struct, as `Void` is), which occupies no bytes: an
+// `Option<Empty>` (a tag and no payload bytes, as a `Task<Void>`'s result is), and a tagged enum whose empty field
+// is its case's only field. Each payload is read out and passed on, from locals, arrays and class fields, while
+// `churn` allocates. (An empty field beside others is rejected by the layout check: its LLVM storage is a byte.)
+struct Empty {
+}
+
+class Box {
+  let v: Int
+}
+
+enum Signal {
+  case ping(e: Empty)
+  case value(n: Int)
+  case quiet
+}
+
+class Holder {
+  var unit: Option<Empty>
+  var signal: Signal
+}
+
+fun weight(e: Empty) -> Int {
+  return 1
+}
+
+fun unitOf(i: Int) -> Option<Empty> {
+  if i % 2 == 0 {
+    return .none
+  }
+  return .some(value: Empty())
+}
+
+fun unitCode(u: Option<Empty>) -> Int {
+  switch u {
+  case .some(let e):
+    return weight(e)
+  case .none:
+    return 0
+  }
+}
+
+fun signalOf(i: Int) -> Signal {
+  if i % 3 == 0 {
+    return Signal.ping(e: Empty())
+  }
+  if i % 3 == 1 {
+    return Signal.value(n: i * 7)
+  }
+  return Signal.quiet
+}
+
+fun signalCode(s: Signal) -> Int {
+  switch s {
+  case .ping(let e):
+    return -weight(e)
+  case .value(let n):
+    return n + 1
+  case .quiet:
+    return 0
+  }
+}
+
+// Allocate between building the values and reading them back.
+fun churn(i: Int) -> Int {
+  var boxes: Array<Box> = []
+  var k = 0
+  while k < 96 {
+    boxes.append(Box(v: i + k))
+    k = k + 1
+  }
+  var t = 0
+  k = 0
+  while k < boxes.count {
+    t = t + boxes[k].v
+    k = k + 1
+  }
+  return t
+}
+
+fun main() {
+  let n = 1000
+  var units: Array<Option<Empty>> = []
+  var signals: Array<Signal> = []
+  var holders: Array<Holder> = []
+  var i = 0
+  while i < n {
+    units.append(unitOf(i))
+    signals.append(signalOf(i))
+    holders.append(Holder(unit: unitOf(i + 1), signal: signalOf(i + 1)))
+    i = i + 1
+  }
+  var bad = 0
+  i = 0
+  while i < n {
+    let unit = unitOf(i)
+    let signal = signalOf(i)
+    var sink = churn(i)
+    if unitCode(units[i]) != unitCode(unitOf(i)) || unitCode(unit) != i % 2 ||
+       unitCode(holders[i].unit) != unitCode(unitOf(i + 1)) {
+      bad = bad + 1
+    }
+    if signalCode(signals[i]) != signalCode(signalOf(i)) || signalCode(signal) != signalCode(signalOf(i)) ||
+       signalCode(holders[i].signal) != signalCode(signalOf(i + 1)) {
+      bad = bad + 1
+    }
+    i = i + 1
+  }
+  print("bad ")
+  print(bad)
+  print("\n")
+}

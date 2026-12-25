@@ -208,6 +208,30 @@ final class ShapeTests: XCTestCase {
         XCTAssertEqual(wide.scalarBounds(en("S13")), [:], "every value of the tag word is used")
     }
 
+    // The references a value never holds null in, which loads state as `!nonnull`: a reference, and a struct's
+    // reference fields, nested ones too; none in an enum, whose payload holds its empty cases.
+    func testNonNullReferences() {
+        let s: [String: [Type]] = [
+            "Ref": [obj, .int],
+            "RefLast": [.int, obj],
+            "Nest": [.int, .named("Ref", .struct_)],
+            "Held": [.named("OptObj", .enum_), obj],
+            "Bag": [.array(.int), .named("String", .struct_)],
+            "String": [.stringBase],
+        ]
+        let e = ShapeEnv(structFields: { s[$0] }, enumCases: { self.enums[$0] })
+        XCTAssertEqual(e.nonNullReferences(.int), [])
+        XCTAssertEqual(e.nonNullReferences(obj), [0])
+        XCTAssertEqual(e.nonNullReferences(.array(.int)), [0], "an array is its buffer")
+        XCTAssertEqual(e.nonNullReferences(st("Ref")), [0])
+        XCTAssertEqual(e.nonNullReferences(st("RefLast")), [8])
+        XCTAssertEqual(e.nonNullReferences(st("Nest")), [8], "a nested struct's, at its offset")
+        XCTAssertEqual(e.nonNullReferences(st("Held")), [8], "the reference field, and none in the enum field")
+        XCTAssertEqual(e.nonNullReferences(st("Bag")), [0], "a String's words are integers")
+        XCTAssertEqual(e.nonNullReferences(en("OptObj")), [], "null is the empty case")
+        XCTAssertEqual(e.nonNullReferences(en("Shape")), [], "spare bits ride in the reference")
+    }
+
     func testObjectFields() {
         let e = env()
         // A class body `{ header, a: Bool, s: String, r: Array }` lays its fields out from byte 8.

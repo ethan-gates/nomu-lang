@@ -159,6 +159,7 @@ public final class ShapeEnv {
     var enumLayouts: [String: EnumLayout] = [:]
     var extras: [String: ExtraInhabitants?] = [:]
     var bounds: [String: [Int: ScalarBound]] = [:]
+    var nonNull: [String: Set<Int>] = [:]
     var inProgress = Set<String>()
 
     public init(structFields: @escaping (String) -> [Type]?,

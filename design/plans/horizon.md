@@ -37,13 +37,15 @@ no C remains under the runtime. (223's blocker 6, the asm floor moving into the 
     │   │    contract, array loops leaving the array unshared; 117.1.5 moved to 182 (range loops inline across
     │   │    modules in release); 117.2 done (a loop's array writes skip the copy-on-write test; count loads leave
     │   │    write loops; uncounted loops strip-mined on their variable; a loop reading a string's bytes too, 117.2.6);
-    │   │    117.3 done (re-measured: range and array loops miss their `while`'s speed, `sum` 7×); open: 117.4
-    │   │    (`for` loops reach their `while`'s speed: 117.4.2 done by 285, 117.4.4 done (no barrier on a frame
-    │   │    slot: `for x in a` 81 → 15 ms, its `while`'s); 117.4.1's re-measure  ◀ next, then 117.4.3 `probe`)
+    │   │    117.3 done (re-measured: range and array loops miss their `while`'s speed, `sum` 7×); 117.4 done
+    │   │    (`for` loops at their `while`'s speed: 117.4.2 by 285, 117.4.4 no barrier on a frame address,
+    │   │    117.4.1 and 117.4.3 known-constructor threading in SSAIR). **Done**
     │   └── 285  struct and enum values as scalars in the egress's LLVM IR — done: block parameters as scalars,
     │            loads and stores field by field, range facts on loads (range loop 109 → 15 ms, its `while`'s;
-    │            `for x in a` 110 → 82, the rest 117.4.4's); B′'s rest, 286 (parameters as scalars) and 287
-    │            (the egress holds values as their scalars, and `!nonnull` on references), comes after 117.4
+    │            `for x in a` 110 → 82, the rest 117.4.4's); B′'s rest: 287 done (the egress holds values as their
+    │            scalars, and `!nonnull` on references), then 286 (parameters as scalars) ◀ next;
+    │            288 (channel programs under stack moves, a bug from before 287) found on the way, done: the entry
+    │            stack check was placed above a fiber's environment becoming managed; 289 (zero-sized fields) from it
     ├── 194  GC frame metadata — built (247); open: 244, 194.1 verification, 194.2–194.3
     ├── 276  copy-on-write collections — 276.1 agreed, 276.2–276.8 built (value arrays, marking, moves, lending, mutating calls on elements and their window, the collector restoring uniqueness, arrays crossing fibers, the copy lint and the copy report); 276.9–276.10 in the performance phase
     ├── 269  generic language features — done: a method's own type parameters (269.1), operators as requirements
@@ -82,8 +84,9 @@ done). [118](tasks/118-associated-types.md) (associated types) is done, every st
 (`for … in`) builds on it and is done: the iteration protocol, `a..<b` and `for x in e`; range loops across modules
 went to [182](tasks/182-cross-module-inlining.md), now done. 117.3's re-measure found `for` loops well behind their
 `while`s, which 117.4 fixes. [285](tasks/285-scalar-aggregates.md) (struct and enum values as scalars in the LLVM
-IR) is done and brought the range loop to its `while`'s speed; 117.4.4 (no barrier on a frame slot) brought the
-array loop to it too. Next: 117.4.1's re-measure, then 117.4.3. Performance: [254](tasks/254-scheduler-performance.md),
+IR) is done and brought the range loop to its `while`'s speed; 117.4.4 (no barrier on a frame address) brought the
+array loop to it too, and known-constructor threading (117.4.3) the range loops whose bodies hold loops. 117 is
+done. Performance: [254](tasks/254-scheduler-performance.md),
 which tunes the paths preemption and 237 changed, then
 [268](tasks/268-compiled-once-performance.md). All come before the benchmark against Go and Swift.
 [273](tasks/273-iteration-speed.md) (iteration speed) is done: `--select collector` runs the suite's collector

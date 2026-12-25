@@ -174,10 +174,9 @@ comes from: a load (metadata), and a parameter once [286](286-scalar-parameters.
 `nonnull` attributes). A test against a spare value then folds wherever LLVM can prove the case, at a join or
 elsewhere; rustc's loops over slices of `Option` vectorize this way. A is 285.4. C comes with
 [287](287-egress-value-explosion.md), whose `enumTag` reads the scalars directly; what it adds is `!nonnull` on
-reference loads. B is redundant for loops once A and C are in. Its lasting value is to escape analysis, which counts
-a `makeEnum` operand as escaping, so an object returned in an `Option` and matched at once stays on the heap. It
-stays in [148](148-ssair-optimizer-tier.md) on those grounds, beside 148.1's precise escape query, which reaches the
-same by relaxing aggregate containment.
+reference loads. B was left to [148](148-ssair-optimizer-tier.md) for escape analysis, as redundant for loops once A
+and C are in. [117](117-loop-improvements.md).4.3 found the case facts do not reach: the iterator's state, merged at
+`next()`'s join, in a range loop whose body has control flow of its own. B is built there.
 
 Measured by hand on 285.3's case, LLVM's O3 pipeline over the egress's IR: with `!range !{i8 0, i8 2}` on the `Bool`
 loads, the test against 2 folds, the loop's only exit is its count, and with the poll strip-mined it vectorizes;

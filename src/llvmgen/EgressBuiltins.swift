@@ -16,8 +16,8 @@ enum EgressBuiltins {
         guard let arg = args.first else { g.e.fail("7.2.3: print expects one argument", span); return nil }
         // Into the runtime's stdout buffer (`runtime/io.nomu`, tasks 271, 270) through its forwarders, each a stop
         // (`nomuOut`): an integer formatted there, a `String`'s bytes copied there, a `Double` formatted into this
-        // frame and copied.
-        let value = g.val(arg)
+        // frame and copied. A `String` is read as its words, so the value is built only for the others.
+        lazy var value = g.val(arg)
         let outInt = g.e.nomuOut("Int", [g.e.i64])
         switch arg.type {
         case .int:
@@ -40,7 +40,7 @@ enum EgressBuiltins {
             // The UTF-8 bytes, at the tag-aware address and byte count off the bit-stealing layout — the same two
             // StringBase ops the byte layer uses (task 121). Copied before the runtime can write or stop.
             let outBytes = g.e.nomuOut("Bytes", [g.e.i8ptr, g.e.i64])
-            return g.e.buildCall(outBytes.0, outBytes.1, [g.strPtr(value), g.strLen(value)])
+            return g.e.buildCall(outBytes.0, outBytes.1, [g.strPtr(arg), g.strLen(arg)])
         default:
             g.e.fail("7.2.3: print supports Int, UInt8, Double, Bool, or String", span); return nil
         }

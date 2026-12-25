@@ -15,6 +15,7 @@ configs:
   no_escape: null
   no_scalar: null
   no_barrier_elision: null
+  no_constructor_threading: null
   overflow_checks: null
   no_array_uniqueness: null
   rt_prelude: null
@@ -30,6 +31,7 @@ configs:
   measure_no_stack_checks: null
   measure_libc_direct: null
   measure_no_spare_bits: null
+  measure_no_nonnull: null
   lint_copies: null
 opt:
   mono mono_all: all
@@ -42,6 +44,7 @@ opt:
   escape no_escape: false
   scalar no_scalar: false
   barrier_elision no_barrier_elision: false
+  constructor_threading no_constructor_threading: false
   overflow_checks overflow_checks: true
   array_uniqueness no_array_uniqueness: false
 test rt_prelude:
@@ -73,3 +76,5 @@ measure measure_libc_direct:
   libc_direct: true
 measure measure_no_spare_bits:
   no_spare_bits: true
+measure measure_no_nonnull:
+  no_nonnull: true

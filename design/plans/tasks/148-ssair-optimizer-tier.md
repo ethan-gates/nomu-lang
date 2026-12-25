@@ -149,15 +149,11 @@ Screen each against the guiding principle above — most plain scalar opts are L
 - **LICM (language-aware)** `[M · evaluate]` — LLVM does scalar LICM; the tier-only case is hoisting a
   loop-invariant *allocation* or barrier (overlaps §148.1). Evaluate against LLVM's residual.
 
-- **Known-constructor threading** `[M · evaluate]` `[new]` — when a block receives an enum a predecessor built
-  with `makeEnum` and tests its tag at once, branch that predecessor straight to the matching case with the payload
-  (Swift SIL's `switch_enum` jump threading, GHC's case-of-known-constructor). Weighed for array `for` loops in
-  117.4.2 and again in [285](285-scalar-aggregates.md) (*Spare values at a join*), which chose facts on scalars for
-  loops: LLVM threads such tests itself once a block parameter is scalars and each scalar's values are stated (285.4's
-  ranges, 287's `!nonnull`). Its value is to escape analysis: a `makeEnum` operand counts as escaping, so an object
-  returned in an `Option` and matched at once stays on the heap; §148.1's precise query relaxing aggregate
-  containment reaches the same. Rules: never thread past a loop header (its poll,
-  I9); repair SSA for the case block's uses of the enum.
+- **Known-constructor threading** — moved to [117](117-loop-improvements.md).4.3, done there (`ConstructorThreading`):
+  a range loop whose body has control flow kept the iterator's state merged at `next()`'s join, which no fact on a
+  load reaches. A value built and matched at once is never built, so its operands no longer count as escaping
+  through `makeEnum`. Left here: a join whose `switch` follows other instructions, or whose enum is read past its
+  cases.
 
 ## 148.6 · Analysis framework & infrastructure
 

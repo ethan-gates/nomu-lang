@@ -556,6 +556,50 @@ cases:
     collections:
       - min: 1
 
+  - name: task-library-stack-move-release
+    fixture: tests/fixtures/task_library
+    compile_settings:
+      optimize: true
+    run_settings:
+      gc_stress_bytes: 65536
+      stack_move: 1
+    expect:
+      stdout: "repeat 49 49\nwaiters 648 0\nlate 25 0\nmanaged 4 42\nfanout 328350 0\n"
+    carriers:
+      - 1
+      - 4
+    collections:
+      - min: 1
+
+  # Fibers started while others allocate, each joining a task first, on 4 carriers with stack moves and collection
+  # stress: a collection that stops a fiber at its entry check must find the environment the fiber started with.
+  # Where the check lands differs by pipeline, so both run.
+  - name: fiber-entry-stop
+    fixture: tests/fixtures/fiber_entry_stop
+    run_settings:
+      gc_stress_bytes: 4096
+      stack_move: 1
+    expect:
+      stdout: "159200 0\n"
+    carriers:
+      - 4
+    collections:
+      - min: 1
+
+  - name: fiber-entry-stop-release
+    fixture: tests/fixtures/fiber_entry_stop
+    compile_settings:
+      optimize: true
+    run_settings:
+      gc_stress_bytes: 4096
+      stack_move: 1
+    expect:
+      stdout: "159200 0\n"
+    carriers:
+      - 4
+    collections:
+      - min: 1
+
   # `task f(x)`: arguments evaluated at the site, repeated joins, joins from several fibers, a void task, a managed
   # result across collections, a task returned from its starter, fan-out over an array, and tasks inside tasks.
   - name: task-keyword
@@ -754,6 +798,21 @@ cases:
 
   - name: select-stress-stack-move
     fixture: tests/fixtures/select_stress
+    run_settings:
+      gc_stress_bytes: 65536
+      stack_move: 1
+    expect:
+      stdout: "fan-in 7998000 0\nping-pong 3998000 0\nfair 1 2000\n"
+    carriers:
+      - 1
+      - 4
+    collections:
+      - min: 1
+
+  - name: select-stress-stack-move-release
+    fixture: tests/fixtures/select_stress
+    compile_settings:
+      optimize: true
     run_settings:
       gc_stress_bytes: 65536
       stack_move: 1

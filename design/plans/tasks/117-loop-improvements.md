@@ -1,7 +1,7 @@
 # Loop improvements: `for … in`, iteration, and loops that keep a bounds check
 
 **Avenue:** Usability · **Type/Lifecycle:** `language-feature · perf · design agreed` · **Size:** M–L ·
-**Status:** 117.1 done (117.1.5 moved to [182](182-cross-module-inlining.md), done there); 117.2 done (117.2.4 folded into 117.2.5); 117.3 done; 117.4 open: 117.4.2 done by [285](285-scalar-aggregates.md), 117.4.4 done; next 117.4.1's re-measure, then 117.4.3 ·
+**Status:** 117.1 done (117.1.5 moved to [182](182-cross-module-inlining.md), done there); 117.2 done (117.2.4 folded into 117.2.5); 117.3 done; 117.4 done (117.4.1 and 117.4.3 by known-constructor threading, 117.4.2 by [285](285-scalar-aggregates.md), 117.4.4 no barrier on a frame address). **Done** ·
 **Source:** deferred.md (frontend surface group); 117.2 from [245](245-loop-strip-mining.md)
 
 ## Phases
@@ -276,7 +276,7 @@
   The loops do not reach the no-poll speed; the gaps are 117.4's. `bytes` gains because its range evaluates
   `s.count` once, where the `while` reloads the string every pass. 117.1.5's "an array loop matches the `while`" was
   measured with a body that does not vectorize (`t = t &* 31 &+ x`), which hid both gaps.
-- **117.4 `for … in` loops reach their `while`'s speed.** Open. A micro-test, the sum of a 1,000,000-element array
+- **117.4 `for … in` loops reach their `while`'s speed.** **Done.** A micro-test, the sum of a 1,000,000-element array
   200 times: `while` 14 ms; `for i in 0..<a.count` 102 ms, 14 with no polls; `for x in a` 101 ms, 101 with no polls.
   - **117.4.1 Strip mining a range loop.** The loop is strip-mined, but the iterator's exit test ends up as a
     conditional step (`current + (current < count)`) and the loop leaves on the chunk counter alone, so LLVM cannot
@@ -285,8 +285,12 @@
     exit test in the header, ahead of the body) where the `while`'s differs; find which step makes the conditional
     step.
     - **Found in 285.1:** the conditional step comes from `RangeIterator.next`'s `Option<Int>` meeting at a join, as in
-      117.4.2. With 285 done the micro-test's range loop takes 15 ms, its `while`'s (285.5). The kernels'
-      re-measure (below) confirms it; if it holds, 117.4.1 closes with no change of its own.
+      117.4.2. With 285 done the micro-test's range loop takes 15 ms, its `while`'s (285.5).
+    - **Re-measured after 285 and 117.4.4:** `matmul`, `sum` and `count` at their `while`'s speed, `sieve` 59.2 ms
+      against 54.5, 49.4 without polls. The conditional step stays in a range loop whose body has control flow of
+      its own: LLVM folds `next()`'s two returns into one block, `current + (current < end)`, and simplifies it on
+      the back edge only when the back edge leaves the block the test is in. 117.4.3's fix removes it.
+    - **Done** (by 117.4.3): `sieve` 54.3, its `while`'s 54.3.
   - **117.4.2 An array loop's `Option`.** Fixed by [285](285-scalar-aggregates.md). The inlined `ArrayIterator.next`
     returns its `Option<Int>` through a join: LLVM sees a phi of the enum's aggregate with a constant `none` coming
     in, which it does not thread, so the loop never takes the counted form the vectorizer needs. Polls or not.
@@ -294,7 +298,48 @@
       same aggregate phis appear wherever a struct or enum value meets at a join. Set aside: threading known
       constructors in SSAIR, which fixes this one pattern (kept in [148](148-ssair-optimizer-tier.md) to evaluate).
     - After 285 (285.5): `sum` 111 → 82 ms, `count` 111 → 75, `for x in a` 110 → 82; the rest is 117.4.4.
-  - **117.4.3 `probe`.** 38% slower as a range loop, polls or not; its body calls `find`. Not yet looked at.
+  - **117.4.3 `probe`.** 38% slower as a range loop, polls or not; its body calls `find`.
+    - **Found:** the conditional step of 117.4.1, in the outer loop: `find`'s loop, inlined, keeps the back edge
+      away from the test. Its counter is `k + (k < keys)`, a dependency through a compare where the `while` has
+      `k + 1`. Polls do not matter (7.6 ms without, 7.8 with, the `while` 5.9). Range facts cannot reach it: it is
+      the iterator's state merged at the join, with no load to state a fact on.
+    - **Decided: known-constructor threading in SSAIR**, moved here from [148](148-ssair-optimizer-tier.md). The
+      `.some` return goes straight to the body and `.none` to the exit, so the state is never merged, for every
+      iterator and every body. Weighed: lowering a range loop to a counted `while` in the frontend (as an array
+      loop has its own lowering; Kotlin lowers an integer range so), which covers ranges only; an LLVM pass turning
+      `x + zext(c)` on an edge taken only when `c` holds into `x + 1`, which depends on LLVM's canonical form.
+    - **Done.** `ConstructorThreading` (`src/midend/ssairpasses`), right after inlining, behind
+      `opt.constructor_threading` (`no_constructor_threading`). A join holding only the `enumTag` its `switch`
+      reads, entered along an edge that passes a `makeEnum`, sends that edge to the case the value has. Rules: the
+      join is no loop header, a case threaded to has the join as its only predecessor, the join's parameters are
+      read only where such a case dominates (each takes those it reads as parameters of its own), and the
+      function's loop headers are the same after, or the function is left as it was. Then a case's enum parameter
+      that every edge passes a `makeEnum` of that case to, read only by `extractPayload`, becomes the fields read,
+      and the `makeEnum`s left unused go: a value built and matched at once is never built (148's
+      escape-analysis use). `loopHeaders` moved from the egress into `ssair`, so the pass and the egress's polls
+      read one definition.
+    - Unit tests `ConstructorThreadingTests`: a join threaded and its payload forwarded, a join kept for an edge of
+      unknown case, a loop-header join and a join read past its cases left alone. Full suite 4,560 cases green;
+      unit tests green but `//src/planner:planner_tests`.
+    - The kernels as `for` and as `while`, one compiler, 15 interleaved runs, the same checksum (ms):
+
+      | kernel | `while` | `for` | `for`, no polls |
+      |---|---|---|---|
+      | sieve | 54.3 | 54.3 | 49.1 |
+      | matmul | 39.6 | 39.6 | 37.6 |
+      | sum | 14.8 | 14.8 | 14.7 |
+      | count | 14.8 | 14.7 | 14.6 |
+      | probe | 5.8 | 6.2 | 5.9 |
+      | insertion | 29.5 | 30.5 | 26.0 |
+      | bytes | 64.9 | 48.8 | 47.8 |
+      | spectral | 3.0 | 3.0 | 3.7 |
+
+      `probe`'s two builds are the same machine instructions, the counter's `add` scheduled earlier and the
+      function placed at another alignment. `insertion`'s `for i in 0..<a.count` reads the count once where the
+      `while` reads it every pass, and LLVM shapes the two loops differently. Against 285 (snapshot `after-285.4`),
+      `benchmarks/loop_kernels` itself: `probe` 8.1 → 6.3, `sieve` 63.3 → 57.9 (the same source under another
+      package name runs 4 ms faster in both builds, from where its code lands); `matmul` 39.0 → 39.7, its inner loop
+      one instruction shorter, the `while`'s time; the other kernels and programs within 1.3%.
   - **117.4.4 The barrier on an inlined receiver's slot.** Found in 285.1. Once `ArrayIterator.next` is inlined, its
     store to `self.index` keeps a `writeBarrier` whose object is the iterator's `stackAlloc` slot. The egress lowers
     it as a plain store, but `recordedSlots` counts the barrier as an escaping use, so the slot is recorded, its
@@ -328,8 +373,7 @@
       15.6; loops over an array of a struct (285.3's `Array<Flagged>`, an enum field, two `Int`s) 72 → 34, with an
       `if x.flag` 80 → 45; a receiver inside a local struct 83 → 15; the other kernels and the `frames_*`,
       `binary_tree`, `micro_dispatch`, `mem_routines` and `alloc_live` benchmarks within 1.4%.
-  - **Order:** 285 (done), then 117.4.4 (done), then 117.4.1's re-measure and 117.4.3, then the kernels again
-    against the table above.
+  - **Order:** 285, 117.4.4, 117.4.1's re-measure, 117.4.3, the kernels against the table above: all done.
 
 ## 117.1 · `for … in` (agreed)
 

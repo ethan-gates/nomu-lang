@@ -342,6 +342,35 @@ extension ShapeEnv {
         }
     }
 
+    // The references of a value of type `t` that are never null, by byte offset; codegen states them on loads
+    // (`!nonnull`). A reference is an object's address, and a struct's reference fields are; an enum's are not,
+    // since its payload holds its empty cases (null among them) over a reference's extra inhabitants, and its
+    // tagged or spare-bit words hold other cases' fields. Memory a value of the type is loaded from holds one: an
+    // object's fields are written before they are read, a moving collection writes the new address, and an array
+    // lends an element in place without clearing it.
+    public func nonNullReferences(_ t: Type) -> Set<Int> {
+        if ShapeEnv.isReference(t) { return [0] }
+        switch t {
+        case .named(let n, .struct_):
+            if let s = nonNull["nn:" + n] { return s }
+            guard let fields = structFields(n), !inProgress.contains("nn:" + n) else { return [] }
+            inProgress.insert("nn:" + n)
+            defer { inProgress.remove("nn:" + n) }
+            var out = Set<Int>()
+            for (f, off) in zip(fields, structLayout(n).offsets) {
+                out.formUnion(nonNullReferences(f).map { off + $0 })
+            }
+            nonNull["nn:" + n] = out
+            return out
+        case .opaque:
+            let c = concrete(t)
+            if case .opaque = c { return [] }
+            return nonNullReferences(c)
+        default:
+            return []
+        }
+    }
+
     // The bound `first << shift` on an integer of `width` bytes; nil when it bounds nothing (0, or all its values).
     private static func bound(width: Int, _ first: Int, shift: Int = 0) -> ScalarBound? {
         guard first > 0, Int.bitWidth - first.leadingZeroBitCount + shift <= 8 * width else { return nil }

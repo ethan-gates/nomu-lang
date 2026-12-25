@@ -628,6 +628,7 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     optimizer.escape = jobSettings.bool("opt.escape")
     optimizer.scalar = jobSettings.bool("opt.scalar")
     optimizer.barrierElision = jobSettings.bool("opt.barrier_elision")
+    optimizer.constructorThreading = jobSettings.bool("opt.constructor_threading")
     optimizer.inlineAlloc = jobSettings.bool("opt.inline_alloc")
     optimizer.overflowChecks = jobSettings.bool("opt.overflow_checks")
     optimizer.arrayUniqueness = jobSettings.bool("opt.array_uniqueness")
@@ -639,6 +640,7 @@ public func compile(_ job: CompileJob, options: EmitOptions, timings: Timings) -
     optimizer.noStackChecks = jobSettings.bool("measure.no_stack_checks")
     optimizer.libcDirect = jobSettings.bool("measure.libc_direct")
     optimizer.noSpareBits = jobSettings.bool("measure.no_spare_bits")
+    optimizer.noNonNull = jobSettings.bool("measure.no_nonnull")
     optimizer.runtimePrelude = !options.compilingPrelude && jobSettings.bool("test.runtime_prelude")
     if let inlinable {
         optimizer.importedBodies = inlinable.functions.union(inlinable.methods.flatMap { type, names in

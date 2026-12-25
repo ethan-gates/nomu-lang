@@ -38,6 +38,7 @@ public struct OptimizerSettings {
     public var escape = true
     public var scalar = true
     public var barrierElision = true
+    public var constructorThreading = true
     public var escapeProvider = EscapeProvider.legacy
     public var inlineAlloc = true
     public var overflowChecks = true
@@ -54,6 +55,7 @@ public struct OptimizerSettings {
     public var noStackChecks = false
     public var libcDirect = false
     public var noSpareBits = false
+    public var noNonNull = false
     // Compiled against the runtime prelude (`test.runtime_prelude`): a white-box test that calls runtime
     // internals by name (`FrameTable.runtimePrelude`).
     public var runtimePrelude = false
@@ -138,6 +140,9 @@ private func emitObjectAttempt(_ ssa: SSAModule, from noirModule: NOIRModule, to
     if optimizer.devirt { passes.append(Devirtualize()) }
     if optimizer.inline { passes.append(Inline()) }
     if !optimizer.importedBodies.isEmpty { passes.append(DropImportedBodies(optimizer.importedBodies)) }
+    // A switch on an enum a predecessor built goes straight to its case (`ConstructorThreading`), after inlining,
+    // which joins a callee's returns, and before the passes that read loops and copies.
+    if optimizer.inline && optimizer.constructorThreading { passes.append(ConstructorThreading()) }
     // A copy whose source is owned and dead after it is a move (task 276): it marks no buffer. After inlining, which
     // exposes a callee's copies to the caller's last uses. Always on: without it every copy marks.
     passes.append(MoveInference())
@@ -188,6 +193,7 @@ private func emitObjectAttempt(_ ssa: SSAModule, from noirModule: NOIRModule, to
     egress.e.measureNoStackChecks = optimizer.noStackChecks
     egress.e.measureLibcDirect = optimizer.libcDirect
     egress.e.shapes.spareBits = !optimizer.noSpareBits
+    egress.e.measureNoNonNull = optimizer.noNonNull
     egress.e.countsAllocations = gcRecordLevel > 1
     egress.e.emitsWriteBarrier = gcPlan == 0
     cgStage("llvm", "egress", onStage) { egress.lower(ssaModule, from: noirModule) }

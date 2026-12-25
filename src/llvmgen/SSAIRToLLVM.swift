@@ -62,6 +62,9 @@ final class SSAIRToLLVM {
     var pendingIncomings: [(phis: [LLVMValueRef], split: Bool, pred: LLVMBasicBlockRef, arg: SSAValue)] = []
     // A struct- or enum-typed block parameter's φs, one per scalar of its LLVM type (`scalarTypes`), in order.
     private var scalarPhis: [Int: [LLVMValueRef]] = [:]
+    // A struct or enum value held as its scalars (`LLVMGen.scalarsOf`'s order), with its LLVM type: `scalars`
+    // reads them as they are, and `val` builds the aggregate for a reader that needs one.
+    private var exploded: [Int: (type: LLVMTypeRef, scalars: [LLVMValueRef])] = [:]
 
     // Erased generic ABI (backend.md §4), set in `defineFunction` for an erased generic (non-empty
     // `generics`) and read when lowering its body. `curVWTParams` maps a type-parameter name to its VWT
@@ -599,13 +602,55 @@ final class SSAIRToLLVM {
             return loadReloading(home.slot, home.type, lt)
         }
         if let x = values[v.id] { return x }
+        if let x = exploded[v.id] { return e.assemble(x.type, x.scalars) }
         e.fail("7.2.3: internal — unmapped SSA value id=\(v.id) (\(v.type)) in '\(curFnName)'", e.zeroSpan)
         return LLVMConstNull(e.i8ptr)
+    }
+
+    // A value's scalars (`LLVMGen.scalarsOf`'s order): a value held as its scalars gives them as they are, a homed
+    // one loads them from its home, and an aggregate is taken apart.
+    func scalars(_ v: SSAValue) -> [LLVMValueRef] {
+        if let home = shapedHome[v.id], let lt = e.llvmType(home.type, e.zeroSpan) {
+            return loadReloadingScalars(home.slot, home.type, lt)
+        }
+        if let x = exploded[v.id] { return x.scalars }
+        return e.scalarsOf(val(v))
+    }
+
+    // A value's scalars at positions `range`, reading or extracting no others.
+    func scalars(_ v: SSAValue, _ range: Range<Int>) -> [LLVMValueRef] {
+        if let home = shapedHome[v.id], let lt = e.llvmType(home.type, e.zeroSpan) {
+            return loadReloadingScalars(home.slot, home.type, lt, only: range)
+        }
+        if let x = exploded[v.id] { return Array(x.scalars[range]) }
+        return e.scalarsOf(val(v), only: range)
+    }
+
+    // Whether a value is read as its scalars at no cost: held as them, or homed, its home read one scalar at a time.
+    private func heldAsScalars(_ v: SSAValue) -> Bool { exploded[v.id] != nil || shapedHome[v.id] != nil }
+
+    // The LLVM type of a value's scalars, without building the value.
+    private func llvmTypeOf(_ v: SSAValue) -> LLVMTypeRef? {
+        if let x = exploded[v.id] { return x.type }
+        if shapedHome[v.id] == nil, let x = values[v.id] { return LLVMTypeOf(x) }
+        return e.llvmType(v.type, e.zeroSpan)
+    }
+
+    // A value stored at `p` from its scalars, one store each (`LLVMGen.storeScalars`).
+    func storeValue(_ v: SSAValue, _ p: LLVMValueRef, each: (LLVMValueRef) -> Void = { _ in }) {
+        guard let t = llvmTypeOf(v) else { return }
+        e.storeScalars(t, scalars(v), p, each: each)
     }
 
     // Store a produced shaped value into `id`'s home alloca, if it has one.
     private func storeHomeIfShaped(_ id: Int, _ value: LLVMValueRef) {
         if let home = shapedHome[id] { e.storeValue(value, home.slot) }
+    }
+
+    // A value defined as its scalars, and stored into its home if it has one.
+    private func defineScalars(_ id: Int, _ t: LLVMTypeRef, _ s: [LLVMValueRef]) {
+        exploded[id] = (t, s)
+        if let home = shapedHome[id] { e.storeScalars(t, s, home.slot) }
     }
 
     // A load from frame memory (`addrspace(0)`: a recorded slot, a GEP into one, a `self` pointer into a
@@ -617,18 +662,21 @@ final class SSAIRToLLVM {
     // every load.
     func loadReloading(_ p: LLVMValueRef, _ t: Type, _ lt: LLVMTypeRef,
                        each: (LLVMValueRef) -> Void = { _ in }) -> LLVMValueRef {
+        e.assemble(lt, loadReloadingScalars(p, t, lt, each: each))
+    }
+
+    // The loads `loadReloading` makes, as the value's scalars; given `only`, just the scalars at those positions.
+    func loadReloadingScalars(_ p: LLVMValueRef, _ t: Type, _ lt: LLVMTypeRef, only: Range<Int>? = nil,
+                              each: (LLVMValueRef) -> Void = { _ in }) -> [LLVMValueRef] {
         let frame = LLVMGetPointerAddressSpace(LLVMTypeOf(p)) == 0 && !e.measureNoShapedHomes
         let words = Set(frame ? e.shapes.shape(t).conditionalWords : [])
-        var unread = words
-        let value = e.loadValue(lt, p, "ld", of: t) { load, off in
-            if words.contains(off), e.naturalSize(LLVMTypeOf(load)) == 8 {
-                LLVMSetVolatile(load, 1)
-                unread.remove(off)
-            }
+        if !words.isEmpty, let off = words.subtracting(e.scalarLayout(lt).filter { e.naturalSize($0.type) == 8 }.map(\.offset)).min() {
+            e.fail("internal: no 8-byte word at byte \(off) of \(t)'s LLVM type", e.zeroSpan)
+        }
+        return e.loadScalars(lt, p, "ld", of: t, only: only) { load, off in
+            if words.contains(off), e.naturalSize(LLVMTypeOf(load)) == 8 { LLVMSetVolatile(load, 1) }
             each(load)
         }
-        if let off = unread.min() { e.fail("internal: no 8-byte word at byte \(off) of \(t)'s LLVM type", e.zeroSpan) }
-        return value
     }
 
     // The `"deopt"` shaped-root operands for the homed values in `ids` (task 176 Stage 4): per root an i32
@@ -800,11 +848,11 @@ final class SSAIRToLLVM {
             guard f.blocks.count == 1, let blk = f.blocks.first, case .ret(let rv?) = blk.terminator.kind else {
                 e.fail("global '\(g.name)': a constant initializer must be straight-line", g.span); continue
             }
-            values = [:]; shapedHome = [:]; shapedLive = nil
+            values = [:]; exploded = [:]; shapedHome = [:]; shapedLive = nil
             let scratch = LLVMAppendBasicBlockInContext(ctx, scratchFn, "fold")!
             LLVMPositionBuilderAtEnd(b, scratch)
             for inst in blk.insts { lowerInst(inst) }
-            let value = values[rv.id]
+            let value = values[rv.id] ?? exploded[rv.id].map { e.assemble($0.type, $0.scalars) }
             let inserted = LLVMGetFirstInstruction(scratch) != nil
             LLVMDeleteBasicBlock(scratch)
             guard let c = value, !inserted, LLVMIsConstant(c) != 0, LLVMIsPoison(c) == 0, LLVMIsUndef(c) == 0 else {
@@ -817,7 +865,7 @@ final class SSAIRToLLVM {
             if e.weakOriginFiles.contains(g.span.file) { LLVMSetLinkage(gv, LLVMWeakODRLinkage) }
             globalVars[g.name] = (gv, c)
         }
-        values = [:]
+        values = [:]; exploded = [:]
     }
 
     private func isStaticStorageInit(_ g: SSAGlobal, _ module: SSAModule) -> Bool {
@@ -1030,7 +1078,7 @@ final class SSAIRToLLVM {
     func storeArrayElement(_ buf: LLVMValueRef, _ addr: LLVMValueRef, _ value: SSAValue, _ elem: Type, _ span: Span) {
         guard heldByBuffer(elem) else {
             // A plain store (no barrier call) is tagged as an element access (`LLVMGen.tagArrayElement`).
-            e.storeField(buf, addr, val(value), type: elem) { self.e.tagArrayElement($0) }
+            if let t = llvmTypeOf(value) { e.storeField(buf, addr, t, scalars(value), type: elem) { self.e.tagArrayElement($0) } }
             return
         }
         guard let size = erasedTypeSize(elem, span) else { return }
@@ -1157,7 +1205,7 @@ final class SSAIRToLLVM {
         guard let c = e.callables[key] else { return }
         curChecksStack = checksStack(f)
         values = [:]; blockMap = [:]; blocksById = [:]; selectOptions = [:]; selectSlots = [:]; pendingIncomings.removeAll(keepingCapacity: true)
-        scalarPhis = [:]
+        scalarPhis = [:]; exploded = [:]
         shapedHome = [:]; shapedLive = nil; shapedSlots = [:]; slotRoot = RecordedSlots(); shapedSlotLive = nil
         elementAddresses = []
         curVWTParams = [:]; curPWTParams = [:]; curSretParam = nil; curReturnType = nil; curSelfOwnerId = nil
@@ -1223,8 +1271,7 @@ final class SSAIRToLLVM {
                 values[p.id] = phi
             }
             for (p, pty) in split {
-                var next = 0
-                values[p.id] = assemble(pty, from: scalarPhis[p.id]!, &next)
+                exploded[p.id] = (pty, scalarPhis[p.id]!)
             }
         }
 
@@ -1327,7 +1374,9 @@ final class SSAIRToLLVM {
             // A loop-carried shaped value arrives as a homed block param (a φ); write it into its slot at block
             // entry so the slot holds the current value before the header poll records it (task 176).
             for p in blk.params {
-                if let home = shapedHome[p.id], let phi = values[p.id] { e.storeValue(phi, home.slot) }
+                guard let home = shapedHome[p.id] else { continue }
+                if let x = exploded[p.id] { e.storeScalars(x.type, x.scalars, home.slot) }
+                else if let phi = values[p.id] { e.storeValue(phi, home.slot) }
             }
             // The stack check, first in the body: the prologue has reserved the frame, which the reserve holds.
             if checksStack(f), blk.id == f.blocks.first?.id {
@@ -1410,35 +1459,6 @@ final class SSAIRToLLVM {
     // `noSafepoint` code), which runs where a stack cannot grow (104, "The runtime's own code").
     private func checksStack(_ f: SSAFunction) -> Bool {
         !f.noSafepoint && !e.isRuntimePackage && !e.measureNoStackChecks
-    }
-
-    // The loop headers of a function: back-edge targets, found by a DFS that marks a node "on the
-    // recursion stack" — an edge to such a node is a back-edge, and its target is a loop header. Order
-    // matches ssairgen's `blocks` (entry first). Iterative to avoid deep recursion on large CFGs.
-    private func loopHeaders(_ f: SSAFunction) -> Set<Int> {
-        var succ: [Int: [Int]] = [:]
-        for blk in f.blocks { succ[blk.id] = successorIds(blk.terminator) }
-        var headers = Set<Int>()
-        var state: [Int: Int] = [:]   // 0/absent = unvisited, 1 = on stack, 2 = done
-        guard let entry = f.blocks.first?.id else { return headers }
-        var stack: [(node: Int, next: Int)] = [(entry, 0)]
-        state[entry] = 1
-        while let top = stack.last {
-            let succs = succ[top.node] ?? []
-            if top.next < succs.count {
-                stack[stack.count - 1].next += 1
-                let s = succs[top.next]
-                switch state[s] ?? 0 {
-                case 0: state[s] = 1; stack.append((s, 0))
-                case 1: headers.insert(s)   // edge to a node on the stack → back-edge
-                default: break
-                }
-            } else {
-                state[top.node] = 2
-                stack.removeLast()
-            }
-        }
-        return headers
     }
 
     private func successorIds(_ term: SSATerm) -> [Int] {
@@ -1611,35 +1631,59 @@ final class SSAIRToLLVM {
             }
             return
         }
+        markBuffers(scalars: e.scalarsOf(value), LLVMTypeOf(value)!, t, span)
+    }
+
+    // `markBuffers` for the SSA value `v`, from its scalars as it holds them; a value holding no array reads none.
+    func markBuffers(_ v: SSAValue, _ span: Span) {
+        if heldByBuffer(v.type) { markBuffers(val(v), v.type, span); return }
+        guard e.holdsArrays(v.type), let lt = llvmTypeOf(v) else { return }
+        markBuffers(scalars: scalars(v), lt, v.type, span)
+    }
+
+    // `markBuffers` for a concrete value given as its scalars (`scalarsOf`'s order) and their LLVM type: a struct's
+    // field and an enum's payload are slices of them.
+    private func markBuffers(scalars s: [LLVMValueRef], _ lt: LLVMTypeRef, _ t: Type, _ span: Span) {
         switch t {
         case .array:
-            EgressArrays.markShared(self, value)
+            EgressArrays.markShared(self, s[0])
         case .named(let n, .struct_) where !e.isShapedWrapper(t):
-            guard let s = e.structMap[n] else { return }
-            for (i, f) in s.fields.enumerated() where e.holdsArrays(f.type) {
-                let raw = LLVMBuildExtractValue(b, value, UInt32(e.llvmFieldIndex(n, i)), "cow.fld")!
-                markBuffers(e.fromFieldStorage(raw, f.type), f.type, span)
+            guard let st = e.structMap[n], let elements = e.elementTypes(lt) else { return }
+            for (i, f) in st.fields.enumerated() where e.holdsArrays(f.type) {
+                let index = e.llvmFieldIndex(n, i)
+                guard index < elements.count else { continue }
+                let start = elements[..<index].reduce(0) { $0 + e.scalarCount($1) }
+                markField(Array(s[start..<start + e.scalarCount(elements[index])]), elements[index], f.type, span)
             }
         case .named(let n, .enum_):
-            guard let en = e.enumMap[n], e.holdsArrays(t), let tag = enumTag(value, t, span) else { return }
+            let read = { (range: Range<Int>) in Array(s[range]) }
+            guard let en = e.enumMap[n], e.holdsArrays(t), let tag = enumTag(n, span, read) else { return }
             for (c, kase) in en.cases.enumerated() where kase.fields.contains(where: { e.holdsArrays($0.type) }) {
                 guardedBy(LLVMBuildICmp(b, LLVMIntEQ, tag, LLVMConstInt(e.i64, UInt64(c), 0), "cow.case")!) {
                     for (i, f) in kase.fields.enumerated() where e.holdsArrays(f.type) {
-                        if let v = extractPayload(value, t, c, i, f.type, span) { markBuffers(v, f.type, span) }
+                        guard let x = payloadScalars(n, c, i, f.type, span, read) else { continue }
+                        markField(x.scalars, x.type, f.type, span)
                     }
                 }
             }
         case .opaque:
-            markBuffers(value, e.concreteUnderlying(t), span)
+            markBuffers(scalars: s, lt, e.concreteUnderlying(t), span)
         default:
             break
         }
     }
 
+    // A field's or payload's scalars, of storage type `st`: an aggregate's as they are, a scalar's from its storage.
+    private func markField(_ s: [LLVMValueRef], _ st: LLVMTypeRef, _ t: Type, _ span: Span) {
+        if e.elementTypes(st) != nil { markBuffers(scalars: s, st, t, span); return }
+        let v = e.fromFieldStorage(s[0], t)
+        markBuffers(scalars: [v], LLVMTypeOf(v)!, t, span)
+    }
+
     // `markBuffers` for a concrete value of type `t` stored at `addr`.
     func markBuffersAt(_ addr: LLVMValueRef, _ t: Type, _ span: Span) {
         guard e.holdsArrays(t), let lt = ty(t, span) else { return }
-        markBuffers(e.loadValue(lt, addr, "cow.value"), t, span)
+        markBuffers(scalars: e.loadScalars(lt, addr, "cow.value"), lt, t, span)
     }
 
     // Call the mark witness of the VWT `vwt` on the value at `addr`, when it has one (`markWitness`). The call is
@@ -1724,10 +1768,12 @@ final class SSAIRToLLVM {
                         let (remember, rty) = e.nomuRememberBarrier()
                         _ = e.buildCall(remember, rty, [target])
                     }
-                } else if object.id == curSelfOwnerId {
-                    e.storeFieldMaybeOutsideHeap(val(object), val(addr), val(sv), type: sv.type)
-                } else {
-                    e.storeField(val(object), val(addr), val(sv), type: sv.type)
+                } else if let t = llvmTypeOf(sv) {
+                    if object.id == curSelfOwnerId {
+                        e.storeFieldMaybeOutsideHeap(val(object), val(addr), t, scalars(sv), type: sv.type)
+                    } else {
+                        e.storeField(val(object), val(addr), t, scalars(sv), type: sv.type)
+                    }
                 }
                 i += 2
                 continue
@@ -1796,7 +1842,12 @@ final class SSAIRToLLVM {
             }
             guard let rt = ty(r.type, span) else { return }
             let element = elementAddresses.contains(addr.id)
-            define(inst, loadReloading(val(addr), r.type, rt) { if element { self.e.tagArrayElement($0) } })
+            let tag = { (load: LLVMValueRef) in if element { self.e.tagArrayElement(load) } }
+            if e.elementTypes(rt) != nil {
+                defineScalars(r.id, rt, loadReloadingScalars(val(addr), r.type, rt, each: tag))
+            } else {
+                define(inst, loadReloading(val(addr), r.type, rt, each: tag))
+            }
         case .store(let addr, let value):
             // An erased value (`.typeParam`, or a composed `.generic`) is held by a buffer pointer, so a
             // store of one is a VWT-sized copy from the source buffer into the destination — the write dual
@@ -1812,7 +1863,7 @@ final class SSAIRToLLVM {
                 if LLVMGetPointerAddressSpace(LLVMTypeOf(src)) == 1 { src = e.toUnmanaged(src) }
                 _ = e.buildCall(memcpy, mty, [dst, src, size64])
             } else {
-                e.storeValue(val(value), val(addr))
+                storeValue(value, val(addr))
             }
         case .writeBarrier:
             break   // handled by the fused-pair path in `lowerBlock`; a lone barrier is a no-op
@@ -1824,8 +1875,15 @@ final class SSAIRToLLVM {
         case .arrayLen(let arr):
             define(inst, EgressArrays.count(self, val(arr)))
         case .copyValue(let v, let isMove):
-            if !isMove { markBuffers(val(v), v.type, span) }
-            define(inst, val(v))
+            // A value held as its scalars stays so: the copy is the same scalars.
+            if let r = inst.result, heldAsScalars(v), let t = llvmTypeOf(v), e.elementTypes(t) != nil {
+                let s = scalars(v)
+                if !isMove, !heldByBuffer(v.type), e.holdsArrays(v.type) { markBuffers(scalars: s, t, v.type, span) }
+                defineScalars(r.id, t, s)
+            } else {
+                if !isMove { markBuffers(v, span) }
+                define(inst, val(v))
+            }
         case .lend(let buf):
             define(inst, EgressArrays.lend(self, val(buf)))
         case .unlend(let buf, let token):
@@ -1851,17 +1909,37 @@ final class SSAIRToLLVM {
             EgressConcurrency.lowerFiber(self, startFn: startFn, env: env, span: span)
 
         case .makeStruct(let t, let fields):
-            define(inst, makeStruct(t, fields, span))
+            if let r = inst.result, let x = structScalars(t, fields) {
+                defineScalars(r.id, x.type, x.scalars)
+            } else {
+                define(inst, makeStruct(t, fields, span))
+            }
         case .makeEnum(let t, let caseIndex, let fields):
-            define(inst, makeEnum(t, caseIndex, fields, span))
+            if case .named(let name, _) = t {
+                if let r = inst.result, let x = enumScalars(name, caseIndex, fields, span) { defineScalars(r.id, x.type, x.scalars) }
+            } else {
+                define(inst, makeEnum(t, caseIndex, fields, span))
+            }
         case .extractField(let base, let idx):
             // A single-field shaped wrapper lowers to its field's type directly (task 121.1.1), so extracting
             // its one field is identity — the value already *is* the field. (No `extractvalue` on a strTy.)
             if e.isShapedWrapper(base.type) {
-                define(inst, val(base))
+                if let r = inst.result, heldAsScalars(base), let t = llvmTypeOf(base) { defineScalars(r.id, t, scalars(base)) }
+                else { define(inst, val(base)) }
             } else {
                 guard case .named(let name, _) = base.type else { e.fail("extractField on a non-nominal value", span); return }
-                let raw = LLVMBuildExtractValue(b, val(base), UInt32(e.llvmFieldIndex(name, idx)), "fld")!
+                let index = e.llvmFieldIndex(name, idx)
+                // A value held as its scalars (or homed, read from its home) gives the field's as a slice; an
+                // aggregate, its element.
+                if let r = inst.result, heldAsScalars(base), let bt = llvmTypeOf(base), let elements = e.elementTypes(bt),
+                   index < elements.count {
+                    let start = elements[..<index].reduce(0) { $0 + e.scalarCount($1) }
+                    let field = scalars(base, start..<start + e.scalarCount(elements[index]))
+                    if e.elementTypes(elements[index]) != nil { defineScalars(r.id, elements[index], field) }
+                    else { define(inst, e.fromFieldStorage(field[0], r.type)) }
+                    return
+                }
+                let raw = LLVMBuildExtractValue(b, val(base), UInt32(index), "fld")!
                 define(inst, inst.result.map { e.fromFieldStorage(raw, $0.type) } ?? raw)
             }
         case .enumTag(let base):
@@ -1870,11 +1948,20 @@ final class SSAIRToLLVM {
                     e.fail("enumTag on a non-enum generic", span); return
                 }
                 define(inst, loadEnumCase(val(base), l))
+            } else if case .named(let name, _) = base.type {
+                define(inst, enumTag(name, span) { self.scalars(base, $0) })
             } else {
-                define(inst, enumTag(base, span))
+                e.fail("7.2.3: enumTag on non-enum", span)
             }
         case .extractPayload(let base, let caseIndex, let fieldIndex):
-            define(inst, extractPayload(base, caseIndex, fieldIndex, inst.result!.type, span))
+            guard let r = inst.result else { return }
+            if case .named(let name, _) = base.type {
+                guard let x = payloadScalars(name, caseIndex, fieldIndex, r.type, span, { self.scalars(base, $0) }) else { return }
+                if e.elementTypes(x.type) != nil { defineScalars(r.id, x.type, x.scalars) }
+                else { define(inst, e.fromFieldStorage(x.scalars[0], r.type)) }
+            } else {
+                define(inst, extractPayload(val(base), base.type, caseIndex, fieldIndex, r.type, span))
+            }
 
         case .box(let value, let interfaces, let onStack):
             define(inst, lowerBox(value, interfaces, onStack, span))
@@ -1944,7 +2031,7 @@ final class SSAIRToLLVM {
                 _ = e.buildCall(pop.0, pop.1, [save])
             }
             if let sret = curSretParam, let rt = curReturnType, let v = v, !heldByBuffer(rt) {
-                e.storeValue(val(v), sret)   // a lifted body's result, returned by address
+                storeValue(v, sret)   // a lifted body's result, returned by address
                 LLVMBuildRetVoid(b)
             } else if let sret = curSretParam, let rt = curReturnType, let v = v {
                 // Erased return: move the value buffer into the caller's result buffer (backend.md §4),
@@ -1997,8 +2084,7 @@ final class SSAIRToLLVM {
             } else {
                 LLVMPositionBuilderAtEnd(b, p.pred)
             }
-            let v = val(p.arg)
-            for (phi, x) in zip(p.phis, p.split ? scalars(of: v) : [v]) {
+            for (phi, x) in zip(p.phis, p.split ? scalars(p.arg) : [val(p.arg)]) {
                 var incoming: [LLVMValueRef?] = [x]
                 var block: [LLVMBasicBlockRef?] = [p.pred]
                 LLVMAddIncoming(phi, &incoming, &block, 1)
@@ -2014,25 +2100,6 @@ final class SSAIRToLLVM {
         guard let elements = e.elementTypes(t) else { return nil }
         let caseElement = e.spareBitCaseElements[t].map(Int.init)
         return elements.enumerated().flatMap { i, et in scalarTypes(et) ?? [(type: et, derived: i == caseElement)] }
-    }
-
-    // The scalars of a value, in `scalarTypes` order: the value itself when it is a scalar.
-    private func scalars(of v: LLVMValueRef) -> [LLVMValueRef] {
-        guard let elements = e.elementTypes(LLVMTypeOf(v)) else { return [v] }
-        return elements.indices.flatMap { scalars(of: LLVMBuildExtractValue(b, v, UInt32($0), "arg.x")!) }
-    }
-
-    // A value of type `t` built from its scalars, in `scalarTypes` order, from `scalars[next]` on.
-    private func assemble(_ t: LLVMTypeRef, from scalars: [LLVMValueRef], _ next: inout Int) -> LLVMValueRef {
-        guard let elements = e.elementTypes(t) else {
-            next += 1
-            return scalars[next - 1]
-        }
-        var agg = LLVMGetPoison(t)!
-        for (i, et) in elements.enumerated() {
-            agg = LLVMBuildInsertValue(b, agg, assemble(et, from: scalars, &next), UInt32(i), "arg.v")!
-        }
-        return agg
     }
 
     // MARK: - Operations
@@ -2150,6 +2217,25 @@ final class SSAIRToLLVM {
         }
     }
 
+    // A named struct's value as its scalars: each field's, as the struct stores it (a `Bool` as its byte), in the
+    // LLVM type's element order, which is the fields' memory order. A single-field shaped wrapper is its field.
+    // Nil for a residual generic, which `makeStruct` builds in a buffer.
+    private func structScalars(_ t: Type, _ fields: [SSAValue]) -> (type: LLVMTypeRef, scalars: [LLVMValueRef])? {
+        if e.isShapedWrapper(t) {
+            guard let f = fields.first, let ft = llvmTypeOf(f), e.elementTypes(ft) != nil else { return nil }
+            return (ft, scalars(f))
+        }
+        guard case .named(let name, _) = t, e.structMap[name] != nil, let st = e.structType(name) else { return nil }
+        var byElement = [[LLVMValueRef]](repeating: [], count: Int(LLVMCountStructElementTypes(st)))
+        for (idx, f) in fields.enumerated() {
+            let index = e.llvmFieldIndex(name, idx)
+            guard index < byElement.count, let s = fieldScalars(f, f.type) else { return nil }
+            byElement[index] = s
+        }
+        guard !byElement.contains(where: \.isEmpty) else { return nil }
+        return (st, byElement.flatMap { $0 })
+    }
+
     private func makeStruct(_ t: Type, _ fields: [SSAValue], _ span: Span) -> LLVMValueRef? {
         // A residual composed generic (`Box<T>`) is built into a derived-VWT-sized stack buffer: each
         // field is copied to its offset — a VWT-sized memcpy for a type-parameter/composed field (held
@@ -2168,7 +2254,7 @@ final class SSAIRToLLVM {
                     _ = e.buildCall(memcpy, mty, [dst, val(fields[i]), fsize])
                     registerErasedComponents(buf, ft, off, span)   // typed GC root for the `T`-component (100.4.3.6)
                 } else {
-                    e.storeValue(val(fields[i]), dst)
+                    storeValue(fields[i], dst)
                     // A generic class, or a concrete field holding managed words (a `String`, a class reference).
                     if holdsManaged(ft) { registerErasedComponents(buf, ft, off, span) }
                 }
@@ -2190,7 +2276,7 @@ final class SSAIRToLLVM {
         return agg
     }
 
-    // Build an enum value `{ i64 tag, [P x i64] payload }` in a temp slot, then load the aggregate.
+    // A residual composed generic enum value (`Opt<T>`), built in a buffer; a named enum's is `enumScalars`.
     private func makeEnum(_ t: Type, _ caseIndex: Int, _ fields: [SSAValue], _ span: Span) -> LLVMValueRef? {
         // A residual composed generic enum (`Opt<T>`) is built into a derived-VWT-sized stack buffer: the
         // tag word at offset 0, then each payload field copied to its offset (task 100.4.3.3.4).
@@ -2213,7 +2299,7 @@ final class SSAIRToLLVM {
                     _ = e.buildCall(memcpy, mty, [dst, val(fields[i]), fsize])
                     registerErasedComponents(buf, ft, off, span)   // typed GC root for the `T`-component (100.4.3.6)
                 } else {
-                    e.storeValue(val(fields[i]), dst)
+                    storeValue(fields[i], dst)
                     // A generic class, or a concrete field holding managed words (a `String`, a class reference).
                     if holdsManaged(ft) { registerErasedComponents(buf, ft, off, span) }
                 }
@@ -2221,101 +2307,184 @@ final class SSAIRToLLVM {
             storeEnumCase(buf, l, const64(caseIndex))
             return buf
         }
-        guard case .named(let name, _) = t, let et = e.enumType(name),
-              let en = e.enumMap[name] else { e.fail("7.2.3: makeEnum of non-enum", span); return nil }
+        e.fail("7.2.3: makeEnum of non-enum", span)
+        return nil
+    }
+
+    // A named enum's value as its scalars (`LLVMGen.scalarsOf`'s order), by layout, with no slot. Tag only: the
+    // tag. Over extra inhabitants: the payload case's fields, or zeros with the case's extra inhabitant in the
+    // scalar that holds it. Tagged and spare bits: the case's fields packed into the words they lie in
+    // (`packWords`), zero elsewhere; then the tag, or for spare bits the case in the reference's low bits (a
+    // pointer derived from it) or `c << 3` for a payload-free case.
+    private func enumScalars(_ name: String, _ caseIndex: Int, _ fields: [SSAValue], _ span: Span)
+        -> (type: LLVMTypeRef, scalars: [LLVMValueRef])? {
+        guard let et = e.enumType(name), let en = e.enumMap[name], caseIndex < en.cases.count else {
+            e.fail("7.2.3: makeEnum of non-enum", span); return nil
+        }
+        let words = e.scalarLayout(et)
+        var zeros = words.map { LLVMConstNull($0.type)! }
         switch e.shapes.enumLayout(name) {
         case .tagOnly:
-            var elems: [LLVMValueRef?] = [LLVMConstInt(LLVMStructGetTypeAtIndex(et, 0), UInt64(caseIndex), 0)]
-            return elems.withUnsafeMutableBufferPointer { LLVMConstNamedStruct(et, $0.baseAddress, 1) }
+            return (et, [LLVMConstInt(words[0].type, UInt64(caseIndex), 0)])
         case .overExtraInhabitants(let p):
-            if caseIndex == p { return payloadAggregate(et, en.cases[p], fields) }
-            // A payload-free case: the zeroed payload with the case's extra inhabitant written in.
-            guard let x = e.shapes.payloadExtraInhabitants(en.cases[p].fields.map(\.type)) else {
+            if caseIndex == p {
+                var s: [LLVMValueRef] = []
+                for (f, decl) in zip(fields, en.cases[p].fields) {
+                    guard let x = fieldScalars(f, decl.type) else { return nil }
+                    s += x
+                }
+                return (et, s)
+            }
+            guard let x = e.shapes.payloadExtraInhabitants(en.cases[p].fields.map(\.type)),
+                  let at = extraInhabitantScalar(words, x) else {
                 e.fail("enum \(name) has no extra inhabitants for its cases", span); return nil
             }
             let k = e.shapes.enumExtraInhabitantIndex(name, caseIndex)
-            let value = UInt64(x.first + k) << UInt64(x.shift)
-            if value == 0 { return LLVMConstNull(et) }
-            let slot = e.entryAlloca(et, "enum")
-            LLVMBuildStore(b, LLVMConstNull(et), slot)
-            LLVMBuildStore(b, LLVMConstInt(e.intType(bytes: x.width), value, 0),
-                           e.gepByte(slot, LLVMConstInt(e.i64, UInt64(x.offset), 0)))
-            return LLVMBuildLoad2(b, et, slot, "enumv")
-        case .spareBits(let payloads, let tagOffset):
-            // The zeroed region with the case's payload over it; then the word at `tagOffset`: the payload case's
-            // reference plus `c`, a pointer derived from it, or `c << 3` for a payload-free case.
-            let index = UInt32(tagOffset / 8)
-            var agg = LLVMConstNull(et)!
-            if payloads.contains(caseIndex), !fields.isEmpty {
-                guard let cst = e.caseStructType(name, en.cases[caseIndex]) else { return nil }
-                let slot = e.entryAlloca(et, "enum")
-                LLVMBuildStore(b, LLVMConstNull(et), slot)
-                for (idx, f) in fields.enumerated() { LLVMBuildStore(b, val(f), e.structGEP(cst, slot, idx)) }
-                agg = LLVMBuildLoad2(b, et, slot, "enumv")!
-                if caseIndex == 0 { return agg }
-                let ref = LLVMBuildExtractValue(b, agg, index, "sb.ref")!
-                return LLVMBuildInsertValue(b, agg, e.gepByte(ref, const64(caseIndex)), index, "enumv")
-            }
-            let word = LLVMConstIntToPtr(const64(caseIndex << EnumLayout.spareBitShift), e.p1)!
-            return LLVMBuildInsertValue(b, agg, word, index, "enumv")
+            zeros[at] = constScalar(words[at].type, UInt64(x.first + k) << UInt64(x.shift))
+            return (et, zeros)
         case .tagged(_, let w):
-            // The zeroed region with the case's payload over it, then the tag, the last element.
-            let last = LLVMCountStructElementTypes(et) - 1
             let tag = LLVMConstInt(e.intType(bytes: w), UInt64(caseIndex), 0)!
-            if fields.isEmpty { return LLVMBuildInsertValue(b, LLVMConstNull(et), tag, last, "enumv") }
-            guard let cst = e.caseStructType(name, en.cases[caseIndex]) else { return nil }
-            let slot = e.entryAlloca(et, "enum")
-            LLVMBuildStore(b, LLVMConstNull(et), slot)
-            for (idx, f) in fields.enumerated() {
-                LLVMBuildStore(b, val(f), e.structGEP(cst, slot, idx))
+            if fields.isEmpty { return (et, Array(zeros.dropLast()) + [tag]) }
+            guard let leaves = payloadLeaves(name, caseIndex, fields) else { return nil }
+            return (et, packWords(Array(words.dropLast()), leaves, span) + [tag])
+        case .spareBits(let payloads, let tagOffset):
+            guard let at = words.firstIndex(where: { $0.offset == tagOffset }) else { return nil }
+            guard payloads.contains(caseIndex), !fields.isEmpty else {
+                zeros[at] = constScalar(e.p1, UInt64(caseIndex << EnumLayout.spareBitShift))
+                return (et, zeros)
             }
-            LLVMBuildStore(b, tag, e.structGEP(et, slot, Int(last)))
-            return LLVMBuildLoad2(b, et, slot, "enumv")
+            guard let leaves = payloadLeaves(name, caseIndex, fields) else { return nil }
+            var s = packWords(words, leaves, span)
+            if caseIndex != 0 { s[at] = e.gepByte(s[at], const64(caseIndex)) }
+            return (et, s)
         }
     }
 
-    // An enum aggregate whose first elements are a case's payload fields, the rest zero.
-    private func payloadAggregate(_ et: LLVMTypeRef, _ c: NOIREnumCase, _ fields: [SSAValue]) -> LLVMValueRef {
-        var agg = LLVMConstNull(et)!
-        for (i, f) in fields.enumerated() where i < c.fields.count {
-            agg = LLVMBuildInsertValue(b, agg, e.toFieldStorage(val(f), c.fields[i].type), UInt32(i), "enumf")!
-        }
-        return agg
+    // A field's scalars as a struct or an enum stores it: an aggregate's own, a scalar in its storage type (a
+    // `Bool` as its byte).
+    private func fieldScalars(_ f: SSAValue, _ t: Type) -> [LLVMValueRef]? {
+        guard let ft = llvmTypeOf(f) else { return nil }
+        return e.elementTypes(ft) != nil ? scalars(f) : [e.toFieldStorage(val(f), t)]
     }
 
-    // A named enum value's case index, as an `i64`. Over the payload's extra inhabitants, the field that holds
-    // them, shifted, is the k-th past its first unused value for the k-th payload-free case (declared order,
-    // skipping the payload case), and anything else is the payload case.
-    private func enumTag(_ base: SSAValue, _ span: Span) -> LLVMValueRef? { enumTag(val(base), base.type, span) }
+    // A payload case's fields as the scalars they are stored as, each with its byte offset in the enum. A zero-sized
+    // field (a `Void`) has none: its placeholder byte would land on the field at its offset.
+    private func payloadLeaves(_ name: String, _ caseIndex: Int, _ fields: [SSAValue])
+        -> [(value: LLVMValueRef, offset: Int)]? {
+        guard let decls = e.enumMap[name]?.cases[caseIndex].fields else { return nil }
+        let offsets = e.shapes.enumCaseLayout(name, caseIndex).offsets
+        var out: [(value: LLVMValueRef, offset: Int)] = []
+        for (i, (f, decl)) in zip(fields, decls).enumerated() where e.shapes.size(decl.type) > 0 {
+            guard let s = fieldScalars(f, decl.type), let ft = llvmTypeOf(f) else { return nil }
+            let within = s.count == 1 ? [0] : e.scalarLayout(ft).map(\.offset)
+            out += zip(s, within).map { ($0, offsets[i] + $1) }
+        }
+        return out
+    }
 
-    private func enumTag(_ value: LLVMValueRef, _ type: Type, _ span: Span) -> LLVMValueRef? {
-        guard case .named(let name, _) = type, let et = e.enumType(name), let en = e.enumMap[name] else {
+    // The words of a tagged or spare-bit payload region holding the leaves (scalars at byte offsets) that lie in
+    // them, zero elsewhere. A leaf filling its word is converted to the word's type (a reference in an `i64` word,
+    // where not every case holds one, by `ptrtoint`); narrower leaves are shifted to their bytes (little-endian)
+    // and or'd together.
+    private func packWords(_ words: [(type: LLVMTypeRef, offset: Int)], _ leaves: [(value: LLVMValueRef, offset: Int)],
+                           _ span: Span) -> [LLVMValueRef] {
+        words.map { w in
+            let size = e.naturalSize(w.type)
+            let inWord = leaves.filter { $0.offset >= w.offset && $0.offset < w.offset + size }
+            if inWord.count == 1, inWord[0].offset == w.offset, e.naturalSize(LLVMTypeOf(inWord[0].value)) == size {
+                return reinterpret(inWord[0].value, w.type)
+            }
+            guard !inWord.isEmpty else { return LLVMConstNull(w.type)! }
+            guard LLVMGetTypeKind(w.type) == LLVMIntegerTypeKind else {
+                e.fail("internal: payload fields share a reference word", span); return LLVMConstNull(w.type)!
+            }
+            var word: LLVMValueRef? = nil
+            for leaf in inWord {
+                let bits = reinterpret(leaf.value, e.intType(bytes: e.naturalSize(LLVMTypeOf(leaf.value))))
+                var v = LLVMBuildZExt(b, bits, w.type, "pk")!
+                if leaf.offset > w.offset {
+                    v = LLVMBuildShl(b, v, LLVMConstInt(w.type, UInt64(8 * (leaf.offset - w.offset)), 0), "pk")!
+                }
+                word = word.map { LLVMBuildOr(b, $0, v, "pk")! } ?? v
+            }
+            return word!
+        }
+    }
+
+    // A leaf of type `t` at byte `offset` read back from the words `packWords` put it in: `words` is the region's
+    // layout, `scalars` the words from index `first`.
+    private func unpackLeaf(_ words: [(type: LLVMTypeRef, offset: Int)], _ scalars: [LLVMValueRef], first: Int,
+                            _ t: LLVMTypeRef, _ offset: Int) -> LLVMValueRef {
+        let i = words.lastIndex { $0.offset <= offset }!
+        let w = scalars[i - first]
+        if words[i].offset == offset, e.naturalSize(words[i].type) == e.naturalSize(t) { return reinterpret(w, t) }
+        var v = w
+        if offset > words[i].offset {
+            v = LLVMBuildLShr(b, v, LLVMConstInt(words[i].type, UInt64(8 * (offset - words[i].offset)), 0), "upk")!
+        }
+        return reinterpret(LLVMBuildTrunc(b, v, e.intType(bytes: e.naturalSize(t)), "upk")!, t)
+    }
+
+    // `v` as a scalar of type `t` of the same size: an integer from or to a pointer, a `Double` from or to its bits.
+    private func reinterpret(_ v: LLVMValueRef, _ t: LLVMTypeRef) -> LLVMValueRef {
+        let from = LLVMTypeOf(v)!
+        if from == t { return v }
+        switch (LLVMGetTypeKind(from), LLVMGetTypeKind(t)) {
+        case (LLVMPointerTypeKind, LLVMIntegerTypeKind): return LLVMBuildPtrToInt(b, v, t, "pk.int")!
+        case (LLVMIntegerTypeKind, LLVMPointerTypeKind): return LLVMBuildIntToPtr(b, v, t, "pk.ref")!
+        default:                                         return LLVMBuildBitCast(b, v, t, "pk.bits")!
+        }
+    }
+
+    // A constant scalar of type `t` holding `value`: an integer, or a pointer to that address.
+    private func constScalar(_ t: LLVMTypeRef, _ value: UInt64) -> LLVMValueRef {
+        if value == 0 { return LLVMConstNull(t)! }
+        if LLVMGetTypeKind(t) == LLVMPointerTypeKind { return LLVMConstIntToPtr(LLVMConstInt(e.i64, value, 0), t)! }
+        return LLVMConstInt(t, value, 0)!
+    }
+
+    // The scalar of an enum's LLVM type that holds its payload's extra inhabitants.
+    private func extraInhabitantScalar(_ words: [(type: LLVMTypeRef, offset: Int)], _ x: ExtraInhabitants) -> Int? {
+        words.firstIndex { $0.offset == x.offset && e.naturalSize($0.type) == x.width }
+    }
+
+    // A named enum value's case index, as an `i64`, read in place from its scalars (`read` gives those at a range
+    // of positions). Over the payload's extra inhabitants, the scalar that holds them, shifted, is the k-th past
+    // its first unused value for the k-th payload-free case (declared order, skipping the payload case), and
+    // anything else is the payload case; a reference whose one extra inhabitant in use is null is compared with
+    // null. A reference's low bits and whether it is below the first page are the same before and after the
+    // collector moves its object, so the integer may be taken from any copy of the pointer.
+    private func enumTag(_ name: String, _ span: Span, _ read: (Range<Int>) -> [LLVMValueRef]) -> LLVMValueRef? {
+        guard let et = e.enumType(name), let en = e.enumMap[name] else {
             e.fail("7.2.3: enumTag on non-enum", span); return nil
         }
+        let words = e.scalarLayout(et)
         switch e.shapes.enumLayout(name) {
-        case .tagOnly:
-            return LLVMBuildZExt(b, LLVMBuildExtractValue(b, value, 0, "tag")!, e.i64, "tag64")
-        case .tagged(_, let w):
-            let raw = LLVMBuildExtractValue(b, value, LLVMCountStructElementTypes(et) - 1, "tag")!
-            return w < 8 ? LLVMBuildZExt(b, raw, e.i64, "tag64") : raw
+        case .tagOnly, .tagged:
+            let tag = read(words.count - 1..<words.count)[0]
+            return LLVMGetIntTypeWidth(LLVMTypeOf(tag)) < 64 ? LLVMBuildZExt(b, tag, e.i64, "tag64") : tag
         case .spareBits(let payloads, let tagOffset):
-            // The address's low bits and whether it is below the first page are the same before and after the
-            // collector moves the object, so the integer may be taken from any copy of the pointer.
-            let ref = LLVMBuildExtractValue(b, value, UInt32(tagOffset / 8), "sb")!
-            let word = LLVMBuildPtrToInt(b, ref, e.i64, "sb.word")!
+            guard let at = words.firstIndex(where: { $0.offset == tagOffset }) else { return nil }
+            let word = LLVMBuildPtrToInt(b, read(at..<at + 1)[0], e.i64, "sb.word")!
             return spareBitCase(word, allPayloads: payloads.count == en.cases.count)
         case .overExtraInhabitants(let p):
-            guard let x = e.shapes.payloadExtraInhabitants(en.cases[p].fields.map(\.type)) else {
+            guard let x = e.shapes.payloadExtraInhabitants(en.cases[p].fields.map(\.type)),
+                  let at = extraInhabitantScalar(words, x) else {
                 return LLVMConstInt(e.i64, UInt64(p), 0)
             }
-            let slot = e.entryAlloca(et, "enum")
-            LLVMBuildStore(b, value, slot)
-            let it = e.intType(bytes: x.width)
-            var v = LLVMBuildLoad2(b, it, e.gepByte(slot, LLVMConstInt(e.i64, UInt64(x.offset), 0)), "xi")!
+            var v = read(at..<at + 1)[0]
+            let empties = UInt64(en.cases.count - 1)
+            if LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMPointerTypeKind {
+                if x.first == 0, x.shift == 0, empties == 1 {
+                    // The one payload-free case is null: case 1 when null if the payload case is 0, else case 0.
+                    let pred = p == 0 ? LLVMIntEQ : LLVMIntNE
+                    return LLVMBuildZExt(b, LLVMBuildICmp(b, pred, v, LLVMConstNull(LLVMTypeOf(v)), "isnull")!, e.i64, "tag")
+                }
+                v = LLVMBuildPtrToInt(b, v, e.i64, "xi")!
+            }
             if x.width < 8 { v = LLVMBuildZExt(b, v, e.i64, "xi64")! }
             if x.shift > 0 { v = LLVMBuildLShr(b, v, LLVMConstInt(e.i64, UInt64(x.shift), 0), "xis")! }
             let k = LLVMBuildSub(b, v, LLVMConstInt(e.i64, UInt64(x.first), 0), "k")!
-            let empties = UInt64(en.cases.count - 1)
             let isEmpty = LLVMBuildICmp(b, LLVMIntULT, k, LLVMConstInt(e.i64, empties, 0), "isempty")!
             // The k-th payload-free case is case k, or k + 1 past the payload case.
             let pastPayload = LLVMBuildICmp(b, LLVMIntUGE, k, LLVMConstInt(e.i64, UInt64(p), 0), "past")!
@@ -2324,12 +2493,49 @@ final class SSAIRToLLVM {
         }
     }
 
-    // Read a payload field of an enum *value*: spill it, GEP the case struct over the payload region.
-    private func extractPayload(_ base: SSAValue, _ caseIndex: Int, _ fieldIndex: Int,
-                                _ fieldType: Type, _ span: Span) -> LLVMValueRef? {
-        extractPayload(val(base), base.type, caseIndex, fieldIndex, fieldType, span)
+    // A payload field of a named enum value, as its scalars and their LLVM type (a scalar field's storage type, a
+    // `Bool` its byte), read from the value's scalars with no slot (`read` gives those at a range of positions).
+    // Over extra inhabitants the field is the enum's element; tagged and spare bits, it is unpacked from the words
+    // it lies in, and the reference carrying a spare-bit enum's case is untagged. A zero-sized field (a `Void`,
+    // stored as a placeholder byte) lies in no word, and reads as zero.
+    private func payloadScalars(_ name: String, _ caseIndex: Int, _ fieldIndex: Int, _ fieldType: Type, _ span: Span,
+                                _ read: (Range<Int>) -> [LLVMValueRef]) -> (type: LLVMTypeRef, scalars: [LLVMValueRef])? {
+        guard let et = e.enumType(name), let en = e.enumMap[name], caseIndex < en.cases.count,
+              fieldIndex < en.cases[caseIndex].fields.count, let ft = e.fieldStorageType(fieldType, span) else {
+            e.fail("7.2.3: extractPayload on non-enum", span); return nil
+        }
+        let layout = e.shapes.enumLayout(name)
+        switch layout {
+        case .tagOnly:
+            e.fail("7.2.3: extractPayload on an enum with no payload", span); return nil
+        case .overExtraInhabitants:
+            guard let elements = e.elementTypes(et), fieldIndex < elements.count else {
+                e.fail("7.2.3: extractPayload: no element for the field", span); return nil
+            }
+            let start = elements[..<fieldIndex].reduce(0) { $0 + e.scalarCount($1) }
+            return (elements[fieldIndex], read(start..<start + e.scalarCount(elements[fieldIndex])))
+        case .tagged, .spareBits:
+            if e.shapes.size(fieldType) == 0 { return (ft, e.scalarLayout(ft).map { LLVMConstNull($0.type)! }) }
+            var words = e.scalarLayout(et)
+            if case .tagged = layout { words.removeLast() }
+            let off = e.shapes.enumCaseLayout(name, caseIndex).offsets[fieldIndex]
+            if case .spareBits(_, let tagOffset) = layout, off == tagOffset,
+               let at = words.firstIndex(where: { $0.offset == tagOffset }) {
+                return (ft, [spareBitUntag(read(at..<at + 1)[0])])
+            }
+            let leaves = e.scalarLayout(ft).map { (type: $0.type, offset: off + $0.offset) }
+            let end = off + e.naturalSize(ft)
+            guard let first = words.lastIndex(where: { $0.offset <= off }),
+                  let last = words.lastIndex(where: { $0.offset < end }) else {
+                e.fail("7.2.3: extractPayload: a field outside its enum's words", span); return nil
+            }
+            let ws = read(first..<last + 1)
+            return (ft, leaves.map { unpackLeaf(words, ws, first: first, $0.type, $0.offset) })
+        }
     }
 
+    // Read a payload field of a residual composed generic enum value (`Opt<T>`), held by buffer; a named enum's
+    // is `payloadScalars`.
     private func extractPayload(_ value: LLVMValueRef, _ type: Type, _ caseIndex: Int, _ fieldIndex: Int,
                                 _ fieldType: Type, _ span: Span) -> LLVMValueRef? {
         // A residual composed generic enum (`Opt<T>`) held by buffer: the payload field is at its
@@ -2346,25 +2552,8 @@ final class SSAIRToLLVM {
             }
             return v
         }
-        guard case .named(let name, _) = type, let et = e.enumType(name),
-              let en = e.enumMap[name], let cst = e.caseStructType(name, en.cases[caseIndex]),
-              let fty = ty(fieldType, span) else { e.fail("7.2.3: extractPayload on non-enum", span); return nil }
-        switch e.shapes.enumLayout(name) {
-        case .overExtraInhabitants:
-            // The payload case's fields are the enum's elements.
-            let raw = LLVMBuildExtractValue(b, value, UInt32(fieldIndex), "pl")!
-            return e.fromFieldStorage(raw, fieldType)
-        case .spareBits(_, let tagOffset):
-            // The reference carrying the case is untagged; the case's other fields read as they lie.
-            if e.shapes.enumCaseLayout(name, caseIndex).offsets[fieldIndex] == tagOffset {
-                return spareBitUntag(LLVMBuildExtractValue(b, value, UInt32(tagOffset / 8), "sb")!)
-            }
-        case .tagOnly, .tagged:
-            break
-        }
-        let slot = e.entryAlloca(et, "enum")
-        LLVMBuildStore(b, value, slot)
-        return LLVMBuildLoad2(b, fty, e.structGEP(cst, slot, fieldIndex), "pl")
+        e.fail("7.2.3: extractPayload on non-enum", span)
+        return nil
     }
 
     // Wrap a conformer as `any I` / `any A & B`, or upcast `any B` → `any A` — the SSA `box` op's value
@@ -2420,6 +2609,12 @@ final class SSAIRToLLVM {
     private func lowerCall(_ call: SSACall, inst: SSAInst, span: Span) {
         switch call.kind {
         case .direct(let name):
+            if let r = inst.result, let w = stringBuiltinWords(name, call.args) { defineScalars(r.id, e.strTy, w); return }
+            if let r = inst.result, let x = storedGetterScalars(name, call.args) {
+                if e.elementTypes(x.type) != nil { defineScalars(r.id, x.type, x.scalars) }
+                else { define(inst, e.fromFieldStorage(x.scalars[0], r.type)) }
+                return
+            }
             if let v = lowerDirectCall(name, call.args, typeArgs: call.typeArgs,
                                        resultType: inst.result?.type ?? .void, span: span) {
                 define(inst, v)
@@ -2531,9 +2726,13 @@ final class SSAIRToLLVM {
 
     // The byte count of a `StringBase` value (task 121). The tag is `word1`'s top nibble (`>> 60`): `small`
     // (0) keeps its count in byte 15's low nibble (bits 56–59, 0–15); `immortal` (1) / `heap` (2) keep it in
-    // `word1`'s low 56 bits. The bit-stealing layout is codegen's; `count` is lowered here, not via a C leaf.
-    func strLen(_ value: LLVMValueRef) -> LLVMValueRef {
-        let word1 = LLVMBuildExtractValue(b, value, 1, "s.w1")!
+    // `word1`'s low 56 bits. The bit-stealing layout is codegen's; `count` is lowered here, not via a C leaf. It
+    // reads only `word1` of the value's scalars.
+    func strLen(_ s: SSAValue) -> LLVMValueRef {
+        strLen(word1: scalars(s, 1..<2)[0])
+    }
+
+    private func strLen(word1: LLVMValueRef) -> LLVMValueRef {
         let tag = LLVMBuildLShr(b, word1, LLVMConstInt(e.i64, 60, 0), "s.ltag")!
         let isSmall = LLVMBuildICmp(b, LLVMIntEQ, tag, LLVMConstInt(e.i64, 0, 0), "s.issmall")!
         let smallCount = LLVMBuildAnd(b, LLVMBuildLShr(b, word1, LLVMConstInt(e.i64, 56, 0), "s.sc")!,
@@ -2549,15 +2748,15 @@ final class SSAIRToLLVM {
     // clobber) and point at offset 0 (little-endian: inline byte i is at slot+i). The slot is addrspace(0)
     // plain bytes (no GC root). The address is a raw interior pointer (`rawInterior`) whose base is the slot,
     // the heap buffer or the immortal bytes, so it stays valid across stops: a collection moving the buffer
-    // and a stack move both fix it.
-    func strPtr(_ value: LLVMValueRef) -> LLVMValueRef {
-        let word0 = LLVMBuildExtractValue(b, value, 0, "s.w0")!
-        let word1 = LLVMBuildExtractValue(b, value, 1, "s.w1p")!
+    // and a stack move both fix it. It reads the value's two scalars.
+    func strPtr(_ s: SSAValue) -> LLVMValueRef {
+        let words = scalars(s)
+        let word0 = words[0], word1 = words[1]
         let tag = LLVMBuildLShr(b, word1, LLVMConstInt(e.i64, 60, 0), "s.tag")!
         let isSmall = LLVMBuildICmp(b, LLVMIntEQ, tag, LLVMConstInt(e.i64, 0, 0), "s.issmall")!
         let isHeap = LLVMBuildICmp(b, LLVMIntEQ, tag, LLVMConstInt(e.i64, 2, 0), "s.isheap")!
         let slot = e.entryAlloca(e.strTy, "s.spill")
-        e.storeValue(value, slot)
+        e.storeScalars(e.strTy, words, slot)
         let smallInt = LLVMBuildPtrToInt(b, slot, e.i64, "s.smallint")!
         let baseInt = LLVMBuildSelect(b, isSmall, smallInt, word0, "s.base")!
         let off = LLVMBuildSelect(b, isHeap, LLVMConstInt(e.i64, 16, 0), LLVMConstInt(e.i64, 0, 0), "s.off")!
@@ -2614,7 +2813,7 @@ final class SSAIRToLLVM {
             } else {
                 guard let vt = ty(valueType, span) else { return nil }
                 src = e.entryAlloca(vt, "chan.src")
-                e.storeValue(val(args[1]), src)
+                storeValue(args[1], src)
             }
             if name == "__channelFulfill" {
                 let (fn, fty) = e.nomuChanFulfill()
@@ -2741,7 +2940,7 @@ final class SSAIRToLLVM {
 
         LLVMPositionBuilderAtEnd(b, storeBB)
         let tail = LLVMBuildAdd(b, channelWord(st, 8, "chan.head"), count, "chan.tail")!
-        e.storeValue(val(args[1]), channelSlot(buf, channelWrap(tail, cap, "chan.index"), e.sizeOf(valueType)))
+        storeValue(args[1], channelSlot(buf, channelWrap(tail, cap, "chan.index"), e.sizeOf(valueType)))
         if !e.shapes.shape(valueType).isEmpty {
             let (remember, rty) = e.nomuRememberBarrier()
             _ = e.buildCall(remember, rty, [val(args[0])])
@@ -2845,7 +3044,7 @@ final class SSAIRToLLVM {
                 } else {
                     guard let vt = ty(valueType, span) else { return nil }
                     src = e.entryAlloca(vt, "sel.src")
-                    e.storeValue(val(args[3]), src)
+                    storeValue(args[3], src)
                 }
                 selectSlots["\(args[0].id):\(i)"] = src
                 return nil
@@ -2989,40 +3188,10 @@ final class SSAIRToLLVM {
             return lowerSelectOp(name, args, typeArgs: typeArgs, resultType: resultType, span: span)
         case "print":    return EgressBuiltins.emitPrint(self, args, span)
         case "putByte":  return EgressBuiltins.emitPutByte(self, args, span)
-        case "__stringAllocHeap":
-            // task 121.1.3: a `heap` StringBase backed by a fresh `ManagedBuffer<EmptyHeader, UInt8>` of
-            // `count` bytes — allocated through the shared `emitManagedBufferAlloc` (the same path as
-            // `__managedBufferCreate`), then wrapped into the bit-stealing value: word0 = buffer base,
-            // word1 = (heap tag << 60) | count. The bytes are uninitialized; the Nomu `concat` fills them
-            // with no safepoint in between.
-            let capV = val(args[0])
-            let buf = emitManagedBufferAlloc(header: .named("EmptyHeader", .struct_), element: .uint8, capacity: capV)
-            let w0 = LLVMBuildPtrToInt(b, buf, e.i64, "sb.w0")!
-            let w1 = LLVMBuildOr(b, LLVMConstInt(e.i64, UInt64(2) << 60, 0), capV, "sb.w1")!
-            var sb = LLVMGetUndef(e.strTy)
-            sb = LLVMBuildInsertValue(b, sb, w0, 0, "sb0")!
-            sb = LLVMBuildInsertValue(b, sb, w1, 1, "sb1")!
-            return sb
-        case "__stringSmallConcat":
-            // task 121.2: build a `small` StringBase inline from two sources — the ≤15-byte `concat` result
-            // (concat guards `strLen(a) + strLen(b) ≤ 15`). Zero a 16-byte slot (canonical: unused inline bytes
-            // are 0), copy both sources to offsets 0 and `an`, set byte 15 = count (small tag 0 in the top
-            // nibble, count in the low), and load the value back once — no mutate-then-reload of an SSA value.
-            let sa = val(args[0]), sb2 = val(args[1])
-            let an = strLen(sa), bn = strLen(sb2)
-            let pa = strPtr(sa), pb = strPtr(sb2)
-            let slot = e.entryAlloca(e.strTy, "small.build")
-            LLVMBuildStore(b, LLVMConstNull(e.strTy), slot)
-            let slot8 = LLVMBuildBitCast(b, slot, e.i8ptr, "small.slot8")!
-            let (memcpy, mty) = e.runtimeFn("memcpy", ret: e.i8ptr, params: [e.i8ptr, e.i8ptr, e.i64], varArg: false)
-            _ = e.buildCall(memcpy, mty, [slot8, pa, an])
-            _ = e.buildCall(memcpy, mty, [e.gepByte(slot8, an), pb, bn])
-            let n = LLVMBuildAdd(b, an, bn, "small.n")!
-            LLVMBuildStore(b, LLVMBuildTrunc(b, n, e.i8, "small.b15")!,
-                           e.gepByte(slot8, LLVMConstInt(e.i64, 15, 0)))
-            return LLVMBuildLoad2(b, e.strTy, slot, "small.val")
-        case "__string_count_int":          return strLen(val(args[0]))      // StringBase byte count (task 121)
-        case "__string_bytepointer_rawptr": return strPtr(val(args[0]))      // StringBase tag-aware byte address
+        case "__stringAllocHeap", "__stringSmallConcat":
+            return stringBuiltinWords(name, args).map { e.assemble(e.strTy, $0) }
+        case "__string_count_int":          return strLen(args[0])      // StringBase byte count (task 121)
+        case "__string_bytepointer_rawptr": return strPtr(args[0])      // StringBase tag-aware byte address
         case "sleep":    return EgressBuiltins.emitSleep(self, args, span)
         case "readLine": return EgressBuiltins.emitReadLine(self)
         case "__array_count_int": return EgressArrays.count(self, val(args[0]))
@@ -3042,7 +3211,7 @@ final class SSAIRToLLVM {
         case "__rawAdvanced":
             return e.gepByte(val(args[0]), val(args[1]))
         case "__rawStore":
-            e.storeValue(val(args[1]), e.gepByte(val(args[0]), val(args[2])))
+            storeValue(args[1], e.gepByte(val(args[0]), val(args[2])))
             return LLVMConstInt(e.i64, 0, 0)
         case "__rawZeroBytes":
             // memset(self, 0, n) — bulk-zero a reused heap hole (task 150.4.5.1).
@@ -3120,9 +3289,8 @@ final class SSAIRToLLVM {
             let cfd = LLVMBuildTrunc(b, val(args[0]), e.i32, "close.fd")
             return LLVMBuildSExt(b, e.buildCall(fn, fty, [cfd])!, e.i64, "close.r")
         case "__sysCopyLiteral":
-            let text = val(args[1])
-            let n = strLen(text)
-            LLVMBuildMemCpy(b, val(args[0]), 1, strPtr(text), 1, n)
+            let n = strLen(args[1])
+            LLVMBuildMemCpy(b, val(args[0]), 1, strPtr(args[1]), 1, n)
             return n
         case "__sysTicks":
             let (fn, fty) = e.runtimeFn("mach_absolute_time", ret: e.i64, params: [], varArg: false)
@@ -3365,7 +3533,7 @@ final class SSAIRToLLVM {
             return e.buildCall(fn, fty, [bytes, LLVMConstInt(e.i64, UInt64(e.shapes.align(elem)), 0)])
         case "__ptrStore":
             let off = LLVMBuildMul(b, val(args[2]), LLVMConstInt(e.i64, UInt64(e.rawStride(args[1].type)), 0), "ptr.off")!
-            e.storeValue(val(args[1]), e.gepByte(val(args[0]), off))
+            storeValue(args[1], e.gepByte(val(args[0]), off))
             return LLVMConstInt(e.i64, 0, 0)
         case "__ptrLoad":
             guard let lt = ty(resultType, span) else { return nil }
@@ -3445,9 +3613,8 @@ final class SSAIRToLLVM {
             // All gc-leaf.
             let flush = e.runtimePreludeFn("nomuOutFlushAtExit", ret: e.voidTy, params: [])
             _ = e.buildCall(flush.fn, flush.ty, [])
-            let text = val(args[0])
             let (wfn, wty) = e.runtimeFn("write", ret: e.i64, params: [e.i32, e.i8ptr, e.i64], varArg: false)
-            _ = e.buildCall(wfn, wty, [LLVMConstInt(e.i32, 2, 0), strPtr(text), strLen(text)])
+            _ = e.buildCall(wfn, wty, [LLVMConstInt(e.i32, 2, 0), strPtr(args[0]), strLen(args[0])])
             let (afn, aty) = e.runtimeFn("abort", ret: e.voidTy, params: [], varArg: false)
             return e.buildCall(afn, aty, [])
         case "__managedBufferCreate":
@@ -3706,7 +3873,7 @@ final class SSAIRToLLVM {
             if heldByBuffer(a.type) { callArgs.append(val(a)); continue }
             guard let at = ty(a.type, span) else { return nil }
             let slot = e.entryAlloca(at, "adapter.arg")
-            e.storeValue(val(a), slot)
+            storeValue(a, slot)
             callArgs.append(slot)
         }
         _ = e.buildCall(adapter, e.fnType(e.voidTy, [e.i8ptr, e.p1] + Array(repeating: e.i8ptr, count: callArgs.count - 2)), callArgs)
@@ -3867,6 +4034,64 @@ final class SSAIRToLLVM {
         return call
     }
 
+    // The builtins that make a `StringBase`, as its two words (`scalarsOf`'s order); nil for any other name. A call
+    // with a result defines it as the words (`lowerCall`).
+    private func stringBuiltinWords(_ name: String, _ args: [SSAValue]) -> [LLVMValueRef]? {
+        switch name {
+        case "__stringAllocHeap":
+            // task 121.1.3: a `heap` StringBase backed by a fresh `ManagedBuffer<EmptyHeader, UInt8>` of
+            // `count` bytes — allocated through the shared `emitManagedBufferAlloc` (the same path as
+            // `__managedBufferCreate`), then wrapped into the bit-stealing value: word0 = buffer base,
+            // word1 = (heap tag << 60) | count. The bytes are uninitialized; the Nomu `concat` fills them
+            // with no safepoint in between.
+            let capV = val(args[0])
+            let buf = emitManagedBufferAlloc(header: .named("EmptyHeader", .struct_), element: .uint8, capacity: capV)
+            let w0 = LLVMBuildPtrToInt(b, buf, e.i64, "sb.w0")!
+            let w1 = LLVMBuildOr(b, LLVMConstInt(e.i64, UInt64(2) << 60, 0), capV, "sb.w1")!
+            return [w0, w1]
+        case "__stringSmallConcat":
+            // task 121.2: build a `small` StringBase inline from two sources — the ≤15-byte `concat` result
+            // (concat guards `strLen(a) + strLen(b) ≤ 15`). Zero a 16-byte slot (canonical: unused inline bytes
+            // are 0), copy both sources to offsets 0 and `an`, set byte 15 = count (small tag 0 in the top
+            // nibble, count in the low), and load the value's words back once — no mutate-then-reload of an SSA
+            // value.
+            let an = strLen(args[0]), bn = strLen(args[1])
+            let pa = strPtr(args[0]), pb = strPtr(args[1])
+            let slot = e.entryAlloca(e.strTy, "small.build")
+            e.storeValue(LLVMConstNull(e.strTy)!, slot)
+            let slot8 = LLVMBuildBitCast(b, slot, e.i8ptr, "small.slot8")!
+            let (memcpy, mty) = e.runtimeFn("memcpy", ret: e.i8ptr, params: [e.i8ptr, e.i8ptr, e.i64], varArg: false)
+            _ = e.buildCall(memcpy, mty, [slot8, pa, an])
+            _ = e.buildCall(memcpy, mty, [e.gepByte(slot8, an), pb, bn])
+            let n = LLVMBuildAdd(b, an, bn, "small.n")!
+            LLVMBuildStore(b, LLVMBuildTrunc(b, n, e.i8, "small.b15")!,
+                           e.gepByte(slot8, LLVMConstInt(e.i64, 15, 0)))
+            return e.loadScalars(e.strTy, slot, "small.val")
+        default:
+            return nil
+        }
+    }
+
+    // A stored field's getter on a struct value (`lowerStoredAccessor`'s, reached when no body or imported generic
+    // has its name), as the field's scalars: a slice of the receiver's. Nil for any other call.
+    private func storedGetterScalars(_ name: String, _ args: [SSAValue]) -> (type: LLVMTypeRef, scalars: [LLVMValueRef])? {
+        guard name.hasPrefix("m:"), name.hasSuffix(".get"), e.callables[name] == nil, e.externalGenericSigs[name] == nil,
+              let recv = args.first else { return nil }
+        let rest = name.dropFirst(2)
+        guard let colon = rest.firstIndex(of: ":") else { return nil }
+        let type = String(rest[rest.startIndex..<colon])
+        let prop = String(rest[rest.index(after: colon)...].dropLast(4))
+        guard let info = e.aggInfo(type), info.kind == .structVal, info.fields.contains(where: { $0.name == prop }),
+              let lt = llvmTypeOf(recv) else { return nil }
+        // A single-field shaped wrapper is its field.
+        if e.isShapedWrapper(.named(type, .struct_)) { return e.elementTypes(lt) != nil ? (lt, scalars(recv)) : nil }
+        guard let pos = info.fields.firstIndex(where: { $0.name == prop }), let elements = e.elementTypes(lt) else { return nil }
+        let index = e.llvmFieldIndex(type, pos)
+        guard index < elements.count else { return nil }
+        let start = elements[..<index].reduce(0) { $0 + e.scalarCount($1) }
+        return (elements[index], scalars(recv, start..<start + e.scalarCount(elements[index])))
+    }
+
     // A stored-field-backed property accessor `m:Type:prop.get` / `m:Type:prop.set` reached as a direct
     // call (no method body exists) — read/write the field directly. Mirrors the NOIR egress's
     // stored-field getter/setter path. `self` is args[0] (a struct value for a getter, a pointer for a
@@ -3883,25 +4108,27 @@ final class SSAIRToLLVM {
         let prop = String(method.dropLast(4))
         guard let info = e.aggInfo(type), let pos = info.fields.firstIndex(where: { $0.name == prop }),
               let fieldTy = ty(info.fields[pos].type, span) else { return nil }
-        let selfV = val(args[0])
         // A single-field shaped wrapper lowers to its field's type, so the value is the field, and a pointer to it
         // points at the field (`extractField` likewise).
         let wrapper = info.kind != .classRef && e.isShapedWrapper(.named(type, .struct_))
+        let index = e.llvmFieldIndex(type, pos)
+        let selfV = val(args[0])
         if isGet {
             if wrapper { return selfV }
             if info.kind == .classRef {
-                return LLVMBuildLoad2(b, fieldTy, e.structGEP(info.ty, selfV, e.llvmFieldIndex(type, pos)), "ld")
+                return LLVMBuildLoad2(b, fieldTy, e.structGEP(info.ty, selfV, index), "ld")
             }
-            let raw = LLVMBuildExtractValue(b, selfV, UInt32(e.llvmFieldIndex(type, pos)), "fld")!   // struct value receiver
+            let raw = LLVMBuildExtractValue(b, selfV, UInt32(index), "fld")!   // struct value receiver
             return e.fromFieldStorage(raw, info.fields[pos].type)
         }
         // setter: `self` is a pointer (class, or a mutating struct receiver passed by address, then its object); the
-        // new value is the last argument
-        let slot = wrapper ? selfV : e.structGEP(info.ty, selfV, e.llvmFieldIndex(type, pos))
-        guard let newValue = args.last.map({ val($0) }) else { return nil }
-        if info.kind == .classRef { e.storeField(selfV, slot, newValue) }
-        else if args.count == 3 { e.storeFieldMaybeOutsideHeap(val(args[1]), slot, newValue, type: info.fields[pos].type) }
-        else { LLVMBuildStore(b, newValue, slot) }
+        // new value is the last argument, stored from its scalars
+        let slot = wrapper ? selfV : e.structGEP(info.ty, selfV, index)
+        guard let new = args.last, let nt = llvmTypeOf(new) else { return nil }
+        let fieldType = info.fields[pos].type
+        if info.kind == .classRef { e.storeField(selfV, slot, nt, scalars(new), type: fieldType) }
+        else if args.count == 3 { e.storeFieldMaybeOutsideHeap(val(args[1]), slot, nt, scalars(new), type: fieldType) }
+        else { storeValue(new, slot) }
         return LLVMConstInt(e.i64, 0, 0)
     }
 

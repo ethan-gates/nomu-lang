@@ -278,6 +278,7 @@ final class LLVMGen {
     var entryAdapters: [String: LLVMValueRef] = [:]       // by the function type they enter
     var recipes: [String: DictionaryRecipe] = [:]         // this module's recipes, by symbol
     var measureLibcDirect = false        // `measure.libc_direct`: libc calls skip the stack switch
+    var measureNoNonNull = false         // `measure.no_nonnull`: loads state no `!nonnull`
     // Functions whose address `Runtime.ofFunc` takes: entries a thread, a fiber or a signal starts in, which no
     // indirect call in Nomu code reaches (`FrameTable.entries`).
     var runtimeEntries: Set<String> = []
